@@ -1,0 +1,10 @@
+[
+ {
+  "version": "1.0.0",
+  "date": "",
+  "title": "PS5 Center",
+  "tested": true,
+  "channel": "stable",
+  "manifest": "1.0.0/manifest.json"
+ }
+]

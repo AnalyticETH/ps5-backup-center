@@ -1,0 +1,8 @@
+{
+ "version": "3.3.0",
+ "build": "PBCK L03 45037F8FE6",
+ "notes": [
+  "Tout ce qui est venu depuis la 3.2.0 : sauvegarde complète et remise après une remise à zéro, une sauvegarde après chaque partie, transferts simples, la même présentation que PS5 Center, un clavier dans votre langue et des notifications dans votre langue.",
+  "Sauvegardes plus solides : un fichier illisible d'une appli est laissé de côté et nommé au bilan, une coupure réseau est reprise d'elle-même, et les échecs d'un même plan tiennent en une seule notification."
+ ]
+}
