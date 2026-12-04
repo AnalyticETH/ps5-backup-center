@@ -61,10 +61,15 @@ int http(const Endpoint& ep, const std::string& method, const std::string& path,
 #endif
     if (!body.empty()) req += "Content-Type: application/json\r\n";
     req += "\r\n" + body;
+    int again = 0;  // socket « prête » mais en erreur (réseau qui tombe) : 200 essais de 5 ms au plus
     for (std::size_t sent = 0; sent < req.size();) {
         if (!wait(POLLOUT)) { ::close(fd); return 0; }
         ssize_t w = ::send(fd, req.data() + sent, req.size() - sent, 0);
-        if (w <= 0) { if (errno == EAGAIN || errno == EINTR) continue; ::close(fd); return 0; }
+        if (w <= 0) {
+            if (w < 0 && (errno == EAGAIN || errno == EINTR) && ++again < 200) { ::usleep(5000); continue; }  // jamais de boucle à vide
+            ::close(fd);
+            return 0;
+        }
         sent += static_cast<std::size_t>(w);
     }
     std::string resp;
@@ -72,7 +77,7 @@ int http(const Endpoint& ep, const std::string& method, const std::string& path,
     for (;;) {
         if (!wait(POLLIN)) break;
         ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EINTR) && ++again < 200) { ::usleep(5000); continue; }
         if (n <= 0) break;
         resp.append(buf, static_cast<std::size_t>(n));
         if (resp.size() > (8u << 20)) break;
@@ -123,12 +128,23 @@ bool Model::refresh(bool force) {
                          s["started_at"].as_int() != next->started_at;
     const bool was_connected = next->connected;
     next->connected = next->ever_connected = true;
+    if (s.has("address")) next->address = s["address"].as_string();
     if (!changed) {
         if (!was_connected) { std::lock_guard<std::mutex> l(mu_); snap_ = next; ++serial_; }  // de retour, rien à recharger
         return true;
     }
+    // Seul l'avancement a bougé (copie, téléchargement) : les tâches suffisent ; tout est relu au plus tard toutes les 15 s.
+    const std::int64_t base = s.has("base_revision") ? s["base_revision"].as_int() : -1;
+    const bool full = force || base < 0 || base != next->base_revision || s["scanning"].as_bool() != next->scanning ||
+                      s["started_at"].as_int() != next->started_at || !was_connected ||
+                      std::chrono::steady_clock::now() - full_at_ > std::chrono::seconds(15);
+    if (full) { full_at_ = std::chrono::steady_clock::now(); next->base_revision = base; }
     next->revision = s["revision"].as_int();
     next->version = s["version"].as_string();
+    next->suite_known = s["suite"].is_object();
+    next->center_version = s["suite"]["PPSA99951"].as_string();
+    if (s["center_update"]["state"].as_string() == "available" && s["center_update"]["available"].as_string() != next->center_version)
+        next->center_update_available = s["center_update"]["available"].as_string();
     next->started_at = s["started_at"].as_int();
     {
         const Json& u = s["update"];
@@ -168,7 +184,7 @@ bool Model::refresh(bool force) {
     next->scanning = s["scanning"].as_bool();
     next->scanned_at = s["scanned_at"].as_int();
     Json j;
-    if (http(ep_, "GET", "/api/v2/items", "", body, 5000) == 200 && Json::parse(body, j)) {
+    if (full && http(ep_, "GET", "/api/v2/items", "", body, 5000) == 200 && Json::parse(body, j)) {
         next->items.clear();
         for (const auto& x : j.items()) {
             Item it{x["key"].as_string(), x["kind"].as_string(), x["title"].as_string(), x["title_id"].as_string(), x["platform"].as_string(),
@@ -188,12 +204,12 @@ bool Model::refresh(bool force) {
             next->items.push_back(std::move(it));
         }
     }
-    if (http(ep_, "GET", "/api/v2/places", "", body) == 200 && Json::parse(body, j)) {
+    if (full && http(ep_, "GET", "/api/v2/places", "", body) == 200 && Json::parse(body, j)) {
         next->places.clear();
         for (const auto& x : j.items())
             next->places.push_back({x["id"].as_string(), x["type"].as_string(), x["mount"].as_string(), ui_util::engine_label(x["label"].as_string()),
                                     static_cast<std::uint64_t>(x["free"].as_int()), static_cast<std::uint64_t>(x["total"].as_int()), x["marked"].as_bool(), x["protocol"].as_string(), x["same_as"].as_string(), x["use"].as_string(),
-                                    x["same_backups_as"].as_string(), x["service"].as_string(), x["readonly"].as_bool(), x["expires"].as_int()});
+                                    x["same_backups_as"].as_string(), x["service"].as_string(), x["readonly"].as_bool(), x["expires"].as_int(), x["accesses"].as_int()});
     }
     if (http(ep_, "GET", "/api/v2/tasks?brief=1", "", body) == 200 && Json::parse(body, j)) {
         next->tasks.clear();
@@ -206,10 +222,10 @@ bool Model::refresh(bool force) {
                                    p["phase"].as_string(), static_cast<std::uint64_t>(p["phase_done"].as_int()), static_cast<std::uint64_t>(p["phase_total"].as_int()),
                                    x["started"].as_int(), x["finished"].as_int(),
                                    x["place"].as_string(), x["from_place"].as_string(), x["origin"].as_string(),
-                                   static_cast<std::uint64_t>(p["phase_eta"].as_int())});
+                                   static_cast<std::uint64_t>(p["phase_eta"].as_int()), x["full_backup"].as_bool(), x["first"].as_int()});
         }
     }
-    if (http(ep_, "GET", "/api/v2/emulators", "", body) == 200 && Json::parse(body, j)) {
+    if (full && http(ep_, "GET", "/api/v2/emulators", "", body) == 200 && Json::parse(body, j)) {
         next->emulators.clear();
         for (const auto& x : j.items()) {
             Emulator e;
@@ -227,14 +243,15 @@ bool Model::refresh(bool force) {
             next->emulators.push_back(std::move(e));
         }
     }
-    if (http(ep_, "GET", "/api/v2/settings", "", body) == 200 && Json::parse(body, j)) { next->default_place = j["default_place"].as_string(); next->send_place = j["send_place"].as_string(); next->ask_where = j["ask_where"].as_bool(true); next->update_auto_check = j["update_auto_check"].as_bool(true); next->update_auto_install = j["update_auto_install"].as_bool(false); next->update_channel = j["update_channel"].as_string() == "beta" ? "beta" : "stable"; next->tv_seen_version = j["tv_seen_version"].as_string(); next->theme = j["theme"].as_string();
+    if (full && http(ep_, "GET", "/api/v2/settings", "", body) == 200 && Json::parse(body, j)) { next->default_place = j["default_place"].as_string(); next->send_place = j["send_place"].as_string(); next->ask_where = j["ask_where"].as_bool(true); next->transfers_expert = j["transfers_expert"].as_bool(false); next->update_auto_check = j["update_auto_check"].as_bool(true); next->update_auto_install = j["update_auto_install"].as_bool(false); next->update_channel = j["update_channel"].as_string() == "beta" ? "beta" : "stable"; next->tv_seen_version = j["tv_seen_version"].as_string(); next->theme = j["theme"].as_string();
         next->sound_ui = j["sound_ui"].as_bool(true); next->music = j["music"].as_bool(false); next->volume = static_cast<int>(j["volume"].as_int(70)); if (!j["language"].as_string().empty()) next->language = j["language"].as_string(); next->system_language = j["system_language"].as_string(); next->settings_loaded = true;
         next->net = pbc::Json::object();
         for (const char* key : {"wan_enabled", "wan_port", "bt_proto", "bt_port_from", "bt_port_to", "bt_accept_in", "bt_upnp", "bt_dht", "bt_rate_max", "bt_rate_game", "bt_upload_max", "bt_active", "bt_connections", "dl_place", "bt_seed_ratio", "bt_seed_hours", "bt_prealloc", "bt_space_check", "bt_night", "bt_night_from", "bt_night_to", "bt_done_copy", "bt_done_move", "bt_watch", "bt_encrypt", "bt_blocklist"})
             if (j.has(key)) next->net.set(key, j[key]);
         next->home_ack_sync.clear(); for (const auto& k : j["home_ack"]["sync"].items()) next->home_ack_sync.push_back(k.as_string());
+        next->home_ack_bc.clear(); for (const auto& k : j["home_ack"]["bc_home"].items()) next->home_ack_bc.push_back(k.as_string());
         for (const auto& t : j["ignored"].items()) next->ignored.push_back(t.as_string()); }
-    if (http(ep_, "GET", "/api/v2/pair-code", "", body) == 200 && Json::parse(body, j)) next->pair_code = j["code"].as_string();
+    if (full && http(ep_, "GET", "/api/v2/pair-code", "", body) == 200 && Json::parse(body, j)) next->pair_code = j["code"].as_string();
     std::lock_guard<std::mutex> l(mu_);
     snap_ = next;
     ++serial_;
@@ -264,7 +281,16 @@ void Model::loop() {
         if (slow) {
             std::thread([ep = ep_, c = std::move(cmd)] {
                 std::string out;
-                const int st = http(ep, c.method, c.path, c.body, out, c.path.rfind("/api/v2/sync/", 0) == 0 ? 90000 : 60000);
+                int st = http(ep, c.method, c.path, c.body, out, c.path.rfind("/api/v2/sync/", 0) == 0 ? 90000 : 60000);
+                // 3.2.62 : la liste des jeux répond en 4 s au plus ; « busy » sans liste : redemandée (1,5 s, 45 s au plus).
+                if (c.method == "GET" && c.path.rfind("/api/v2/images", 0) == 0)
+                    for (int i = 0; i < 30 && st == 200; ++i) {
+                        Json j;
+                        if (!Json::parse(out, j) || !j["busy"].as_bool() || j["images"].size()) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                        out.clear();
+                        st = http(ep, c.method, c.path, c.body, out, 60000);
+                    }
                 std::string err;
                 if (st < 200 || st >= 300) {
                     Json e;

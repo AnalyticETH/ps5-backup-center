@@ -22,6 +22,20 @@ inline constexpr std::size_t cache_bytes = 4u << 20;
 // Les données restent à l'appelant (lues une fois au démarrage) ; faux si le fichier est illisible.
 bool add(Slot s, const unsigned char* data, std::size_t size);
 bool available(Slot s);
+// Police qui sera lue un peu plus tard (PS5 Center : après le premier écran) : la langue qui en a besoin reste
+// choisie (i18n::tv_renderable) ; ses textes s'affichent dès que la police est là.
+void expect(Slot s);
+bool expected(Slot s);
+// La police propre à une langue d'interface : arabe, chinois simplifié / traditionnel, japonais, coréen ; sinon Inter
+// (latin étendu, grec, cyrillique).
+inline Slot language_slot(std::string_view code) {
+    if (code == "ar") return arabic;
+    if (code == "zh-Hans") return cjk_sc;
+    if (code == "zh-Hant") return cjk_tc;
+    if (code == "ja") return cjk_jp;
+    if (code == "ko") return cjk_kr;
+    return inter_medium;
+}
 void set_cache(unsigned char* mem, std::size_t bytes);
 // Langue de l'interface (« ja », « zh-Hant », « ko »…) : choisit la police des idéogrammes han.
 void set_language(std::string_view tag);

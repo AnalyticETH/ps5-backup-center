@@ -135,6 +135,25 @@
       "sources": [
         "Profile1.sjson = réglages seulement ; la partie est dans ProfileN.sav (constaté)"
       ]
+    },
+    {
+      "titleIds": [
+        "PPSA30279"
+      ],
+      "game": "Taxi Chaos 2",
+      "verified": false,
+      "file": "ue4savegame.dpx.sav",
+      "reader": "gvas",
+      "fields": [
+        {
+          "id": "level",
+          "property": "MaxArcadeLevelReached",
+          "type": "number"
+        }
+      ],
+      "sources": [
+        "propriétés relevées dans une sauvegarde PS5 (GVAS), valeur pas encore comparée au jeu"
+      ]
     }
   ]
 }

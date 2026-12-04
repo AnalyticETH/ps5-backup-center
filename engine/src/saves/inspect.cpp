@@ -438,7 +438,8 @@ static std::string g_extract_dir;
 
 bool reader_outdated(const Json& j) {
     const Json& imgs = j.is_array() ? j : j["images"];
-    for (const auto& im : imgs.items()) if (im["reader_v"].as_int(0) < kReaderVersion) return true;
+    for (const auto& im : imgs.items())
+        if (im["reader_v"].as_int(0) < (progress_catalog::known(im["title_id"].as_string()) ? kReaderVersion : kReaderMin)) return true;
     return false;
 }
 
@@ -607,7 +608,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
         if (auto k = keys.find(key); k != keys.end()) unique.push_back(*k);
     }
     std::vector<std::string> out;
-    if (files.empty()) { error = "aucune image de sauvegarde PS5 dans ce dossier"; return out; }
+    if (files.empty()) { error = "aucune image de sauvegarde dans ce dossier"; return out; }
     fs::mkdirs(fs::host(staging));
     backup::Progress pg;
     for (const auto& f : unique) pg.bytes_total += f.second;
@@ -628,7 +629,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
             pg.bytes_done += static_cast<std::uint64_t>(n);
         }
         if (o && std::fclose(o) != 0) ok = false;
-        if (!ok) { error = "copie impossible : " + name + (e2.empty() ? "" : " (" + e2 + ")"); return {}; }
+        if (!ok) { error = (e2.empty() ? msgf("copie impossible : %s", name) : msgf("copie impossible : %s (%s)", name, msg_text(e2))); return {}; }
         if (main_image(name)) out.push_back(to);
         ++pg.files_done;
         if (progress) progress(pg);
@@ -738,7 +739,7 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
             paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true);
         } else if (kind == "remote") {
             auto st = open_remote ? open_remote(src["remote"].as_string(), err) : nullptr;
-            if (!st) err = "appareil injoignable" + (err.empty() ? std::string() : " : " + err);
+            if (!st) err = err.empty() ? "appareil injoignable" : msgf("appareil injoignable : %s", msg_text(err));
             else paths = fetch_images(*st, src["path"].as_string(), staging, title_id, user_id, step, stop, err, true);
         } else err = "source inconnue";
         Json images = Json::array();
@@ -812,8 +813,15 @@ InspectResult inspect_save(const std::string& task_id, const Json& request, cons
 }
 
 Json account_stats(const std::string& state_dir) {
-    Json cache;
-    { std::lock_guard<std::mutex> l(cache_mu); cache = load_cache(state_dir); }
+    // 3.2.64 (Utilisateurs lent à s'ouvrir) : le cache gardé, sans le recopier en entier, et le résultat gardé tant que le
+    // cache ne change pas.
+    static std::mutex memo_mu;
+    static std::shared_ptr<const Json> memo_src;
+    static Json memo;
+    std::shared_ptr<const Json> held;
+    { std::lock_guard<std::mutex> l(cache_mu); held = shared_cache(state_dir); }
+    { std::lock_guard<std::mutex> l(memo_mu); if (memo_src == held) return memo; }
+    const Json& cache = *held;
     struct A { std::int64_t images = 0, first = 0, last = 0; std::map<std::string, std::set<std::string>> titles; };
     std::map<std::string, A> acc;
     for (const auto& [key, v] : cache["versions"].members()) {
@@ -841,6 +849,7 @@ Json account_stats(const std::string& state_dir) {
         j.set("titles", ts);
         out.set(id, j);
     }
+    { std::lock_guard<std::mutex> l(memo_mu); memo_src = held; memo = out; }
     return out;
 }
 

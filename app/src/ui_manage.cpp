@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <ctime>
 
+#include "full_card.hpp"
 #include "ui.hpp"
 #include "ui_util.hpp"
 
@@ -32,6 +33,16 @@ namespace {
 
 const char* const views[4] = {N_("Tous"), N_("Avec doublons"), N_("Pas encore comparés"), N_("À vérifier")};
 bool suspect(const Json& c) { return copy_suspect(c); }
+// B22 : « 29/11 14:42 » (carte et vue « Sauvegarde complète »)
+std::string short_date(std::int64_t t) {
+    if (t <= 0) return "?";
+    const std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tmv{};
+    ::localtime_r(&tt, &tmv);
+    char b[24];
+    std::strftime(b, sizeof b, "%d/%m %H:%M", &tmv);
+    return b;
+}
 
 std::string ckey(const Json& c) { return c["place"].as_string() + "|" + c["bundle"].as_string(); }
 std::string gkey(const Json& g) {
@@ -82,7 +93,11 @@ std::set<std::string> chosen(const Json& g, const std::map<std::string, std::set
         const Json& c = copies[i];
         const std::string k = ckey(c);
         if (prot.count(k) || c["other_account"].is_string() || c["on_peer"].as_bool()) continue;  // jamais : autre compte, autre PS5
-        if (it != csel.end() ? it->second.count(k) != 0 : has_index(g["remove"], i)) out.insert(k);
+        // 3.2.63 : la proposition du moteur par endroit|copie (remove_keys) ; le rang seul, pour un moteur d'avant.
+        bool proposed = false;
+        if (g["remove_keys"].is_array()) { for (const auto& r : g["remove_keys"].items()) if (r.as_string() == k) proposed = true; }
+        else proposed = has_index(g["remove"], i);
+        if (it != csel.end() ? it->second.count(k) != 0 : proposed) out.insert(k);
     }
     return out;
 }
@@ -226,19 +241,41 @@ bool spread_copy(const Json& c, const std::map<std::string, std::vector<std::str
 }
 }  // namespace
 
-// Lignes d'un paragraphe coupé aux mots.
+// Lignes d'un paragraphe coupé aux mots. Chinois, japonais, coréen : sans espaces entre les mots, on peut couper entre
+// deux caractères (sauf avant une ponctuation de fin « 。、，！？）」 », qui reste avec le caractère d'avant).
 std::vector<std::string> wrap(const std::string& text, FontSize size, int max_w) {
+    struct Tok { std::string s; bool space_before; };
+    std::vector<Tok> toks;
+    auto is_cjk = [](unsigned r) { return (r >= 0x2E80 && r <= 0x9FFF) || (r >= 0xAC00 && r <= 0xD7AF) || (r >= 0xF900 && r <= 0xFAFF) || (r >= 0xFF00 && r <= 0xFFEF); };
+    auto closing = [](unsigned r) { return r == 0x3002 || r == 0x3001 || r == 0xFF0C || r == 0xFF01 || r == 0xFF1F || r == 0xFF09 || r == 0x300D || r == 0x300F || r == 0xFF1A || r == 0xFF1B; };
+    bool space = false;
+    std::string word;
+    auto push_word = [&] { if (!word.empty()) { toks.push_back({word, space}); space = false; word.clear(); } };
+    for (std::size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        const std::size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+        unsigned r = n == 1 ? c : c & (0xFF >> (n + 1));
+        for (std::size_t k = 1; k < n && i + k < text.size(); ++k) r = (r << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+        const std::string ch = text.substr(i, n);
+        i += n;
+        if (r == ' ') { push_word(); space = true; continue; }
+        if (is_cjk(r)) {
+            push_word();
+            if (closing(r) && !toks.empty() && !space) toks.back().s += ch;  // jamais en début de ligne
+            else { toks.push_back({ch, space}); space = false; }
+            continue;
+        }
+        if (!word.empty() || !space) { word += ch; continue; }
+        word = ch;
+    }
+    push_word();
     std::vector<std::string> lines;
-    std::string line, word;
-    auto flush_word = [&] {
-        if (word.empty()) return;
-        const std::string tryl = line.empty() ? word : line + " " + word;
-        if (!line.empty() && Surface::measure(tryl, size) > max_w) { lines.push_back(line); line = word; }
+    std::string line;
+    for (const auto& t : toks) {
+        const std::string tryl = line.empty() ? t.s : line + (t.space_before ? " " : "") + t.s;
+        if (!line.empty() && Surface::measure(tryl, size) > max_w) { lines.push_back(line); line = t.s; }
         else line = tryl;
-        word.clear();
-    };
-    for (char c : text) { if (c == ' ') flush_word(); else word += c; }
-    flush_word();
+    }
     if (!line.empty()) lines.push_back(line);
     return lines;
 }
@@ -312,6 +349,7 @@ void Ui::mg_open_preview(const std::set<std::string>& keys) {
     mg_pv_games_.clear();
     mg_pv_places_.clear();
     mg_pv_copies_.clear();
+    mg_pv_lone_.clear();
     std::map<std::string, std::size_t> place_at;
     for (const auto& g : mg_sum_["games"].items()) {
         const std::string gk = gkey(g);
@@ -335,6 +373,13 @@ void Ui::mg_open_preview(const std::set<std::string>& keys) {
             mg_pv_places_[it->second].bytes += bytes;
         }
         pg.keep = mine - pg.remove;
+        // 3.2.64 : ce qui reste hors console : les copies gardées (d'ici, d'un autre compte, sur l'autre PS5) et celles que
+        // l'autre PS5 a rangées ailleurs. Une seule : seconde confirmation.
+        if (pg.remove > 0) {
+            std::int64_t left = g["peer_copies"].as_int();
+            for (const auto& c : g["copies"].items()) if (!ch.count(ckey(c)) && c["complete"].as_bool(true)) ++left;
+            if (left == 1) mg_pv_lone_.push_back(pg.title);
+        }
         mg_pv_games_.push_back(std::move(pg));
     }
     if (mg_pv_copies_.empty()) { toast(tr("Rien à nettoyer dans la sélection")); return; }
@@ -351,7 +396,7 @@ void Ui::mg_delete_next(std::size_t i) {
     b.set("confirm", true);
     model_.command("POST", "/api/v2/backups/delete", b.dump(), [this, i](const std::string& e, const std::string&) {
         if (e.empty()) ++mg_del_done_;
-        else if (e.find("protég") != std::string::npos) ++mg_del_skipped_;  // 409 : copie protégée, gardée
+        else if (e.find("protég") != std::string::npos || e.find("dernière copie") != std::string::npos || e.find("seule copie") != std::string::npos) ++mg_del_skipped_;  // 409 : protégée, ou la dernière de son jeu ou de sa partie (3.2.63) : gardée
         else { ++mg_del_failed_; std::lock_guard<std::mutex> l(async_mu_); mg_del_error_ = e; }
         mg_delete_next(i + 1);
     });
@@ -363,7 +408,7 @@ void Ui::mg_finish_delete() {
     mg_preview_ = false;
     mg_del_finished_ = false;
     std::string msg = trf("%d copie(s) mise(s) à la corbeille (30 jours)", mg_del_done_.load());
-    if (mg_del_skipped_) msg += " · " + trf("%d protégée(s), gardée(s)", mg_del_skipped_.load());
+    if (mg_del_skipped_) msg += " · " + trf("%d gardée(s) : protégée ou dernière copie", mg_del_skipped_.load());
     if (mg_del_failed_) { std::lock_guard<std::mutex> l(async_mu_); msg += " · " + trf("%d refusée(s) : %s", mg_del_failed_.load(), mg_del_error_.c_str()); }
     toast(msg);
     mg_gsel_.clear();
@@ -529,7 +574,7 @@ void Ui::draw_mg_overview(Surface& s, int x, int w) {
             s.text(font_, margin + Surface::measure(trf("%d coché(s)", ng), small) + 48, 955, trf("%d copie(s) · libère %s", nc, size_text(bytes).c_str()), small, color::text);
         }
     }
-    draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L2 : cocher")}, {2, next.c_str()}, {3, tr("Tout comparer")}, {-1, tr("Options : actions")}, {-1, tr("R2 : doublons…")}, {1, tr("Retour")}});
+    draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L2 : cocher")}, {2, next.c_str()}, {3, tr("Tout comparer")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
 }
 
 // Corbeille de chaque disque USB et du NAS, par jour ; Croix remet la copie à sa place.
@@ -769,12 +814,12 @@ void Ui::draw_mg_game(Surface& s, int x, int w) {
     }
     const bool focus_peer = focus >= 0 && copies[rows[static_cast<std::size_t>(focus)].idx]["on_peer"].as_bool();  // copie rangée sur l'autre PS5
     if (focus_peer) draw_footer(s, {{0, tr("Récupérer ici…")}, {3, tr("Comparer ce jeu")}, {1, tr("Retour")}});
-    else if (!ch.empty()) draw_footer(s, {{0, tr("Restaurer")}, {-1, tr("L2 : cocher")}, {3, tr("Comparer ce jeu")}, {-1, tr("R2 : cochées à la corbeille…")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else if (!ch.empty()) draw_footer(s, {{0, tr("Restaurer")}, {-1, tr("L2 : cocher")}, {3, tr("Comparer ce jeu")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
     else draw_footer(s, {{0, tr("Restaurer")}, {-1, tr("L2 : cocher")}, {3, tr("Comparer ce jeu")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});  // supprimer : dans Options  // △ et R2 marchaient sans être annoncés
 }
 
 void Ui::draw_mg_preview(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1160, x = (1920 - w) / 2;
     const int shown = std::min(6, static_cast<int>(mg_pv_games_.size())), more = static_cast<int>(mg_pv_games_.size()) - shown;
     const std::string note = tr("Les copies vont dans « PBC Backup/Corbeille » du même disque ou NAS et peuvent être remises pendant 30 jours. Les copies protégées et celles d'un autre compte ne sont jamais touchées.");
@@ -826,9 +871,8 @@ void Ui::draw_mg_preview(Surface& s) {
             bx += bw + 16;
         }
     }
-    s.rect(0, 990, 1920, 90, color::bg);
     if (mg_deleting_) draw_footer(s, {{-1, tr("Une copie après l'autre…")}});
-    else draw_footer(s, {{0, tr("Valider")}, {-1, tr("Gauche / droite")}, {1, tr("Annuler")}});
+    else draw_footer(s, {{0, tr("Valider")}, {1, tr("Annuler")}});
 }
 
 void Ui::input_manage(std::uint32_t k) {
@@ -863,12 +907,22 @@ void Ui::input_manage(std::uint32_t k) {
             std::string note = trf("%d copie(s), %s.", static_cast<int>(mg_pv_copies_.size()), size_text(total).c_str()) + " " +
                                tr("Ce sont des sauvegardes (des copies), pas la partie active sur la console. Elles vont à la corbeille de leur disque pendant 30 jours.");
             if (!nas.empty()) note += " " + std::string(tr("Une partie est sur le NAS : elle va dans la corbeille du NAS."));
-            open_hold_confirm(tr("Mettre ces copies à la corbeille ?"), note, [this] {
-                mg_deleting_ = true;
-                mg_del_done_ = mg_del_skipped_ = mg_del_failed_ = 0;
-                mg_del_finished_ = false;
-                mg_delete_next(0);
-            });
+            auto hold = [this, note] {
+                open_hold_confirm(tr("Mettre ces copies à la corbeille ?"), note, [this] {
+                    mg_deleting_ = true;
+                    mg_del_done_ = mg_del_skipped_ = mg_del_failed_ = 0;
+                    mg_del_finished_ = false;
+                    mg_delete_next(0);
+                });
+            };
+            if (mg_pv_lone_.empty()) { hold(); return; }
+            // 3.2.64 : seconde confirmation : après ce nettoyage, un jeu n'aurait plus qu'une copie hors de la console.
+            std::string names;
+            for (std::size_t i = 0; i < mg_pv_lone_.size() && i < 3; ++i) names += (i ? ", " : "") + mg_pv_lone_[i];
+            if (mg_pv_lone_.size() > 3) names += ", …";
+            open_actions(trf("Il ne restera qu'une seule copie de %d jeu(x)", static_cast<int>(mg_pv_lone_.size())),
+                         {{tr("Annuler"), [this] { toast(tr("Rien n'a été supprimé")); }}, {tr("Supprimer quand même"), hold}});
+            popup_note_ = names + " — " + tr("hors de la console, il ne restera qu'une copie. Si elle se perd, la partie est perdue.");
         }
         return;
     }
@@ -984,6 +1038,28 @@ void Ui::input_manage(std::uint32_t k) {
             };
             std::vector<std::pair<std::string, std::function<void()>>> acts;
             acts.push_back({tr("Remettre à sa place"), [this] { input_manage(key::cross); }});
+            {   // 3.2.63 : tout ce qui est parti ce jour-là, sur cet endroit, en une fois
+                const std::string day = (*items[static_cast<std::size_t>(mg_trow_)].second)["day"].as_string();
+                int nday = 0;
+                if (const auto it = mg_trash_.find(place); it != mg_trash_.end()) for (const auto& t : it->second.items()) if (t["day"].as_string() == day) ++nday;
+                const std::string shown = day.size() == 10 ? day.substr(8, 2) + "/" + day.substr(5, 2) : day;
+                if (nday > 1) acts.push_back({trf("Tout remettre du %s (%d)", shown.c_str(), nday), [this, place, day] {
+                    Json b = Json::object();
+                    b.set("place", place);
+                    b.set("day", day);
+                    mg_trash_loading_.insert(place);
+                    model_.command("POST", "/api/v2/trash/restore-day", b.dump(), [this, place](const std::string& e, const std::string& body) {
+                        Json r;
+                        if (!e.empty() || !Json::parse(body, r)) post_toast(e.empty() ? std::string(tr("réponse illisible")) : e);
+                        else post_toast(trf("%d copie(s) remise(s) à leur place", static_cast<int>(r["restored"].as_int())) +
+                                        (r["refused"].as_int() ? " · " + trf("%d refusée(s) : %s", static_cast<int>(r["refused"].as_int()), r["last_error"].as_string().c_str()) : std::string()));
+                        mg_sum_dirty_ = true;
+                        mg_request_trash(place);
+                    });
+                    overview_loaded_ = 0;
+                    toast(tr("Remise en place…"));
+                }});
+            }
             acts.push_back({tr("Supprimer définitivement…"), [this, del, path, bundle] {
                 open_hold_confirm(tr("Supprimer définitivement ?"), trf("« %s » sera effacée pour de bon : elle ne pourra plus être remise.", bundle.c_str()), [del, path] {
                     Json b = Json::object();
@@ -1084,7 +1160,7 @@ void Ui::set_ignored(const Item& it, bool on) {
 }
 
 void Ui::draw_mg_ignore(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1100, x = (1920 - w) / 2;
     const int n = static_cast<int>(mg_ign_targets_.size());
     const std::string text = n > 1 ? trf("Ces %d éléments ne seront plus sauvegardés ni proposés. Leurs sauvegardes (parties et copies complètes) peuvent aller à la corbeille (30 jours) sur tous les disques et le NAS.", n)
@@ -1110,7 +1186,6 @@ void Ui::draw_mg_ignore(Surface& s) {
         }
         yy += 72;
     }
-    s.rect(0, 990, 1920, 90, color::bg);
     if (mg_ign_busy_) draw_footer(s, {{-1, tr("Un moment : le NAS peut être long…")}});
     else draw_footer(s, {{0, tr("Choisir")}, {1, tr("Annuler")}});
 }
@@ -1254,6 +1329,8 @@ void Ui::mg_actions(const Json* focus) {
         acts.push_back({tr("Détails"), [this, gk] { mg_screen_ = 1; mg_game_ = gk; mg_crow_ = 0; mg_back_tab_ = -1; }});
     }
     acts.push_back({tr("Tout comparer"), [this] { mg_compare_all(); }});
+    acts.push_back({tr("Corbeille"), [this] { mg_go_trash(); }});  // B22 : elle a quitté la droite, elle reste à un geste
+    acts.push_back({tr("Sauvegarde complète"), [this] { mg_go_full(); }});
     acts.push_back({ng ? tr("Tout décocher") : tr("Tout cocher"), [this] {
         if (!mg_gsel_.empty()) { mg_gsel_.clear(); return; }
         const Json& games = mg_sum_["games"];
@@ -1469,8 +1546,10 @@ std::vector<Ui::MgChip> Ui::mg_chips() const {
         out.push_back({i, f, false, size[f]});
     }
     out.push_back({-1, "compare", false, 0});  // Comparer et trier
-    // Ordre : Partout, Cette PS5, les autres PS5, le NAS, le nuage, Comparer et trier ; la Corbeille reste la dernière (à droite).
-    auto rank = [](const std::string& f) { return f == "all" ? 0 : f == "ps5" ? 1 : f.rfind("peer:", 0) == 0 ? 2 : f == "nas" ? 3 : f == "cloud" ? 4 : f == "compare" ? 8 : f == "trash" ? 9 : 5; };
+    out.push_back({-2, "full", false, 0});     // B22 : Sauvegarde complète
+    // Ordre : Partout, Cette PS5, les autres PS5, le NAS, le nuage, la Corbeille (B22 : elle défile avec les endroits,
+    // donc aussi dans « + N de plus »), puis à droite Comparer et trier et Sauvegarde complète.
+    auto rank = [](const std::string& f) { return f == "all" ? 0 : f == "ps5" ? 1 : f.rfind("peer:", 0) == 0 ? 2 : f == "nas" ? 3 : f == "cloud" ? 4 : f == "trash" ? 6 : f == "compare" ? 8 : f == "full" ? 9 : 5; };
     std::stable_sort(out.begin(), out.end(), [&](const MgChip& a, const MgChip& b) { return rank(a.fam) < rank(b.fam); });
     return out;
 }
@@ -1478,7 +1557,9 @@ std::vector<Ui::MgChip> Ui::mg_chips() const {
 void Ui::draw_backups_tab(Surface& s) {
     if (!overview_loaded_ || now_ - overview_loaded_ > 15000) load_overview();
     const int x = margin, w = 1920 - 2 * margin;
+    if (mg_full_open_) { draw_tr_full(s); return; }  // B22 : l'écran à cocher de Transferts, ouvert d'ici
     if (mg_screen_ == 1) { s.text(font_, margin, 112, tr("Détails"), title, color::text); draw_manage(s, x, w); return; }
+    if (!start_at_ || now_ - start_at_ > 60000) load_start();  // B22 : la carte « Sauvegarde complète » (dernière de cette PS5)
     {
         draw_page_head(s, tr("Sauvegardes"), tr("Vos copies : sur la console, le NAS, le nuage et l'autre PS5."));
     }
@@ -1486,18 +1567,19 @@ void Ui::draw_backups_tab(Surface& s) {
     const auto pl = mg_places();
     const int n = static_cast<int>(pl.size()) + 2;
     mg_place_ = std::clamp(mg_place_, 0, n - 1);
-    // Bulles groupées : une par famille ; la Corbeille reste toujours visible, à droite ; les autres défilent à sa gauche.
+    // Bulles groupées : une par famille ; Comparer et Sauvegarde complète restent toujours visibles, à droite ; les autres
+    // (la Corbeille comprise) défilent à leur gauche.
     const auto chips = mg_chips();
     const int nc = static_cast<int>(chips.size());
     mg_chip_ = std::clamp(mg_chip_, 0, std::max(0, nc - 1));
     if (mg_zone_ != 0) for (int c = 0; c < nc; ++c) {
         const MgChip& cc = chips[static_cast<std::size_t>(c)];
-        if (mg_compare_ ? cc.fam == "compare" : (!cc.group && cc.fam != "compare" && cc.old == mg_place_)) mg_chip_ = c;
+        if (mg_full_ ? cc.fam == "full" : mg_compare_ ? cc.fam == "compare" : (!cc.group && cc.fam != "compare" && cc.fam != "full" && cc.old == mg_place_)) mg_chip_ = c;
     }
-    const int gap = 18, cw = (w - 4 * gap) / 5, ch = 112, cy = 196;  // cinq bulles de front : endroits, puis Comparer et Corbeille
-    // Comparer et trier et la Corbeille : toujours visibles à droite (les endroits défilent à gauche).
+    const int gap = 18, cw = (w - 4 * gap) / 5, ch = 112, cy = 196;  // cinq bulles de front : endroits, puis Comparer et Sauvegarde complète
+    // Comparer et trier et Sauvegarde complète : toujours visibles à droite (les endroits défilent à gauche).
     const bool has_cmp = nc >= 2 && chips[static_cast<std::size_t>(nc - 2)].fam == "compare";
-    // Comparer et trier et la Corbeille : deux bulles entières, côte à côte, toujours visibles à droite (propriétaire, 16/11).
+    // Comparer et trier et Sauvegarde complète : deux bulles entières, côte à côte, toujours visibles à droite (16/11, B22).
     const int tcw = cw;  // les deux outils : même largeur (le texte tient, pas de trou dans la rangée)
     const int tools = has_cmp ? 2 : 1, tools_w = tools * tcw + (tools - 1) * gap;
     const int places = nc - tools, slots = std::max(1, (w - tools_w) / (cw + gap));  // bulles qui tiennent à gauche
@@ -1509,10 +1591,11 @@ void Ui::draw_backups_tab(Surface& s) {
     std::vector<int> shown;
     for (int c = first; c < places && c < first + per; ++c) shown.push_back(c);
     if (has_cmp) shown.push_back(nc - 2);  // Comparer et trier (en haut à droite)
-    shown.push_back(nc - 1);  // Corbeille (en bas à droite, ou pleine hauteur sans Comparer)
+    shown.push_back(nc - 1);  // B22 : Sauvegarde complète (à la place de la Corbeille, qui défile avec les endroits)
     auto chip_name = [&](const MgChip& c) -> std::string {
         if (c.group) return c.fam == "ps5" ? std::string(tr("Cette PS5")) : c.fam == "cloud" ? std::string(tr("Nuage")) : c.fam.rfind("peer:", 0) == 0 ? peer_name(c.fam) : std::string("NAS");
         if (c.fam == "compare") return tr("Comparer");
+        if (c.fam == "full") return tr("Sauvegarde complète");
         if (c.old <= 0) return tr("Partout");
         if (c.old >= n - 1) return tr("Corbeille");
         const Place& p = *pl[static_cast<std::size_t>(c.old - 1)];
@@ -1520,7 +1603,7 @@ void Ui::draw_backups_tab(Surface& s) {
     };
     auto chip_dev = [&](const MgChip& c) -> int {
         if (c.group) return c.fam == "ps5" || c.fam.rfind("peer:", 0) == 0 ? dev_internal : c.fam == "cloud" ? dev_cloud : dev_nas;
-        if (c.fam == "compare" || c.old <= 0 || c.old >= n - 1) return -1;
+        if (c.fam == "compare" || c.fam == "full" || c.old <= 0 || c.old >= n - 1) return -1;
         const Place& p = *pl[static_cast<std::size_t>(c.old - 1)];
         return p.type == "ftp" ? (cloud_proto(p.protocol) ? cloud_dev(p.protocol, p.service) : dev_nas) : p.type == "usb" ? dev_usb : dev_internal;
     };
@@ -1551,18 +1634,19 @@ void Ui::draw_backups_tab(Surface& s) {
     for (std::size_t si = 0; si < shown.size(); ++si) {
         const MgChip& chip = chips[static_cast<std::size_t>(shown[si])];
         const int i = chip.old;
-        const bool tool = shown[si] >= places;  // Comparer ou Corbeille : à droite
+        const bool tool = shown[si] >= places;  // Comparer ou Sauvegarde complète : à droite
         const bool half = false;  // plus de demi-cartes empilées
         const int bw = tool ? tcw : cw;
         const int cx = !tool ? x + static_cast<int>(si) * (cw + gap) : shown[si] == nc - 1 ? x + w - tcw : x + w - tools_w;
         const int hh = (ch - 8) / 2;
         const int ccy = !half ? cy : shown[si] == nc - 2 ? cy : cy + hh + 8, cch = half ? hh : ch;
-        bool sel = !chip.group && chip.fam != "compare" && i == mg_place_ && !mg_compare_;
+        bool sel = !chip.group && chip.fam != "compare" && chip.fam != "full" && i == mg_place_ && !mg_compare_ && !mg_full_;
         if (chip.fam == "compare") sel = mg_compare_;
+        if (chip.fam == "full") sel = mg_full_;
         if (chip.group) for (int j = 0; j < n; ++j) if (j == mg_place_ && mg_fam(j) == chip.fam) sel = true;  // l'endroit choisi est dans cette famille
         const bool focus = shown[si] == mg_chip_ && mg_zone_ == 0;
         std::string name, sub, sub2;
-        std::uint32_t sub_col = color::text;
+        std::uint32_t sub_col = color::text, sub2_col = chip.group ? color::accent : color::muted;
         int dev = -1;
         // Chaque bulle dit la même chose : combien de copies elle contient (celles de ce compte), puis une précision.
         auto copies_at = [&](const Place& p) -> int {
@@ -1584,6 +1668,20 @@ void Ui::draw_backups_tab(Surface& s) {
             name = tr("Comparer · trier");
             sub = left ? trf("%d à comparer", left) : std::string(tr("Tout est comparé"));
             sub_col = left ? color::warn : color::ok;
+        }
+        else if (chip.fam == "full") {  // B22 : la dernière sauvegarde complète de cette PS5 (étape « full » de /start)
+            std::int64_t at = 0;
+            bool ver = false;
+            for (const auto& st : start_["steps"].items()) if (st["id"].as_string() == "full") { at = st["at"].as_int(); ver = st["verified"].as_bool(); }
+            const auto fs = pbc::full_card::state(at, ver, static_cast<std::int64_t>(std::time(nullptr)));
+            name = tr("Sauvegarde complète");
+            dev = dev_internal;  // 1/12 (propriétaire) : une sauvegarde de toute la PS5, donc l'image de la PS5
+            if (fs == pbc::full_card::never) { sub = tr("Jamais faite"); sub_col = color::warn; }
+            else {
+                sub = short_date(at);
+                sub2 = fs == pbc::full_card::verified ? tr("vérifiée") : fs == pbc::full_card::old ? tr("ancienne") : tr("incomplète");
+                sub2_col = pbc::full_card::warn(fs) ? color::warn : color::ok;
+            }
         }
         else if (i == 0) {
             int all = 0;
@@ -1659,9 +1757,10 @@ void Ui::draw_backups_tab(Surface& s) {
             if (lines.size() > 1) s.text(font_, tx, ccy + 38, lines[1], small, color::text, room);
         } else s.text(font_, tx, ny + 4, name, small, color::text, room);
         s.text(font_, tx, two ? ccy + 46 : ccy + 72, sub, small, sub_col, cx + bw - tx - 14);
-        if (two) s.text(font_, tx, ccy + 76, sub2, small, chip.group ? color::accent : color::muted, cx + bw - tx - 14);
+        if (two) s.text(font_, tx, ccy + 76, sub2, small, sub2_col, cx + bw - tx - 14);
     }
     // (d'autres endroits : la carte d'aperçu ci-dessus les montre)
+    if (mg_full_) { draw_mg_full(s, x, w, 334); return; }
     if (mg_in_trash()) {
         draw_mg_trash(s, x, w, 334);
         return;
@@ -1911,6 +2010,13 @@ void Ui::open_compare(const std::string& title_id, const std::string& item) {
 }
 
 void Ui::input_backups_tab(std::uint32_t k) {
+    if (mg_full_open_) {  // B22 : l'écran à cocher de Transferts, ouvert d'ici
+        input_transfers(k);
+        if (tr_screen_ == 0) mg_full_close(true);                     // ○ : retour à la vue
+        else if (tr_screen_ != 3) { mg_full_open_ = false; tab_ = transfers; }  // lancé : le suivi est dans Transferts
+        return;
+    }
+    if (mg_full_ && mg_screen_ == 0 && mg_zone_ == 1 && !mg_preview_ && !mg_ign_open_) { input_mg_full(k); return; }
     if (mg_compare_ && mg_screen_ == 0 && mg_zone_ == 1 && !mg_preview_ && !mg_ign_open_) { input_mg_compare(k); return; }
     if (mg_screen_ == 1 || mg_zone_ == 1) { input_manage(k); return; }
     const auto chips = mg_chips();
@@ -1920,15 +2026,17 @@ void Ui::input_backups_tab(std::uint32_t k) {
         mg_chip_ = (k & key::left) ? std::max(0, mg_chip_ - 1) : std::min(nc - 1, mg_chip_ + 1);
         const MgChip& c = chips[static_cast<std::size_t>(mg_chip_)];
         mg_compare_ = c.fam == "compare";
-        if (mg_compare_) { mg_place_ = 0; mg_cmp_row_ = 0; }  // toutes les copies, partout
+        mg_full_ = c.fam == "full";
+        if (mg_full_) { mg_full_row_ = -1; mg_full_btn_ = 0; }
+        else if (mg_compare_) { mg_place_ = 0; mg_cmp_row_ = 0; }  // toutes les copies, partout
         else if (!c.group) { mg_place_ = c.old; mg_row_ = mg_trow_ = 0; }  // une bulle de famille ne change rien tant qu'on ne l'ouvre pas
         if (mg_in_trash()) mg_trash_.clear();
         return;
     }
     if ((k & key::circle) && !mg_open_.empty()) { mg_open_.clear(); mg_chip_ = 0; mg_place_ = 0; return; }  // refermer la famille
-    // Comparer et trier ou Corbeille choisie : Rond revient aux endroits (Partout).
-    if ((k & key::circle) && (chips[static_cast<std::size_t>(mg_chip_)].fam == "compare" || mg_chip_ == nc - 1)) {
-        mg_chip_ = 0; mg_compare_ = false; mg_place_ = 0; mg_row_ = 0;
+    // Comparer et trier, Sauvegarde complète ou Corbeille choisie : Rond revient aux endroits (Partout).
+    if ((k & key::circle) && (chips[static_cast<std::size_t>(mg_chip_)].fam == "compare" || chips[static_cast<std::size_t>(mg_chip_)].fam == "full" || mg_in_trash())) {
+        mg_chip_ = 0; mg_compare_ = mg_full_ = false; mg_place_ = 0; mg_row_ = 0;
         return;
     }
     if (mg_chip_ < nc && chips[static_cast<std::size_t>(mg_chip_)].group) {
@@ -1940,6 +2048,13 @@ void Ui::input_backups_tab(std::uint32_t k) {
         }
         return;
     }
+    if (mg_full_) {  // B22 : Croix ou Bas descend dans la vue ; △ Sauvegarder maintenant ; □ revient à « Tous »
+        if (k & (key::cross | key::down)) { mg_zone_ = 1; mg_full_row_ = -1; return; }
+        if (k & key::triangle) { mg_open_full(0); return; }
+        if (k & key::square) { mg_full_ = false; mg_chip_ = 0; mg_place_ = 0; mg_view_ = 0; mg_row_ = 0; return; }
+        if (k & key::options) { mg_zone_ = 1; mg_actions(nullptr); mg_zone_ = 0; }
+        return;
+    }
     if (mg_compare_) {  // bulle entière comme les autres : Croix ou Bas descend dans la liste
         if (k & (key::cross | key::down)) { mg_zone_ = 1; return; }
         if (k & key::square) { mg_cfilter_ = (mg_cfilter_ + 1) % 8; mg_cmp_row_ = 0; }
@@ -1948,7 +2063,14 @@ void Ui::input_backups_tab(std::uint32_t k) {
     }
     if (k & (key::down | key::cross)) { mg_zone_ = 1; return; }
     if (mg_in_trash()) { if (k & key::triangle) mg_trash_.clear(); return; }
-    if (k & key::square) { mg_view_ = (mg_view_ + 1) % 4; mg_row_ = 0; return; }
+    if (k & key::square) {  // vue suivante ; B22 : après « À vérifier », la vue « Sauvegarde complète », puis « Tous »
+        if (mg_view_ == 3) {
+            mg_view_ = 0; mg_full_ = true; mg_compare_ = false; mg_full_row_ = -1;
+            for (int c = 0; c < nc; ++c) if (chips[static_cast<std::size_t>(c)].fam == "full") mg_chip_ = c;
+            return;
+        }
+        mg_view_ = (mg_view_ + 1) % 4; mg_row_ = 0; return;
+    }
     if (k & key::options) {  // sur la carte d'une autre PS5 : synchroniser les copies avec elle
         const auto pl = mg_places();
         if (mg_place_ >= 1 && mg_place_ <= static_cast<int>(pl.size()) && pl[static_cast<std::size_t>(mg_place_ - 1)]->type == "peerconsole") {
@@ -2086,7 +2208,6 @@ void Ui::mg_tidy_locks() {
     for (const auto& x : mg_sum_["games"].items()) if (!mg_tidy_rows_.empty() && gkey(x) == mg_tidy_rows_[0].gk) { g = &x; break; }
     for (auto& r : mg_tidy_rows_) {
         int holders = 0;
-        if (g && (*g)["console"]["group"].as_string() == r.letter) ++holders;
         if (g) for (const auto& c : (*g)["copies"].items()) if (c["on_peer"].as_bool() && c["group"].as_string() == r.letter) ++holders;
         for (const auto& o : mg_tidy_rows_) if (&o != &r && o.keep && o.letter == r.letter) ++holders;
         r.lock = r.keep && holders == 0;
@@ -2109,9 +2230,9 @@ void Ui::mg_tidy_apply() {
         for (auto i : mg_cmp_rows()) {
             const Json& g = mg_sum_["games"][i];
             const auto by = spread_of(g);
-            // Ce qui reste de chaque partie : la console, l'autre PS5, et les copies sur les endroits gardés.
+            // Ce qui reste de chaque partie : l'autre PS5 et les copies sur les endroits gardés. 3.2.63 (défaut grave) : jamais la
+            // console, qui n'est pas une copie — toutes les copies d'une partie partaient si ses endroits étaient tous décochés.
             std::set<std::string> stays;
-            stays.insert(g["console"]["group"].as_string());
             for (const auto& c : g["copies"].items()) {
                 if (c["other_account"].is_string()) continue;
                 if (c["on_peer"].as_bool() || !off.count(c["place"].as_string()) || mg_protected_.count(ckey(c))) stays.insert(c["group"].as_string());
@@ -2132,7 +2253,7 @@ void Ui::mg_tidy_apply() {
 }
 
 void Ui::draw_mg_tidy(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1200, x = (1920 - w) / 2, per = 8;
     const int n = static_cast<int>(mg_tidy_rows_.size());
     const int shown = std::min(n, per), first = std::clamp(mg_tidy_row_ - per + 1, 0, std::max(0, n - per));
@@ -2160,7 +2281,6 @@ void Ui::draw_mg_tidy(Surface& s) {
         s.text(font_, x + w - 56 - tw + 15, yy + 22, tag, small, r.keep ? color::ok : color::muted);
         yy += 78;
     }
-    s.rect(0, 990, 1920, 90, color::bg);
     draw_footer(s, {{0, tr("Cocher / décocher")}, {2, tr("Appliquer (aperçu avant)")}, {1, tr("Annuler")}});
 }
 
@@ -2607,6 +2727,160 @@ void Ui::share_hub_list(std::vector<Item> list, const std::string& what) {
     }
     a.push_back({tr("Annuler"), [] {}});
     open_actions(trf("%s · %d", what.c_str(), static_cast<int>(list.size())), std::move(a));
+}
+
+// ---- B22 (29/11, maquette validée) : Sauvegardes › Sauvegarde complète ------------------------------------------------
+// En haut, cette PS5 : la dernière archive (date, endroit, taille, vérifiée, ce qui n'a pas été pris), le plan « full » et
+// quatre gestes ; dessous, les archives de chaque PS5 (la liste de Transferts › Sauvegarde complète › Restaurer).
+
+const Json* Ui::mg_full_mine() const {
+    for (const auto& a : fr_archives_["archives"].items()) if (a["mine"].as_bool()) return &a;  // la plus récente d'abord
+    return nullptr;
+}
+
+void Ui::mg_go_trash() {  // la Corbeille : elle défile avec les endroits (et dans « + N de plus »)
+    const auto pl = mg_places();
+    mg_full_ = mg_compare_ = false;
+    mg_open_.clear();
+    mg_place_ = static_cast<int>(pl.size()) + 1;
+    mg_zone_ = 0; mg_row_ = mg_trow_ = 0;
+    mg_trash_.clear();
+    const auto chips = mg_chips();
+    for (int c = 0; c < static_cast<int>(chips.size()); ++c) if (chips[static_cast<std::size_t>(c)].fam == "trash") mg_chip_ = c;
+}
+
+void Ui::mg_go_full() {
+    mg_full_ = true; mg_compare_ = false; mg_zone_ = 0; mg_full_row_ = -1; mg_full_btn_ = 0;
+    const auto chips = mg_chips();
+    for (int c = 0; c < static_cast<int>(chips.size()); ++c) if (chips[static_cast<std::size_t>(c)].fam == "full") mg_chip_ = c;
+}
+
+void Ui::mg_full_close(bool back) {  // l'écran de Transferts refermé : Transferts revient comme on l'avait laissé
+    mg_full_open_ = false;
+    tr_screen_ = mg_full_prev_screen_;
+    tr_zone_ = mg_full_prev_zone_;
+    if (back) { mg_full_ = true; mg_zone_ = 1; }
+}
+
+void Ui::mg_full_plan() {
+    for (const auto& p : plans_) if (p["rule"].as_string() == "full") { open_plan_editor(p); return; }
+    // Aucun plan : un plan du dimanche, désactivé tant qu'il n'est pas réglé et enregistré (rien n'est créé tout seul).
+    Json p = Json::object();
+    p.set("name", tr("Sauvegarde complète du dimanche"));
+    p.set("timing", "weekly");
+    p.set("weekdays", 64);
+    p.set("minute_of_day", 3 * 60);
+    p.set("rule", "full");
+    p.set("items", Json::array());
+    p.set("parts", Json::array());
+    p.set("keep", 4);
+    p.set("enabled", false);
+    open_plan_editor(p);
+}
+
+void Ui::draw_mg_full(Surface& s, int x, int w, int y0) {
+    bool verifying = false;
+    for (const auto& a : fr_archives_["archives"].items()) if (a["check"]["state"].as_string() == "running") verifying = true;
+    fr_archives_load(verifying);
+    if (!plans_loaded_ || now_ - plans_loaded_ > 60000) load_plans();
+    const Json* mine = mg_full_mine();
+    if (mine) {  // le bilan de la dernière archive : ce qui n'a pas été pris (lu une fois par archive)
+        const std::string key = (*mine)["place"].as_string() + "|" + (*mine)["bundle"].as_string();
+        if (key != mg_full_rep_key_) {
+            mg_full_rep_key_ = key;
+            mg_full_rep_ = Json();
+            model_.command("GET", "/api/v2/fullbackup/report?place=" + url_encode((*mine)["place"].as_string()) + "&bundle=" + url_encode((*mine)["bundle"].as_string()), "",
+                           [this, key](const std::string& e, const std::string& body) {
+                               Json j;
+                               if (!e.empty() || !Json::parse(body, j) || !j.is_object()) return;
+                               post_ui([this, key, j] { if (key == mg_full_rep_key_) mg_full_rep_ = j; });
+                           });
+        }
+    }
+    const int ph = 262;
+    s.rect(x, y0, w, ph, color::panel, 22);
+    s.outline(x, y0, w, ph, mg_zone_ == 1 && mg_full_row_ < 0 ? color::accent : color::line, 22, mg_zone_ == 1 && mg_full_row_ < 0 ? 2 : 1);
+    s.text(font_, x + 32, y0 + 18, tr("CETTE PS5"), small, color::accent);
+    if (!mine) {
+        s.text(font_, x + 32, y0 + 50, fr_loading_ && !fr_archives_.is_object() ? tr("Recherche des sauvegardes complètes…") : tr("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder »."), large, color::text, w - 64);
+    } else {
+        const Json& a = *mine;
+        s.text(font_, x + 32, y0 + 50, trf("Dernière sauvegarde complète : %s", short_date(a["created_unix"].as_int()).c_str()), large, color::text, w - 64);
+        std::string where = a["place"].as_string();
+        for (const auto& d : tr_devices()) if (d.id == where) { where = d.name; break; }
+        const std::string st = a["state"].as_string();
+        const bool ok = st == "complete";
+        std::string line = where + " · " + size_text(static_cast<std::uint64_t>(a["bytes"].as_int())) + " · ";
+        line += ok ? tr("vérifiée fichier par fichier") : st == "partial" ? tr("incomplète") : tr("ancienne version : lue en partie");
+        s.text(font_, x + 32, y0 + 100, line, body, ok ? color::ok : color::warn, w - 64);
+        std::string skipped;
+        for (const auto& c : mg_full_rep_["skipped"].items()) skipped += (skipped.empty() ? "" : ", ") + std::string(tr(mg_full_rep_["categories"][c.as_string()]["label"].as_string().c_str()));
+        if (!skipped.empty()) s.text(font_, x + 32, y0 + 138, trf("Pas dans cette archive : %s", skipped.c_str()), small, color::muted, w - 64);
+        else if (mg_full_rep_.is_object()) s.text(font_, x + 32, y0 + 138, tr("Rien n'a été laissé de côté."), small, color::muted, w - 64);
+    }
+    {   // le plan « full » de cette PS5
+        const Json* plan = nullptr;
+        for (const auto& p : plans_) if (p["rule"].as_string() == "full") { plan = &p; break; }
+        std::string pl;
+        std::uint32_t col = color::muted;
+        if (!plan) pl = tr("Aucun plan : « Régler le plan… » en prépare un, désactivé tant que vous ne l'avez pas enregistré.");
+        else if (!(*plan)["enabled"].as_bool(true)) pl = trf("Plan « %s » : désactivé", (*plan)["name"].as_string().c_str());
+        else {
+            const std::int64_t nx = (*plan)["next_run"].as_int();
+            pl = nx > 0 ? trf("Plan « %s » : activé · prochain passage %s", (*plan)["name"].as_string().c_str(), short_date(nx).c_str())
+                        : trf("Plan « %s » : activé", (*plan)["name"].as_string().c_str());
+            col = color::ok;
+        }
+        s.text(font_, x + 32, y0 + 168, pl, small, col, w - 64);
+    }
+    static const char* btns[4] = {N_("Sauvegarder maintenant"), N_("Restaurer…"), N_("Régler le plan…"), N_("Choisir les éléments…")};
+    int bx = x + 32;
+    for (int i = 0; i < 4; ++i) {
+        const int bw = Surface::measure(tr(btns[i]), body) + 56;
+        const bool f = mg_zone_ == 1 && mg_full_row_ < 0 && mg_full_btn_ == i;
+        s.rect(bx, y0 + 198, bw, 48, i == 0 ? color::accent2 : color::panel2, 24);
+        if (f) s.outline(bx - 4, y0 + 194, bw + 8, 56, color::accent, 28, 3);
+        s.text(font_, bx + 28, y0 + 208, tr(btns[i]), body, color::text);
+        bx += bw + 16;
+    }
+    const int ly = y0 + ph + 26;
+    s.text(font_, x, ly, tr("Les archives de chaque PS5 : ✕ pour voir le bilan et restaurer."), body, color::muted, w);
+    const int n = static_cast<int>(fr_archives_["archives"].size());
+    if (mg_full_row_ >= n) mg_full_row_ = n - 1;
+    if (!n && fr_archives_.is_object() && !fr_loading_) s.text(font_, x, ly + 50, tr("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder »."), body, color::muted, w);
+    draw_fr_rows(s, x, w, ly + 46, 3, std::max(0, mg_full_row_), mg_zone_ == 1 && mg_full_row_ >= 0);
+    if (mg_zone_ == 1 && mg_full_row_ >= 0) draw_footer(s, {{0, tr("Voir le plan")}, {3, tr("Sauvegarder maintenant")}, {2, tr("Tous")}, {1, tr("Retour")}});
+    else if (mg_zone_ == 1) draw_footer(s, {{0, tr("Choisir")}, {3, tr("Sauvegarder maintenant")}, {2, tr("Tous")}, {1, tr("Retour")}});
+    else draw_footer(s, {{0, tr("Ouvrir")}, {3, tr("Sauvegarder maintenant")}, {2, tr("Tous")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+}
+
+void Ui::input_mg_full(std::uint32_t k) {
+    const int n = static_cast<int>(fr_archives_["archives"].size());
+    if (k & key::triangle) { mg_open_full(0); return; }
+    if (k & key::square) { mg_full_ = false; mg_chip_ = 0; mg_place_ = 0; mg_view_ = 0; mg_row_ = 0; mg_zone_ = 0; return; }
+    if (k & key::circle) { mg_zone_ = 0; return; }
+    if (mg_full_row_ < 0) {  // la rangée de boutons
+        if (k & key::left) mg_full_btn_ = std::max(0, mg_full_btn_ - 1);
+        if (k & key::right) mg_full_btn_ = std::min(3, mg_full_btn_ + 1);
+        if (k & key::up) { mg_zone_ = 0; return; }
+        if ((k & key::down) && n) { mg_full_row_ = 0; return; }
+        if (k & key::cross) {
+            if (mg_full_btn_ == 0) mg_open_full(0);
+            else if (mg_full_btn_ == 1) mg_open_full(1);
+            else if (mg_full_btn_ == 2) mg_full_plan();
+            else mg_open_full(0, true);
+        }
+        return;
+    }
+    if (k & key::up) { if (mg_full_row_ == 0) mg_full_row_ = -1; else --mg_full_row_; return; }
+    if ((k & key::down) && mg_full_row_ + 1 < n) { ++mg_full_row_; return; }
+    if ((k & key::cross) && mg_full_row_ < n) {  // l'archive : son bilan et son plan, comme dans Restaurer
+        const int row = mg_full_row_;
+        mg_open_full(1);
+        fr_sel_ = row;
+        tr_zone_ = 1;
+        fr_open_archive();
+    }
 }
 
 }  // namespace app

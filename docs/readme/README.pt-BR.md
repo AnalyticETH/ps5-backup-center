@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- Nosso ShadowMount integrado (ShadowMountPlus 1.7, compilado por nós): quando o ShadowMountPlus instalado não está rodando, imagens e pastas de jogos são montadas e registradas mesmo assim — sem ganchos no sistema nem portas; o instalado tem prioridade assim que roda (Configurações › Montagem dos jogos). As configurações dele nunca são alteradas.
-- “Instalar…” para um jogo que está em outro lugar (NAS, nuvem, outro PS5), a partir de Arquivos: escolha o PS5 de destino e o disco; cópia verificada, depois montagem ou instalação pelo console. O NAS e a nuvem são origens, nunca destinos.
-- Web: “Instalar a partir deste PC…” (Arquivos) — um arquivo de jogo do PC (.pkg ou imagem) enviado ao PS5 e ao disco escolhidos, em partes, retomando após uma queda, depois montado ou instalado pelo console.
-- Configurações › Ferramentas do console: os payloads do Payload Manager e os que estão rodando — iniciá-los ou pará-los por aqui (kstuff e nosso motor protegidos, ShadowMountPlus parado com segurança), e abrir o Payload Manager; não é mais preciso reiniciar o console para relançar uma ferramenta.
-- Bibliotecas de jogos: uma pasta do NAS, de uma nuvem, de um disco USB ou do outro PS5, declarada em Arquivos; os jogos não instalados aparecem no Início e na Biblioteca («Para instalar»), prontos para instalar no PS5 e no disco escolhidos. Lida em segundo plano, nada ali é alterado. Cada .pkg é reconhecido pelo cabeçalho: jogo, atualização ou DLC (nunca confundido com o jogo: fica sob ele, instalável pelo console depois que o jogo estiver instalado), PS4 ou PS5, fake PKG ou pacote oficial; o Kraken só é oferecido para um jogo de PS5 em fake PKG; caso contrário, o motivo é informado.
-- «Instalar…» de outro lugar: escolher o formato (a imagem, o .pkg do jogo iniciado pelo Kraken ou instalado pelo console ou a imagem convertida em .pkg e depois instalada), com o tempo estimado; depois uma única tarefa com etapas numeradas (cópia, verificação, conversão, instalação), cada uma com sua barra, velocidade e tempo restante. Pode ser interrompida em qualquer etapa.
-- Em Downloads, “+ Adicionar um link” também aceita um link magnet ou um arquivo .torrent: você escolhe o disco onde guardar (o de Configurações › Rede vem primeiro), depois acompanha o andamento (fontes, velocidade, tempo restante) e pausa, retoma ou tira (TV e web).
-- Downloads › Meus links: todos os links dados pelo console (BitTorrent, .zip do console, MEGA, OneDrive), com código QR, endereço e como pará-los. Os links MEGA e OneDrive ficam guardados ali.
-- Planos: um save ou jogo que já está no destino (mesmo conteúdo, copiado por qualquer PS5) não é mais copiado de novo; o resumo diz “já em dia”. Nada é relido para saber isso.
-- Downloads › “ORBIT E BLACKBOX”: o que o Orbit e o BlackBox baixaram no console (estado, disco, tamanho, arquivo não encontrado) e os arquivos temporários deles (arquivo compactado mantido, download em andamento, resto), lidos do lado deles sem alterar nada.
-- “Instalar…” nas ferramentas de um jogo, em Pacotes .pkg e em Downloads › Orbit e BlackBox: montar onde está (colocado na pasta de jogos do disco, sem cópia, montado pelo ShadowMount), ou instalar em outro disco ou outro PS5 (cópia verificada, original mantido ou removido).
-- “Instalar… › Montar onde está” de um .pkg Kraken: o jogo é declarado ao console e roda a partir do pacote, sem descompactar nada — pelo Kraken Mount se estiver instalado; senão, pela nossa versão integrada (o trabalho do Kraken Mount no nosso motor, com ampr-emu-ng, pgo_stub e dlc_emu compilados por nós; requer kstuff). Um jogo já assumido pelo ShadowMount ou instalado pelo console não é tocado. Primeira versão, para testar.
-
-A aprovação de produção do Dropbox está pendente. A sincronização automática entre PS5 e a instalação em outro console são recursos iniciais com testes pendentes.
+- Backups: um cartão Backup completo (último arquivo, Fazer backup, Restaurar, plano, arquivos por console); a Lixeira passa para ≡ Ações.
+- Backup completo: marcar os jogos inclui todos (interno, discos externos, instalados pelo console, pacotes .pkg), com o total real.
+- Transferências › Backup completo › Restaurar: escolha um backup completo (discos, NAS), veja o relatório — “se o seu SSD estiver intacto” e “se o seu SSD for perdido” — e depois um plano que compara cada categoria com o console sem mexer em nada.
+- Restauração em ordem segura (ajustes, partidas, apps, jogos, capturas): um arquivo mais recente no console é mantido, o que for substituído é guardado à parte antes, nunca durante uma partida. Contas e sistema: guiados mais tarde.
+- Backup completo › Restaurar: as partidas são restauradas uma a uma pela importação verificada (jogo fechado, cópia de segurança, verificação final), no perfil escolhido; de outro PS5, cada perfil do backup é associado a um perfil daqui (Options na TV, menus na web), com nova assinatura.
+- Restaurar: "Verificar o arquivo" relê cada arquivo de um backup completo (impressões do manifesto) e indica os que faltam ou estão danificados, antes de restaurar qualquer coisa.
+- Backup completo: as configurações do Backup Center (planos, emuladores, preferências de sincronização, dispositivos sem as senhas) estão no arquivo; na restauração, os planos que faltam voltam e os dispositivos a reconectar são indicados.
+- Backup completo › relatório › Faça você mesmo: a lista de retomada, em ordem (nome do console, inicialização, IDs de conta, apps, jogos salvos, conexões, Reprodução remota, aparelhos, backup da Sony), cada etapa verificada no console.
+- Planos: «Após cada partida» faz backup do save do jogo que você acabou de fechar, 1 min depois, no destino do plano.
+- Backup da Sony: copiado para o armazenamento interno, outro pendrive, um NAS, uma nuvem ou o outro PS5, e devolvido a um pendrive para restaurar.
+- Começar › Backup da Sony no pendrive: guia até a tela da Sony, novo backup reconhecido na volta, confirmação e depois cópia verificada para o NAS ou uma nuvem.
+- Backup completo › relatório › Troféus: restauração guiada, perfil de origem e de destino à escolha, cópia antes e desfazer; de outro PS5 só com a mesma conta.
+- Transferências: modo simples por padrão (Copiar ou Mover); ≡ Ações › Modo avançado para Compactar, Sincronizar, o backup completo e os arquivos.
+- Transferências em andamento vira um gerenciador: Em andamento, Na fila, Concluídas, Com falha; pausar, retomar, “Passar para o início”, pausar tudo.
+- Transferências › Pacotes .pkg: os jogos instalados pelo console aparecem, podem ser copiados, movidos (uma confirmação) e desinstalados; também pela ficha do jogo (Triângulo › Enviar para… / Desinstalar).
+- Transferências: de um NAS para outro, por Arquivos (cópia verificada).
+- Lixeira: “Restaurar tudo” traz de volta de uma vez tudo o que foi enviado para lá no mesmo dia.
+- Para um NAS, os arquivos pequenos vão por três conexões em paralelo: um backup completo fica mais rápido.
+- PS5 a distância: o PS5 abre sozinho sua porta no roteador (UPnP, NAT-PMP) e diz o que está bloqueando.
+- Novos dispositivos: NAS via SFTP (senha ou chave; a chave do NAS é verificada a cada conexão) e via NFS (compartilhamento encontrado sozinho), na TV e na web.
+- Envie um save ou um jogo a um amigo, sempre após “Aceitar” na TV dele: o save dele é guardado antes, e o acesso dado só serve para esse envio.
+- Saves de PS4: voltam ao console como os de PS5 (imagem e chave do save), de uma cópia ou de um backup completo, com a mesma cópia de segurança e a mesma verificação.
+- Na primeira instalação, quatro telas: Boas-vindas, O essencial, O app irmão, Telefone. Nunca depois de uma atualização.
+- Configurações: 11 seções com os nomes e a ordem do PS5 Center; cada ajuste mantém seu lugar, □ (ou as pílulas na web) passa de uma parte à outra de uma seção.
+- Notificações: cada uma pode ser marcada como vista ou apagada; as mais recentes no topo; «Marcar tudo como visto».
+- PS5 Center, o app irmão para gerenciar todos os seus consoles: compartilha o motor do Backup Center, tem sua própria página web (porta 52372) e é instalado pelo Backup Center.
 
 <p align="center">
   <img src="../assets/screenshots/en-oled-home.png" alt="PS5 Backup Center — Tela inicial" width="88%">
@@ -31,7 +43,7 @@ A aprovação de produção do Dropbox está pendente. A sincronização automá
 
 **Baixe, instale e transfira seus jogos.** Receba jogos de um PS5 pareado na rede local. Faça backup, compare, sincronize e restaure seus saves entre consoles PS5, unidades USB, NAS e nuvem pela TV ou navegador. Gerencie aplicativos e DLCs de PS5 e saves de Switch e emuladores compatíveis.
 
-[Novidades 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Novidades 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 **Sua coleção. Suas partidas. Seus backups.**
 

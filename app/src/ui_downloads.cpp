@@ -961,8 +961,10 @@ void Ui::open_apps_dl_item(const Json& x) {
 }
 
 void Ui::draw_downloads(Surface& s) {
+    if (dl_mgr_) { draw_dl_mgr(s); return; }
     if (now_ - switches_loaded_ > 10000) load_remotes();
     draw_page_head(s, tr("Téléchargements"), tr("Ce qui arrive d'Internet : liens reçus, PS5 à distance."));
+    dl_view_pills(s, 0);
     const auto shares = dl_shares();
     const auto active = dl_tasks(true), done = dl_tasks(false);
     const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
@@ -976,85 +978,9 @@ void Ui::draw_downloads(Surface& s) {
         s.text(font_, margin + Surface::measure(tr(title), small) + 18, y, tr(what), small, color::muted);
         y += 36;
     };
-    label(N_("LIENS DE PARTAGE"), N_("MEGA, Google Drive, Dropbox, OneDrive : s'ouvrent comme un disque"));
-    const int ncards = static_cast<int>(shares.size()) + 1;
-    dl_card_ = std::clamp(dl_card_, 0, ncards - 1);
-    const int first = std::max(0, dl_card_ - per + 1);
-    for (int i = first; i < ncards && i < first + per; ++i) {
-        const int x = margin + (i - first) * (cw + gap);
-        const bool on = dl_zone_ == 0 && dl_card_ == i;
-        DevCard c;
-        if (i == static_cast<int>(shares.size())) {
-            c.light = true; c.name = tr("+ Lien de partage"); c.line = tr("MEGA, Google Drive, Dropbox, OneDrive");
-            device_card(s, c, x, y, cw, ch, on);
-            continue;
-        }
-        const Json& r = *shares[static_cast<std::size_t>(i)];
-        const std::string svc = r["config"]["host"].as_string();
-        const std::int64_t exp = r["config"]["expires"].as_int(), left = exp ? (exp - now + 86399) / 86400 : 0;
-        c.dev = cloud_dev("share", svc);
-        c.name = r["name"].as_string();
-        c.line = std::string(svc_name(svc)) + " · " + (!exp ? std::string(tr("gardé")) : left <= 1 ? std::string(tr("expire aujourd'hui")) : trf("expire dans %d j", static_cast<int>(left)));
-        c.line_col = left == 1 ? color::warn : 0;
-        device_card(s, c, x, y, cw, ch, on);
-    }
-    y += ch + 22;
-    label(N_("BITTORRENT"), N_("liens magnet et fichiers .torrent"));
-    {
-        struct BtCard { const char* name; const char* line; bool soon; };
-        static const BtCard bt[5] = {{N_("+ Lien magnet"), N_("magnet:?xt=… (clavier)"), false}, {N_("+ Fichier .torrent"), N_("sur l'interne ou une clé USB"), false},
-                                     {N_("Partager…"), N_("jeu, ROM, appli, sauvegarde"), false}, {N_("Mes liens"), "", false},
-                                     {N_("Réglages BitTorrent"), N_("ports, file, connexions, trackers"), false}};
-        dl_bt_ = std::clamp(dl_bt_, 0, 4);
-        if (now_ - links_at_ > 5000) load_links();
-        const int bw = (1920 - 2 * margin - 4 * gap) / 5;  // cinq cartes sur la rangée
-        for (int i = 0; i < 5; ++i) {
-            DevCard c;
-            c.light = i < 4;
-            c.name = tr(bt[i].name);
-            c.line = tr(bt[i].line);
-            if (i == 3) {  // Mes liens : combien, et s'il y en a un en préparation
-                int n = 0, prep = 0;
-                for (const auto& l : links_.items()) { ++n; if (l["state"].as_string() == "preparing") ++prep; }
-                c.line = prep ? trf("%d en préparation", prep) : n ? trf("%d lien(s) donné(s)", n) : std::string(tr("aucun pour l'instant"));
-                if (prep) c.line_col = color::warn;
-            }
-            if (bt[i].soon) c.line_col = color::muted;
-            device_card(s, c, margin + i * (bw + gap), y, bw, ch, dl_zone_ == 5 && dl_bt_ == i);
-        }
-    }
-    y += ch + 22;
-    // Pour les deux : où ranger et les débits (Paramètres › Réseau), d'un coup d'œil.
-    {
-        const Json& n = snap_->net;
-        auto rate = [](std::int64_t ko) { return ko <= 0 ? std::string(tr("Illimité")) : ko >= 1024 ? trf("%lld Mo/s", static_cast<long long>(ko / 1024)) : trf("%lld Ko/s", static_cast<long long>(ko)); };
-        std::string where = tr("Interne");
-        for (const auto& p : snap_->places) if (!n["dl_place"].as_string().empty() && p.id == n["dl_place"].as_string()) where = p.label;
-        const std::string line = trf("Rangés dans %s", (where + " › " + tr("Téléchargements")).c_str()) + "   ·   " + trf("Débit : %s", rate(n["bt_rate_max"].as_int(0)).c_str())
-                               + "   ·   " + trf("Pendant une partie : %s", rate(n["bt_rate_game"].as_int(2048)).c_str());
-        const bool on = dl_zone_ == 6;
-        const int w = 1920 - 2 * margin;
-        card_frame(s, margin, y, w, 58, on, false, true);
-        s.text(font_, margin + 24, y + 13, tr("POUR LES DEUX"), small, color::accent);
-        const int lx = margin + 24 + Surface::measure(tr("POUR LES DEUX"), small) + 24;
-        s.text(font_, lx, y + 13, line + "  ›", small, color::text, margin + w - 24 - lx);
-        y += 58 + 26;
-    }
-    // Orbit et BlackBox : ce qu'ils ont téléchargé sur cette console (lu chez eux, rien n'y est changé) ; seulement s'ils sont là.
+    // B14 : ce qui télécharge d'abord (la file), puis les liens de partage et « + Ajouter », puis le reste.
     if (now_ - apps_dl_at_ > 5000) load_apps_dl();
     const bool orbit_bar = apps_dl_present();
-    if (orbit_bar) {
-        const bool on = dl_zone_ == 7;
-        const int w = 1920 - 2 * margin;
-        card_frame(s, margin, y - 10, w, 58, on, false, true);
-        s.text(font_, margin + 24, y + 3, tr("ORBIT ET BLACKBOX"), small, color::accent);
-        const int lx = margin + 24 + Surface::measure(tr("ORBIT ET BLACKBOX"), small) + 24;
-        const std::string sum = apps_dl_summary();
-        bool missing = false;
-        for (const auto& x : apps_dl_["items"].items()) if (x["state"].as_string() == "missing") missing = true;
-        s.text(font_, lx, y + 3, sum + "  ›", small, missing ? color::warn : color::text, margin + w - 24 - lx);
-        y += 58 + 16;
-    } else if (dl_zone_ == 7) dl_zone_ = 6;
     // En cours : les torrents (BitTorrent), puis les téléchargements de liens reçus ; débit, temps restant, sources.
     load_torrents();
     const std::vector<const Json*> tors = dl_tors();
@@ -1121,6 +1047,83 @@ void Ui::draw_downloads(Surface& s) {
         y += 104;
     }
     y += 12;
+    label(N_("LIENS DE PARTAGE"), N_("MEGA, Google Drive, Dropbox, OneDrive : s'ouvrent comme un disque"));
+    const int ncards = static_cast<int>(shares.size()) + 1;
+    dl_card_ = std::clamp(dl_card_, 0, ncards - 1);
+    const int first = std::max(0, dl_card_ - per + 1);
+    for (int i = first; i < ncards && i < first + per; ++i) {
+        const int x = margin + (i - first) * (cw + gap);
+        const bool on = dl_zone_ == 0 && dl_card_ == i;
+        DevCard c;
+        if (i == static_cast<int>(shares.size())) {
+            c.light = true; c.name = tr("+ Ajouter"); c.line = tr("lien de partage, lien magnet, fichier .torrent");
+            device_card(s, c, x, y, cw, ch, on);
+            continue;
+        }
+        const Json& r = *shares[static_cast<std::size_t>(i)];
+        const std::string svc = r["config"]["host"].as_string();
+        const std::int64_t exp = r["config"]["expires"].as_int(), left = exp ? (exp - now + 86399) / 86400 : 0;
+        c.dev = cloud_dev("share", svc);
+        c.name = r["name"].as_string();
+        c.line = std::string(svc_name(svc)) + " · " + (!exp ? std::string(tr("gardé")) : left <= 1 ? std::string(tr("expire aujourd'hui")) : trf("expire dans %d j", static_cast<int>(left)));
+        c.line_col = left == 1 ? color::warn : 0;
+        device_card(s, c, x, y, cw, ch, on);
+    }
+    y += ch + 22;
+    label(N_("BITTORRENT"), N_("liens magnet et fichiers .torrent"));
+    {
+        struct BtCard { const char* name; const char* line; bool soon; };
+        static const BtCard bt[5] = {{N_("+ Lien magnet"), N_("magnet:?xt=… (clavier)"), false}, {N_("+ Fichier .torrent"), N_("sur l'interne ou une clé USB"), false},
+                                     {N_("Partager…"), N_("jeu, ROM, appli, sauvegarde"), false}, {N_("Mes liens"), "", false},
+                                     {N_("Réglages BitTorrent"), N_("ports, file, connexions, trackers"), false}};
+        dl_bt_ = std::clamp(dl_bt_, 0, 4);
+        if (now_ - links_at_ > 5000) load_links();
+        const int bw = (1920 - 2 * margin - 4 * gap) / 5;  // cinq cartes sur la rangée
+        for (int i = 0; i < 5; ++i) {
+            DevCard c;
+            c.light = i < 4;
+            c.name = tr(bt[i].name);
+            c.line = tr(bt[i].line);
+            if (i == 3) {  // Mes liens : combien, et s'il y en a un en préparation
+                int n = 0, prep = 0;
+                for (const auto& l : links_.items()) { ++n; if (l["state"].as_string() == "preparing") ++prep; }
+                c.line = prep ? trf("%d en préparation", prep) : n ? trf("%d lien(s) donné(s)", n) : std::string(tr("aucun pour l'instant"));
+                if (prep) c.line_col = color::warn;
+            }
+            if (bt[i].soon) c.line_col = color::muted;
+            device_card(s, c, margin + i * (bw + gap), y, bw, ch, dl_zone_ == 5 && dl_bt_ == i);
+        }
+        y += ch + 22;
+    }
+    // Pour les deux : où ranger et les débits (Paramètres › Réseau), d'un coup d'œil.
+    {
+        const Json& n = snap_->net;
+        auto rate = [](std::int64_t ko) { return ko <= 0 ? std::string(tr("Illimité")) : ko >= 1024 ? trf("%lld Mo/s", static_cast<long long>(ko / 1024)) : trf("%lld Ko/s", static_cast<long long>(ko)); };
+        std::string where = tr("Interne");
+        for (const auto& p : snap_->places) if (!n["dl_place"].as_string().empty() && p.id == n["dl_place"].as_string()) where = p.label;
+        const std::string line = trf("Rangés dans %s", (where + " › " + tr("Téléchargements")).c_str()) + "   ·   " + trf("Débit : %s", rate(n["bt_rate_max"].as_int(0)).c_str())
+                               + "   ·   " + trf("Pendant une partie : %s", rate(n["bt_rate_game"].as_int(2048)).c_str());
+        const bool on = dl_zone_ == 6;
+        const int w = 1920 - 2 * margin;
+        card_frame(s, margin, y, w, 58, on, false, true);
+        s.text(font_, margin + 24, y + 13, tr("POUR LES DEUX"), small, color::accent);
+        const int lx = margin + 24 + Surface::measure(tr("POUR LES DEUX"), small) + 24;
+        s.text(font_, lx, y + 13, line + "  ›", small, color::text, margin + w - 24 - lx);
+        y += 58 + 26;
+    }
+    // Orbit et BlackBox : ce qu'ils ont téléchargé sur cette console (lu chez eux, rien n'y est changé) ; seulement s'ils sont là.
+    if (orbit_bar) {
+        const bool on = dl_zone_ == 7;
+        const int w = 1920 - 2 * margin;
+        card_frame(s, margin, y - 10, w, 58, on, false, true);
+        s.text(font_, margin + 24, y + 3, tr("ORBIT ET BLACKBOX"), small, color::accent);
+        const int lx = margin + 24 + Surface::measure(tr("ORBIT ET BLACKBOX"), small) + 24;
+        const std::string sum = apps_dl_summary();
+        bool missing = false;
+        for (const auto& x : apps_dl_["items"].items()) if (x["state"].as_string() == "missing") missing = true;
+        s.text(font_, lx, y + 3, sum + "  ›", small, missing ? color::warn : color::text, margin + w - 24 - lx);
+        y += 58 + 16;
+    } else if (dl_zone_ == 7) dl_zone_ = 6;
     // Terminés : vitesse moyenne.
     s.text(font_, margin, y, tr("TERMINÉS"), small, color::muted);
     if (done.size() > 1) s.text(font_, margin + Surface::measure(tr("TERMINÉS"), small) + 18, y, trf("%d en tout : Haut / bas pour les voir", static_cast<int>(done.size())), small, color::muted);
@@ -1146,28 +1149,203 @@ void Ui::draw_downloads(Surface& s) {
         y += 64;
     }
     s.rect(0, 996, 1920, 84, color::bg, 0);
-    if (dl_zone_ == 0) draw_footer(s, {{0, dl_card_ < static_cast<int>(shares.size()) ? tr("Ouvrir ses fichiers") : tr("Ajouter un lien de partage")}, {-1, tr("Options : garder plus longtemps, retirer")}, {1, tr("Retour")}});
-    else if (dl_zone_ == 5) draw_footer(s, {{0, tr("Choisir")}, {-1, tr("Gauche / droite")}, {1, tr("Retour")}});
-    else if (dl_zone_ == 6) draw_footer(s, {{0, tr("Changer (Paramètres › Réseau)")}, {1, tr("Retour")}});
-    else if (dl_zone_ == 7) draw_footer(s, {{0, tr("Voir leurs téléchargements")}, {1, tr("Retour")}});
+    // □ Gestionnaire partout sur la page : la liste complète de ce qui télécharge (B14).
+    if (dl_zone_ == 0) draw_footer(s, {{0, dl_card_ < static_cast<int>(shares.size()) ? tr("Ouvrir ses fichiers") : tr("Ajouter")}, {2, tr("Gestionnaire")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else if (dl_zone_ == 5) draw_footer(s, {{0, tr("Choisir")}, {2, tr("Gestionnaire")}, {1, tr("Retour")}});
+    else if (dl_zone_ == 6) draw_footer(s, {{0, tr("Changer (Paramètres › Réseau)")}, {2, tr("Gestionnaire")}, {1, tr("Retour")}});
+    else if (dl_zone_ == 7) draw_footer(s, {{0, tr("Voir leurs téléchargements")}, {2, tr("Gestionnaire")}, {1, tr("Retour")}});
     else if (dl_zone_ == 1) {
-        if (dl_row_ < ntor) draw_footer(s, {{0, tr("Voir la fiche")}, {3, tr("Pause / reprendre")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
-        else draw_footer(s, {{0, tr("Actions")}, {3, tr("Pause / reprendre")}, {1, tr("Retour")}});
+        if (dl_row_ < ntor) draw_footer(s, {{0, tr("Voir la fiche")}, {3, tr("Pause / reprendre")}, {2, tr("Gestionnaire")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+        else draw_footer(s, {{0, tr("Actions")}, {3, tr("Pause / reprendre")}, {2, tr("Gestionnaire")}, {1, tr("Retour")}});
     }
-    else draw_footer(s, {{-1, tr("Options : retirer de la liste")}, {1, tr("Retour")}});
+    else draw_footer(s, {{2, tr("Gestionnaire")}, {-1, tr("Options : retirer de la liste")}, {1, tr("Retour")}});
+}
+
+// B14 : un seul « + Ajouter » (maquette docs/maquettes/transferts-gestionnaire.html, section 3) ; en mode simple, le reste
+// de BitTorrent (partager, mes liens, réglages) est ici aussi.
+void Ui::open_dl_add() {
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    acts.push_back({tr("Lien de partage (MEGA, Google Drive, Dropbox, OneDrive)…"), [this] { open_editor("", "share"); }});
+    acts.push_back({tr("Lien magnet…"), [this] { open_magnet(); }});
+    acts.push_back({tr("Fichier .torrent…"), [this] {
+        open_browser(tr("Choisir un fichier .torrent"), "/data", true, [this](const std::string& path) {
+            if (path.size() < 8 || path.substr(path.size() - 8) != ".torrent") { toast(tr("Choisissez un fichier .torrent")); return; }
+            add_torrent(path);
+        });
+    }});
+    if (false) {  // la rangée BitTorrent est toujours là : rien à doubler ici
+        acts.push_back({tr("Partager…"), [this] { open_share_hub(); }});
+        acts.push_back({tr("Mes liens"), [this] { open_my_shares(); }});
+        acts.push_back({tr("Réglages BitTorrent"), [this] { open_network_settings(6); }});
+    }
+    open_actions(tr("+ Ajouter"), std::move(acts));
+}
+
+// B14 : gestionnaire des téléchargements (le propriétaire, 28/11 : « voir la liste s'il y a plusieurs choses qui
+// téléchargent, pour les gérer »). Liens reçus (tâches), BitTorrent et liens en préparation, en quatre onglets comme
+// le gestionnaire des transferts : En cours, En attente, Terminés (et partagés), Échecs. Rien de lourd : l'instantané
+// et la liste des torrents déjà lus, filtrés à chaque image.
+namespace {
+int dl_tab_of_tor(const std::string& st) {
+    if (st == "queued") return 1;
+    if (st == "seeding" || st == "complete") return 2;
+    if (st == "error") return 3;
+    return 0;  // téléchargement, recherche, sources, vérification, pause
+}
+int dl_tab_of_task(const std::string& st) { return st == "queued" ? 1 : st == "done" || st == "cancelled" ? 2 : st == "failed" ? 3 : 0; }
+}  // namespace
+
+std::vector<Ui::DlEntry> Ui::dl_mgr_list(int tab) const {
+    std::vector<DlEntry> v;
+    for (const auto& c : tor_["creating"].items()) if ((c["state"].as_string() == "error" ? 3 : 0) == tab) { DlEntry e; e.job = &c; v.push_back(e); }
+    for (const auto& t : tor_["torrents"].items()) if (dl_tab_of_tor(t["state"].as_string()) == tab) { DlEntry e; e.tor = &t; v.push_back(e); }
+    for (const auto& t : snap_->tasks) if (t.origin == "download" && dl_tab_of_task(t.state) == tab) { DlEntry e; e.task = &t; v.push_back(e); }
+    return v;
+}
+
+int Ui::dl_mgr_tab() const {
+    if (dl_mtab_ >= 0) return dl_mtab_;
+    for (int t = 0; t < 2; ++t) if (!dl_mgr_list(t).empty()) return t;
+    return 2;
+}
+
+// Les deux vues de Téléchargements, en pastilles sobres à droite du titre (comme Sauvegarde complète) ; □ passe de l'une
+// à l'autre. Le nombre en cours est sur la pastille du gestionnaire.
+void Ui::dl_view_pills(Surface& s, int active) {
+    int moving = 0;
+    for (const auto& t : snap_->tasks) if (t.origin == "download" && (t.state == "running" || t.state == "queued" || t.state == "paused")) ++moving;
+    for (const auto& t : tor_["torrents"].items()) { const std::string st = t["state"].as_string(); if (st != "seeding" && st != "complete" && st != "error") ++moving; }
+    const std::string lab[2] = {tr("Vue d'ensemble"), moving ? trf("Gestionnaire (%d)", moving) : std::string(tr("Gestionnaire"))};
+    int x = 1920 - margin;
+    for (int i = 1; i >= 0; --i) x -= Surface::measure(lab[i], body) + 40 + (i ? 0 : 12);
+    for (int i = 0; i < 2; ++i) {
+        const int w = Surface::measure(lab[i], body) + 40;
+        pill(s, x, 120, w, 44, lab[i], active == i);
+        x += w + 12;
+    }
+}
+
+void Ui::draw_dl_mgr(Surface& s) {
+    load_torrents();
+    const int tab = dl_mgr_tab();
+    const auto list = dl_mgr_list(tab);
+    // Même en-tête que la page : le titre de l'onglet et ses deux vues ; les quatre listes sur la ligne d'en dessous
+    // (avant, le long titre et les pastilles se chevauchaient : « pété », le propriétaire, 28/11).
+    draw_page_head(s, tr("Téléchargements"), tr("Ce qui arrive d'Internet : liens reçus, PS5 à distance."));  // même en-tête que la page (le long sous-titre passait sous les pastilles)
+    dl_view_pills(s, 1);
+    {
+        static const char* names[] = {N_("En cours (%d)"), N_("En attente (%d)"), N_("Terminés (%d)"), N_("Échecs (%d)")};
+        int x = margin;
+        for (int i = 0; i < 4; ++i) {
+            const std::string lab = trf(names[i], static_cast<int>(dl_mgr_list(i).size()));
+            const int w = Surface::measure(lab, body) + 40;
+            pill(s, x, 186, w, 44, lab, tab == i);
+            x += w + 12;
+        }
+    }
+    dl_mrow_ = std::clamp(dl_mrow_, 0, std::max(0, static_cast<int>(list.size()) - 1));
+    const int w = 1920 - 2 * margin, h = 106, rows = 6;
+    if (list.empty()) {
+        static const char* none[] = {N_("Rien ne télécharge en ce moment."), N_("Rien en attente."), N_("Aucun téléchargement terminé."), N_("Aucun échec.")};
+        s.rect(margin, 262, w, 140, color::panel, 20);
+        s.text(font_, margin + 32, 312, tr(none[tab]), body, color::muted);
+    }
+    const int top = std::max(0, dl_mrow_ - (rows - 1));
+    for (int i = top; i < static_cast<int>(list.size()) && i < top + rows; ++i) {
+        const DlEntry& e = list[static_cast<std::size_t>(i)];
+        const int y = 256 + (i - top) * (h + 12);
+        const bool focus = dl_mrow_ == i;
+        s.rect(margin, y, w, h, focus ? color::panel2 : color::panel, 18);
+        s.outline(margin, y, w, h, focus ? color::accent : color::line, 18, focus ? 3 : 1);
+        std::string name, sub, right;
+        double f = -1;
+        std::uint32_t rc = color::muted;
+        if (e.tor) {
+            const Json& t = *e.tor;
+            const std::string st = t["state"].as_string();
+            const std::uint64_t total = static_cast<std::uint64_t>(t["total"].as_int()), done = static_cast<std::uint64_t>(t["done"].as_int());
+            const std::int64_t down = t["down"].as_int();
+            name = t["name"].as_string();
+            sub = std::string("BitTorrent · ") + tor_state_text(st) + " · " + trf("%d source(s), %d pair(s)", static_cast<int>(t["seeds"].as_int()), static_cast<int>(t["peers"].as_int()));
+            if (st == "queued" && t["queue"].as_int(-1) >= 0) sub += " · " + trf("n° %d dans la file", static_cast<int>(t["queue"].as_int() + 1));
+            if (st == "error") { right = t["error"].as_string(); rc = color::bad; }
+            else if (st == "seeding" || st == "complete") { right = trf("✓ %s", size_text(total).c_str()); rc = color::ok; }
+            else if (down > 0 && total > done) right = size_text(static_cast<std::uint64_t>(down)) + "/s · " + tr("reste") + " " + duration_text(static_cast<double>(total - done) / static_cast<double>(down));
+            else right = total ? trf("%s sur %s", size_text(done).c_str(), size_text(total).c_str()) : std::string(tr("taille encore inconnue"));
+            f = total ? static_cast<double>(done) / static_cast<double>(total) : 0;
+        } else if (e.task) {
+            const Task& t = *e.task;
+            name = t.title;
+            sub = std::string(tr("Lien reçu")) + " · " + state_name(t.state);
+            if (!t.error.empty()) { sub += " · " + t.error; rc = color::bad; }
+            if (t.total) {
+                f = std::min(1.0, static_cast<double>(t.done) / static_cast<double>(t.total));
+                right = t.state == "running" && t.speed > 0 ? size_text(static_cast<std::uint64_t>(t.speed)) + "/s · " + tr("reste") + " " + duration_text(static_cast<double>(t.total - std::min(t.done, t.total)) / t.speed)
+                                                           : trf("%s sur %s", size_text(t.done).c_str(), size_text(t.total).c_str());
+            }
+        } else if (e.job) {
+            const Json& c = *e.job;
+            name = c["name"].as_string();
+            sub = std::string(tr("Créer un lien")) + " · " + tr("calcul des empreintes, rien n'est copié");
+            if (c["state"].as_string() == "error") { right = c["error"].as_string(); rc = color::bad; }
+        }
+        s.text(font_, margin + 24, y + 14, name, body, color::text, 1000);
+        s.text(font_, margin + 24, y + 52, sub, small, color::muted, 1000);
+        const int px = margin + w - 560, pw = 400;
+        if (f >= 0) { s.rect(px, y + 30, pw, 10, rgb(255, 255, 255, 26), 5); s.rect(px, y + 30, std::max(10, static_cast<int>(pw * f)), 10, rc == color::ok ? color::ok : color::accent2, 5); }
+        s.text(font_, px, y + 54, right, small, rc, 540);
+    }
+    if (static_cast<int>(list.size()) > rows) s.text(font_, margin, 256 + rows * (h + 12) + 4, trf("%d en tout : Haut / bas pour les voir", static_cast<int>(list.size())), small, color::muted);
+    draw_footer(s, {{0, tr("Ouvrir / pause")}, {3, tr("Pause / premier")}, {2, tr("Onglet suivant")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+}
+
+void Ui::input_dl_mgr(std::uint32_t k) {
+    const int tab = dl_mgr_tab();
+    const auto list = dl_mgr_list(tab);
+    if (k & key::circle) { dl_mgr_ = false; return; }
+    if (k & (key::square | key::right)) { dl_mtab_ = (tab + 1) % 4; dl_mrow_ = 0; return; }
+    if (k & key::left) { dl_mtab_ = (tab + 3) % 4; dl_mrow_ = 0; return; }
+    if (k & key::up) dl_mrow_ = std::max(0, dl_mrow_ - 1);
+    if (k & key::down) dl_mrow_ = std::min(std::max(0, static_cast<int>(list.size()) - 1), dl_mrow_ + 1);
+    if (dl_mrow_ >= static_cast<int>(list.size())) { if (k & key::options) tr_mgr_menu(nullptr); return; }
+    const DlEntry e = list[static_cast<std::size_t>(dl_mrow_)];
+    if (e.tor) {
+        const Json t = *e.tor;
+        const std::string id = t["id"].as_string();
+        if (k & key::cross) open_torrent_detail(id);
+        else if (k & key::options) open_torrent_menu(t, false);
+        else if (k & key::triangle) {
+            const bool paused = t["paused"].as_bool();
+            torrent_post(id, paused ? "resume" : "pause", "", paused ? tr("Reprise là où il s'était arrêté") : tr("En pause : il reprendra là où il s'est arrêté"));
+        }
+    } else if (e.task) {
+        const Task t = *e.task;
+        if (k & key::options) { tr_mgr_menu(e.task); return; }
+        if (k & key::cross) {
+            if (t.state == "done") { task_details(t); return; }
+            const char* a = t.state == "paused" || t.state == "failed" || t.state == "cancelled" ? "resume" : "pause";
+            model_.command("POST", "/api/v2/tasks/" + t.id + "/" + a, "{}", [this](const std::string& er, const std::string&) { if (!er.empty()) post_toast(er); });
+        }
+        if ((k & key::triangle) && t.state == "queued")
+            model_.command("POST", "/api/v2/tasks/" + t.id + "/first", "{}", [this](const std::string& er, const std::string&) { post_toast(er.empty() ? tr("Passe juste après celui en cours") : er); });
+    } else if (e.job && (k & (key::cross | key::options))) {
+        toast(tr("Lien en préparation : annulez-le depuis Téléchargements › En cours"));
+    }
 }
 
 void Ui::input_downloads(std::uint32_t k) {
+    if (dl_mgr_) { input_dl_mgr(k); return; }
+    if (k & key::square) { dl_mgr_ = true; dl_mtab_ = -1; dl_mrow_ = 0; return; }  // □ : le gestionnaire (vue suivante de l'onglet)
     bar_ = false;  // Téléchargements n'a pas de rangée de filtres : jamais d'état « barre » fantôme (la surbrillance disparaissait)
     const auto shares = dl_shares();
     const auto active = dl_tasks(true), done = dl_tasks(false);
     const int ncards = static_cast<int>(shares.size()) + 1;
     const bool any_tor = !dl_tors().empty();
-    static const int order[6] = {0, 5, 6, 7, 1, 2};
+    static const int order[6] = {1, 0, 5, 6, 7, 2};  // B14 : En cours d'abord, comme à l'écran
     auto has = [&](int z) { return z == 1 ? (!active.empty() || any_tor) : z == 2 ? !done.empty() : z == 7 ? apps_dl_present() : true; };
     auto at = [&](int z) { for (int i = 0; i < 6; ++i) if (order[i] == z) return i; return 0; };
     auto next_zone_down = [&](int from) { for (int i = at(from) + 1; i < 6; ++i) if (has(order[i])) return order[i]; return from; };
-    auto next_zone_up = [&](int from) { for (int i = at(from) - 1; i >= 0; --i) if (has(order[i])) return order[i]; return 0; };
+    auto next_zone_up = [&](int from) { for (int i = at(from) - 1; i >= 0; --i) if (has(order[i])) return order[i]; return from; };
     if (dl_zone_ == 5) {  // BitTorrent : + magnet, + .torrent, créer un lien (bientôt), réglages
         if (k & key::left) dl_bt_ = std::max(0, dl_bt_ - 1);
         if (k & key::right) dl_bt_ = std::min(4, dl_bt_ + 1);
@@ -1188,14 +1366,14 @@ void Ui::input_downloads(std::uint32_t k) {
     }
     if (dl_zone_ == 7) {  // Orbit et BlackBox : la liste de leurs téléchargements
         if (k & key::up) { dl_zone_ = 6; return; }
-        if (k & key::down) { dl_zone_ = next_zone_down(7); dl_row_ = dl_drow_ = 0; return; }
+        if (k & key::down) { dl_zone_ = next_zone_down(7); dl_drow_ = 0; return; }
         if (k & key::circle) { dl_zone_ = 0; return; }
         if (k & key::cross) open_apps_dl();
         return;
     }
     if (dl_zone_ == 6) {  // pour les deux : où ranger, débits
-        if (k & key::up) { dl_zone_ = 5; return; }
-        if (k & key::down) { dl_zone_ = next_zone_down(6); dl_row_ = dl_drow_ = 0; return; }
+        if (k & key::up) { dl_zone_ = next_zone_up(6); return; }
+        if (k & key::down) { dl_zone_ = next_zone_down(6); dl_drow_ = 0; return; }
         if (k & key::circle) { dl_zone_ = 0; return; }
         if (k & key::cross) { open_network_settings(9); }
         return;
@@ -1203,11 +1381,11 @@ void Ui::input_downloads(std::uint32_t k) {
     if (dl_zone_ == 0) {
         if (k & key::left) dl_card_ = std::max(0, dl_card_ - 1);
         if (k & key::right) dl_card_ = std::min(ncards - 1, dl_card_ + 1);
-        if (k & key::up) return;  // pas de rangée de filtres ici : rien au-dessus des cartes (L1 / R1, L3 pour les menus)
-        if (k & key::down) { dl_zone_ = 5; return; }
+        if (k & key::up) { const int z = next_zone_up(0); if (z != 0) { dl_zone_ = z; dl_row_ = 0; } return; }  // En cours, au-dessus
+        if (k & key::down) { dl_zone_ = next_zone_down(0); return; }
         if (k & key::circle) return;
         const bool add = dl_card_ >= static_cast<int>(shares.size());
-        if ((k & key::cross) && add) { open_editor("", "share"); return; }
+        if ((k & (key::cross | key::options)) && add) { open_dl_add(); return; }  // B14 : un seul « + Ajouter »
         if (add) return;
         const std::string id = (*shares[static_cast<std::size_t>(dl_card_)])["id"].as_string(), name = (*shares[static_cast<std::size_t>(dl_card_)])["name"].as_string();
         if (k & key::cross) { open_share_files(id); return; }
@@ -1233,7 +1411,7 @@ void Ui::input_downloads(std::uint32_t k) {
         const int ntor = static_cast<int>(tors.size()), n = ntor + static_cast<int>(active.size());
         if (n == 0) { dl_zone_ = 0; return; }
         if (k & key::up) { if (dl_row_ > 0) --dl_row_; else dl_zone_ = next_zone_up(1); return; }
-        if (k & key::down) { if (dl_row_ + 1 < n) ++dl_row_; else { const int z = next_zone_down(1); if (z != 1) { dl_zone_ = z; dl_drow_ = 0; } } return; }
+        if (k & key::down) { if (dl_row_ + 1 < n) ++dl_row_; else { const int z = next_zone_down(1); if (z != 1) { dl_zone_ = z; dl_drow_ = 0; } } return; }  // puis les liens de partage
         if (k & key::circle) { dl_zone_ = 0; return; }
         const int row = std::min(dl_row_, n - 1);
         if (row < ntor && (*tors[static_cast<std::size_t>(row)]).has("job")) {  // un lien en préparation : l'annuler, ou l'oublier s'il a raté

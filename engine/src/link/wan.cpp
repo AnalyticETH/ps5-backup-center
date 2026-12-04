@@ -96,7 +96,7 @@ int tcp_connect(const std::string& host, std::uint16_t port, std::string& error,
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
-        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) { error = "adresse introuvable : " + host; return -1; }
+        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) { error = msgf("adresse introuvable : %s", host); return -1; }
         a.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
         ::freeaddrinfo(res);
     }
@@ -114,7 +114,7 @@ int tcp_connect(const std::string& host, std::uint16_t port, std::string& error,
         if (rc == 0 && (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0)) rc = -1;
     }
     ::fcntl(fd, F_SETFL, flags);
-    if (rc != 0) { ::close(fd); error = "connexion impossible à " + host + ":" + std::to_string(port); return -1; }
+    if (rc != 0) { ::close(fd); error = msgf("connexion impossible à %s:%d", host, port); return -1; }
     if (ms) *ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -401,42 +401,29 @@ std::string Service::observed_ip() const { std::lock_guard<std::mutex> l(mu_); r
 
 void Service::configure(bool enabled, std::uint16_t port) {
     if (!port) port = kDefaultPort;
-    if (enabled == enabled_.load() && port == port_ && (!enabled || listen_fd_ >= 0)) return;
-    if (listen_fd_ >= 0) {  // arrêt de l'écoute
-        const int fd = listen_fd_;
-        listen_fd_ = -1;
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+    if (enabled == enabled_.load() && port == port_ && (!enabled || listener_.is_open())) return;
+    if (listener_.is_open()) {  // arrêt de l'écoute
+        listener_.close();
         if (accept_thread_.joinable()) accept_thread_.join();
     }
     enabled_ = enabled;
     port_ = port;
     if (!enabled || quit_) return;
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(port);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || ::listen(fd, 16) != 0) {
+    if (!listener_.open(port, 16, false)) {
         { std::lock_guard<std::mutex> l(mu_); listen_error_ = "port " + std::to_string(port) + " déjà utilisé"; }
-        if (fd >= 0) ::close(fd);
         log("wan: écoute impossible sur le port %u", port);
         return;
     }
     { std::lock_guard<std::mutex> l(mu_); listen_error_.clear(); }
-    listen_fd_ = fd;
     accept_thread_ = std::thread([this] { accept_loop(); });
     log("wan: écoute sur le port %u", port);
 }
 
 void Service::accept_loop() {
-    while (listen_fd_ >= 0) {
+    while (listener_.is_open()) {
         sockaddr_in a{};
-        socklen_t al = sizeof a;
-        const int fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&a), &al);
-        if (fd < 0) { if (listen_fd_ < 0) break; std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        const int fd = listener_.wait(a, 500);
+        if (fd < 0) continue;
         char ip[INET_ADDRSTRLEN] = {0};
         ::inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
         int one = 1;
@@ -598,7 +585,7 @@ int Service::dial(const std::string& instance, const std::string& host, std::uin
         }
     };
     if (dir != 'o') ready = take_parked();
-    if (!ready && dir == 'i') error = "elle doit appeler cette PS5 (choix « " + std::string("l'autre appelle") + " ») et aucune session de sa part";
+    if (!ready && dir == 'i') error = "elle doit appeler cette PS5 (choix « l'autre appelle ») et aucune session de sa part";
     if (!ready && dir != 'i' && !host.empty()) {  // directe
         const int fd = tcp_connect(host, port ? port : kDefaultPort, error);
         if (fd >= 0) {
@@ -716,7 +703,7 @@ Json Service::test(const std::string& instance, const std::string& name, const s
     };
     const std::string p = std::to_string(port ? port : kDefaultPort), mine = std::to_string(port_);
     if (!enabled_) step("warn", "Liaison par Internet désactivée ici", {}, "Appareils › PS5 à distance : activez-la pour que l'autre PS5 puisse vous joindre.");
-    else if (listen_fd_ < 0) step("bad", "Écoute impossible sur le port %s", {mine}, "Un autre programme utilise ce port : choisissez-en un autre dans Appareils › PS5 à distance.");
+    else if (!listener_.is_open()) step("bad", "Écoute impossible sur le port %s", {mine}, "Un autre programme utilise ce port : choisissez-en un autre dans Appareils › PS5 à distance.");
     else step("ok", "Liaison par Internet active ici (port %s)", {mine});
     bool direct = false;
     if (host.empty()) {

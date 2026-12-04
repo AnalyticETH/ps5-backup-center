@@ -30,7 +30,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BS = ROOT / "build-system"
 OUT = ROOT / "out"
-TC = ROOT / "toolchain/.local/toolchain"
 BIN = Path(os.environ["LLVM"])
 SDK = Path(os.environ["SDK"])
 NATIVE_TOOL = Path(os.environ["PS5_NATIVE_TOOL"])
@@ -257,6 +256,10 @@ def build_engine(jobs: int) -> Path:
     lt_srcs.append("engine/third_party/libtorrent/src/pe_crypto.cpp")
     for u2 in lt_srcs:
         units.append({"src": u2, "std": "-std=c++17", "extra": ["-w", *lt_inc], "defines": lt_def, "exceptions": True})
+    # Lecture à distance (PS5 Center 0.4, engine/src/rp) : ECDH secp256k1 par mbedTLS, déjà compilé pour le moteur (SFTP).
+    for u in units:
+        if u["src"].startswith("engine/src/rp/"):
+            u["extra"] = u.get("extra", []) + ["-Iengine/third_party/mbedtls/include", "-Iengine/third_party/mbedtls", "-DMBEDTLS_CONFIG_FILE=\"pbc_mbedtls_config.h\""]
     for u in units:
         if u["src"] == "engine/src/bt/bt.cpp":
             u["extra"] = lt_inc; u["defines"] = u["defines"] + lt_def; u["exceptions"] = True
@@ -267,7 +270,7 @@ def build_engine(jobs: int) -> Path:
     units.append({"src": "engine/src/saves/garlic_core.c", "std": "-std=c11", "defines": ["_BSD_SOURCE"]})
     # SQLite (domaine public) : lecture seule des bases système ; ses avertissements ne sont pas les nôtres.
     units.append({"src": "engine/third_party/sqlite/sqlite3.c", "std": "-std=c11", "extra": ["-w"],
-                  "defines": ["SQLITE_THREADSAFE=0", "SQLITE_OMIT_LOAD_EXTENSION", "SQLITE_DEFAULT_MEMSTATUS=0", "SQLITE_OMIT_DEPRECATED", "SQLITE_DQS=0"]})
+                  "defines": ["SQLITE_THREADSAFE=1", "SQLITE_OMIT_LOAD_EXTENSION", "SQLITE_DEFAULT_MEMSTATUS=0", "SQLITE_OMIT_DEPRECATED", "SQLITE_DQS=0"]})
     # BearSSL (MIT) : TLS du HTTPS (jaquettes, noms, nuage plus tard) ; autorités racines générées.
     bssl = ROOT / "engine/third_party/bearssl"
     for c in sorted((bssl / "src").rglob("*.c")) + [ROOT / "engine/third_party/bearssl_tas.c"]:
@@ -276,12 +279,32 @@ def build_engine(jobs: int) -> Path:
     smb2 = ROOT / "engine/third_party/libsmb2"  # SMB 2 / 3 (LGPL-2.1)
     for c in sorted((smb2 / "lib").glob("*.c")):
         units.append({"src": str(c.relative_to(ROOT)), "std": "-std=gnu11", "extra": ["-w", "-include", "engine/third_party/libsmb2/pbc_smb2_config.h", "-Iengine/third_party/libsmb2/include", "-Iengine/third_party/libsmb2/include/smb2", "-Iengine/third_party/libsmb2/lib"], "defines": []})
+    # SFTP (docs/ROADMAP.md §B) : libssh2 1.11.1 (BSD-3) sur mbedTLS 3.6.8 (Apache-2.0), chiffrement seul (pbc_mbedtls_config.h).
+    mbed_x = ["-w", "-Iengine/third_party/mbedtls/include", "-Iengine/third_party/mbedtls", "-DMBEDTLS_CONFIG_FILE=\"pbc_mbedtls_config.h\""]
+    for c in sorted((ROOT / "engine/third_party/mbedtls/library").glob("*.c")) + [ROOT / "engine/third_party/mbedtls/pbc_entropy.c"]:
+        units.append({"src": str(c.relative_to(ROOT)), "std": "-std=c11", "extra": mbed_x + ["-Iengine/third_party/mbedtls/library"], "defines": []})
+    for c in sorted((ROOT / "engine/third_party/libssh2/src").glob("*.c")):
+        units.append({"src": str(c.relative_to(ROOT)), "std": "-std=gnu11", "extra": mbed_x + ["-DHAVE_CONFIG_H", "-Iengine/third_party/libssh2/src", "-Iengine/third_party/libssh2/include"], "defines": []})
+    # NFS : libnfs 6.0.2 (LGPL-2.1), sans Kerberos ni TLS (pbc_nfs_config.h).
+    nfs = ROOT / "engine/third_party/libnfs"
+    nfs_x = ["-w", "-include", "engine/third_party/libnfs/pbc_nfs_config.h"] + [f"-Iengine/third_party/libnfs/{d}" for d in ("include", "include/nfsc", "mount", "nfs", "nfs4", "portmap", "nlm", "nsm", "rquota")]
+    for d in ("lib", "mount", "nfs", "nfs4", "portmap", "nlm", "nsm", "rquota"):
+        for c in sorted((nfs / d).glob("*.c")):
+            units.append({"src": str(c.relative_to(ROOT)), "std": "-std=gnu11", "extra": nfs_x, "defines": []})
     webp = ROOT / "engine/third_party/libwebp"
     for c in sorted((webp / "src").rglob("*.c")):
         units.append({"src": str(c.relative_to(ROOT)), "std": "-std=c11", "extra": ["-w", "-I", str(webp)], "defines": []})
     for z in sorted((ROOT / "engine/third_party/zlib").glob("*.c")):
         units.append({"src": str(z.relative_to(ROOT)), "std": "-std=c11", "defines": ["Z_SOLO", "NO_GZIP"]})
     units.append({"src": "engine/third_party/qrcodegen/qrcodegen.c", "std": "-std=c11", "extra": ["-w"], "defines": []})  # codes QR (Project Nayuki, MIT)
+    # JPEG XR : jxrlib v2019.10.9 (BSD-2, Microsoft ; engine/third_party/jxrlib/PROVENANCE.md). C28 : vignettes et captures
+    # HDR de la galerie. Code portable (les optimisations SSE2 ne sont que pour Windows 32 bits).
+    jxr = ROOT / "engine/third_party/jxrlib"
+    jxr_x = ["-w", "-Wno-error=implicit-function-declaration", "-Wno-error=implicit-int", "-Wno-error=int-conversion", "-Wno-error=incompatible-pointer-types", "-Wno-error=incompatible-function-pointer-types", "-I", str(jxr), "-I", str(jxr / "common/include"), "-I", str(jxr / "image/sys"), "-I", str(jxr / "jxrgluelib")]
+    for d in ("image/sys", "image/decode", "image/encode", "jxrgluelib"):
+        for c in sorted((jxr / d).glob("*.c")):
+            units.append({"src": str(c.relative_to(ROOT)), "std": "-std=gnu99", "extra": jxr_x, "defines": ["__ANSI__", "DISABLE_PERF_MEASUREMENT"]})
+    units.append({"src": "engine/third_party/jxrlib/pbc_jxr.c", "std": "-std=gnu99", "extra": jxr_x, "defines": ["__ANSI__", "DISABLE_PERF_MEASUREMENT"]})  # notre pont
     # Images de jeux : code de calcul de PS5 Game Compressor v1.0.4 (juma-sayeh, GPL-3.0) tel quel,
     # relié au moteur par engine/src/images/gc_bridge.c (zlib Z_SOLO, niveau réglable, état de travail).
     gc = ROOT / "engine/third_party/game-compressor/src"
@@ -299,7 +322,7 @@ def build_engine(jobs: int) -> Path:
         if u["std"] == "-std=c++20":
             u["defines"] = u["defines"] + ["Z_SOLO"]
     objs = compile_all("engine", units, jobs, ["engine/src", "engine/third_party", "engine/third_party/zlib", "engine/third_party/stb", "engine/third_party/sqlite",
-                                                "engine/third_party/bearssl/inc", "engine/third_party/libwebp", "engine/third_party/libsmb2/include"], ["-femulated-tls"])
+                                                "engine/third_party/bearssl/inc", "engine/third_party/libwebp", "engine/third_party/libsmb2/include", "engine/third_party/libssh2/include", "engine/third_party/libnfs/include", "engine/third_party/libnfs/mount", "engine/third_party/libnfs/nfs"], ["-femulated-tls"])
     d = OUT / "engine"
     lib = SDK / "target/lib"
     fpkg = build_fpkg()
@@ -406,6 +429,10 @@ def package() -> Path:
         "PPSA99950/licenses/BearSSL-LICENSE.txt": (ROOT / "engine/third_party/bearssl/LICENSE.txt").read_bytes(),
         "PPSA99950/licenses/libwebp-COPYING.txt": (ROOT / "engine/third_party/libwebp/COPYING").read_bytes(),
         "PPSA99950/licenses/libsmb2-LGPL-2.1.txt": (ROOT / "engine/third_party/libsmb2/LICENCE-LGPL-2.1.txt").read_bytes(),
+        "PPSA99950/licenses/libssh2-COPYING.txt": (ROOT / "engine/third_party/libssh2/COPYING").read_bytes(),
+        "PPSA99950/licenses/mbedtls-LICENSE.txt": (ROOT / "engine/third_party/mbedtls/LICENSE").read_bytes(),
+        "PPSA99950/licenses/libnfs-LGPL-2.1.txt": (ROOT / "engine/third_party/libnfs/LICENCE-LGPL-2.1.txt").read_bytes(),
+        "PPSA99950/licenses/chiaki-ng-AGPL-3.0.txt": (ROOT / "engine/third_party/chiaki-ng/LICENSE").read_bytes(),  # Remote Play (association, jeu dans la page)
         "PPSA99950/licenses/credits.json": (ROOT / "engine/web/credits.json").read_bytes(),
         "PPSA99950/changelog.json": (BS / "changelog.json").read_bytes(),
         "PPSA99950/assets/logo.rgba": make_logo(),
@@ -434,6 +461,161 @@ def package() -> Path:
             z.writestr(info, files[name])
     print(f"[paquet] {target}  {label}  version {v['version']}  ({len(files)} fichiers)")
     return target
+
+
+# ---- PS5 Center (appli sœur, Title ID PPSA99951) ------------------------------------------------------------------
+# Une appli télé à part, qui embarque LE MÊME moteur que Backup Center (décision du 23/11) : un seul tourne, le plus
+# récent des deux paquets ; PS5 Center seul doit tout faire. Elle réutilise les pièces de l'appli télé de Backup Center
+# (dessin, polices, langues, son, mémoire), compilées ici, pas copiées. Sorties dans out/center/.
+CENTER_DIR = ROOT / "app-center/package/PPSA99951"
+CENTER_VERSION = "1.0.0"  # numéro de PS5 Center (donné par la session principale) ; le moteur garde celui de Backup Center
+
+
+def center_catalog(path: Path) -> bytes:
+    """Catalogue de langue de l'appli télé PS5 Center : seulement les textes que son code peut afficher (toute chaîne
+    littérale des sources compilées dans l'appli, pas seulement tr(…), pour garder les textes choisis par une condition).
+    Moins à lire et à analyser au démarrage ; languages.json et le web (servi par le moteur) restent entiers."""
+    if path.name == "languages.json":
+        return path.read_bytes()
+    global _CENTER_LITERALS
+    if "_CENTER_LITERALS" not in globals():
+        lit = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+        found = set()
+        # + les textes que le moteur envoie et que la télé traduit (étapes du test de la liaison par Internet, Diagnostic)
+        for src in sorted((ROOT / "app-center/src").glob("*.[ch]pp")) + [ROOT / f"app/src/{n}" for n in ("gfx.cpp", "fonts.cpp", "i18n.cpp", "audio.cpp", "window_kit.hpp")] + sorted((ROOT / "engine/src/link").glob("*.cpp")):
+            for m in lit.finditer(src.read_text(encoding="utf-8")):
+                found.add(m.group(1).replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\"))
+        # + les messages d'erreur ou de refus du moteur (texte fixe, « error = "…"; ») : la télé traduit ce que le moteur répond
+        err = re.compile(r'\b(?:error|err)\s*=\s*"((?:[^"\\\n]|\\.)*)"\s*[;,]|\bmsgf\("((?:[^"\\\n]|\\.)*)"')  # + msgf("…", …) : error_key
+        for src in sorted((ROOT / "engine/src").rglob("*.[ch]pp")):
+            for m in err.finditer(src.read_text(encoding="utf-8", errors="ignore")):
+                found.add((m.group(1) or m.group(2)).replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\"))
+        tern = re.compile(r'\b(?:error|err)\s*=\s*[^;"=]*\?\s*(?:std::string\()?"((?:[^"\\\n]|\\.)*)"\)?\s*:\s*(?:(?:std::string\()?"((?:[^"\\\n]|\\.)*)"\)?\s*[;,])?')
+        for src in sorted((ROOT / "engine/src").rglob("*.[ch]pp")):  # + le texte fixe d'un choix (error = e.empty() ? "…" : e;)
+            for m in tern.finditer(src.read_text(encoding="utf-8", errors="ignore")):
+                for g in m.groups():
+                    if g: found.add(g.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\"))
+        _CENTER_LITERALS = found
+    cat = json.loads(path.read_text(encoding="utf-8"))
+    kept = {k: v for k, v in cat.items() if k.startswith("@") or k in _CENTER_LITERALS}
+    return (json.dumps(kept, ensure_ascii=False, indent=0) + "\n").encode()
+
+
+def build_center(jobs: int) -> Path:
+    """L'appli télé PS5 Center (out/center/eboot.bin)."""
+    srcs = ["app-center/src/center_http.cpp", "app-center/src/center_model.cpp", "app-center/src/center_ui.cpp", "app-center/src/center_covers.cpp", "app-center/src/center_stream.cpp", "app-center/src/main_ps5.cpp",
+            "app/src/gfx.cpp", "app/src/fonts.cpp", "app/src/i18n.cpp", "app/src/audio.cpp",
+            "app/src/demo_renderer.cpp", "app/src/pbck_ui_memory.cpp", "app/src/pbck_language.cpp", "engine/src/core/json.cpp",
+            "app/src/app_crt.cpp", "app/src/heap.cpp"]
+    # Notre client HTTP (center_http.cpp) se présente « X-PBC-Client: center/<version> » ; pas celui de Backup Center (« tv/… »).
+    units = [{"src": s, "std": "-std=c++20", "defines": [f'CENTER_VERSION="{CENTER_VERSION}"']} for s in srcs]
+    # C29e : BearSSL (MIT), le client du serveur de jeu de la console (« Regarder ») ; sans autorités racines (certificat épinglé).
+    bssl = ROOT / "engine/third_party/bearssl"
+    for c in sorted((bssl / "src").rglob("*.c")):
+        units.append({"src": str(c.relative_to(ROOT)), "std": "-std=c11", "extra": ["-w", "-I", str(bssl / "inc"), "-I", str(bssl / "src")], "defines": []})
+    objs = compile_all("center", units, jobs, ["app-center/src", "app/src", "engine/src", "app/src/generated", "engine/third_party/stb", "engine/third_party/bearssl/inc"], ["-femulated-tls"])
+    d = OUT / "center"
+    lib = SDK / "target/lib"
+    sh([BIN / "ld.lld", "-m", "elf_x86_64", "-pie", "-T", ROOT / "app/ld/ps5-pie-r3.ld", "--eh-frame-hdr",
+        f"-L{lib}", "--no-undefined", f"-Map={d / 'link.map'}", "-z", "max-page-size=0x4000",
+        "-mllvm", "-emulated-tls", "--version-script", ROOT / "app/ld/app-symbols.map", "-e", "_start",
+        "-o", d / "llvm-pie.elf", *objs, "--as-needed",
+        lib / "libkernel.so", lib / "libc++.a", lib / "libc++abi.a", lib / "libunwind.a", lib / "libc.a",
+        *(lib / f"lib{n}.so" for n in ["SceAudioOut", "SceLibcInternal", "SceNet", "SceNetCtl", "ScePad", "SceSystemService", "SceUserService", "SceVideoOut"]),
+        "--as-needed", "--hash-style=gnu"])
+    sh([NATIVE_TOOL, "link", "--in", d / "llvm-pie.elf", "--out", d / "eboot.elf", "--stub-dir", lib,
+        "--module-sdk", "0x02000009", "--companion-sdk", "0x08050001", "--file-name", "eboot.elf"])
+    sh([NATIVE_TOOL, "self", "--sign", "--in", d / "eboot.elf", "--out", d / "eboot.bin", "--magic", "0x1D3D154F"])
+    print(f"[center] {d / 'eboot.bin'}")
+    return d / "eboot.bin"
+
+
+def package_center() -> Path:
+    """Le paquet de PS5 Center : out/center/PPSA99951/ (dossier à copier dans /data/homebrew) et son zip.
+    Il contient le même pbc-engine2.elf que Backup Center (out/engine, construit au besoin) et sa version dans
+    version.json (« engine ») : l'appli lance le plus récent des moteurs installés."""
+    import zipfile
+    eboot, engine = OUT / "center/eboot.bin", OUT / "engine/pbc-engine2.elf"
+    if not engine.exists():
+        build_engine(os.cpu_count() or 4)
+    major, minor, patch = (int(x) for x in CENTER_VERSION.split("."))
+    files = {f"PPSA99951/{p.relative_to(CENTER_DIR)}": p.read_bytes() for p in sorted(CENTER_DIR.rglob("*")) if p.is_file() and p.name != ".DS_Store"}
+    param = json.loads(files["PPSA99951/sce_sys/param.json"])
+    param["contentVersion"] = f"{major:02d}.{minor:03d}.{patch:03d}"
+    files["PPSA99951/sce_sys/param.json"] = (json.dumps(param, ensure_ascii=False, indent=4) + "\n").encode()
+    assets = OUT / "center/assets"
+    sh([ROOT / ".venv-tools/bin/python", BS / "make_center_assets.py", assets])
+    for name in ("GPL-3.0.txt", "Inter-OFL.txt", "LLVM-Apache-2.0-with-exceptions.txt", "SDK-assert-BSD.txt", "stb-LICENSE.txt"):
+        files[f"PPSA99951/licenses/{name}"] = (PACKAGE_DIR / "licenses" / name).read_bytes()
+    files.update({
+        "PPSA99951/eboot.bin": eboot.read_bytes(),
+        "PPSA99951/pbc-engine2.elf": engine.read_bytes(),
+        # Ce que le moteur lit dans son dossier d'appli quand PS5 Center est seul (app_dir = PPSA99951) : comme package().
+        "PPSA99951/assets/ps-titles.tsv": (BS / "data/ps-titles.tsv").read_bytes(),
+        "PPSA99951/assets/switch-titles.tsv": (BS / "data/switch-titles.tsv").read_bytes(),
+        "PPSA99951/support.json": (PACKAGE_DIR / "support.json").read_bytes(),
+        "PPSA99951/changelog.json": (BS / "changelog.json").read_bytes(),
+        "PPSA99951/licenses/zlib-LICENSE.txt": (lambda zh: zh[zh.index("/* zlib.h"):zh.index("*/") + 2].encode())((ROOT / "engine/third_party/zlib/zlib.h").read_text(errors="replace")),
+        "PPSA99951/licenses/BearSSL-LICENSE.txt": (ROOT / "engine/third_party/bearssl/LICENSE.txt").read_bytes(),
+        "PPSA99951/licenses/libwebp-COPYING.txt": (ROOT / "engine/third_party/libwebp/COPYING").read_bytes(),
+        "PPSA99951/licenses/libsmb2-LGPL-2.1.txt": (ROOT / "engine/third_party/libsmb2/LICENCE-LGPL-2.1.txt").read_bytes(),
+        "PPSA99951/licenses/chiaki-ng-AGPL-3.0.txt": (ROOT / "engine/third_party/chiaki-ng/LICENSE").read_bytes(),  # même moteur
+        "PPSA99951/licenses/credits.json": (ROOT / "engine/web/credits.json").read_bytes(),
+        "PPSA99951/sce_module/libc.prx": (PACKAGE_DIR / "sce_module/libc.prx").read_bytes(),
+        "PPSA99951/assets/font.rgba": (PACKAGE_DIR / "assets/font.rgba").read_bytes(),
+        **{f"PPSA99951/assets/{p.name}": p.read_bytes() for p in sorted(assets.iterdir()) if p.is_file()},
+        **{k.replace("PPSA99950/", "PPSA99951/", 1): v for k, v in fallback_fonts().items()},
+        **{f"PPSA99951/assets/i18n/{p.name}": center_catalog(p) for p in sorted((ROOT / "engine/web/i18n").glob("*.json"))},
+        "PPSA99951/version.json": json.dumps({"version": CENTER_VERSION, "engine": version()["version"],
+                                              "build": "PS5C " + hashlib.sha256(eboot.read_bytes() + engine.read_bytes()).hexdigest()[:10].upper()}, indent=1).encode(),
+    })
+    d = OUT / "center"
+    shutil.rmtree(d / "PPSA99951", ignore_errors=True)
+    for name, data in files.items():
+        (d / name).parent.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data)
+    for exe in ("eboot.bin", "pbc-engine2.elf"):
+        os.chmod(d / "PPSA99951" / exe, 0o755)
+    target = d / "PPSA99951.zip"
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(files):
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (0o100755 if name.endswith(("eboot.bin", ".elf")) else 0o100644) << 16
+            z.writestr(info, files[name])
+    print(f"[center] {target}  version {CENTER_VERSION}  ({len(files)} fichiers)")
+    return target
+
+
+def release_center() -> Path:
+    """Gel de PS5 Center : releases/center/<version>/PPSA99951.zip + SHA256SUMS (même règle que Backup Center : une
+    version figée ne change plus ; un paquet différent pour le même numéro est refusé)."""
+    zp = OUT / "center/PPSA99951.zip"
+    with zipfile.ZipFile(zp) as zf:
+        inside = json.loads(zf.read("PPSA99951/version.json"))["version"]
+    if inside != CENTER_VERSION:
+        raise SystemExit(f"le paquet PS5 Center est en {inside}, pas en {CENTER_VERSION} : lancer d'abord build.py center")
+    with zipfile.ZipFile(zp) as zf:  # le moteur embarqué = celui de la version figée de Backup Center, octet pour octet
+        meta = json.loads(zf.read("PPSA99951/version.json"))
+        elf = zf.read("PPSA99951/pbc-engine2.elf")
+    frozen = ROOT / "releases" / meta.get("engine", "") / f"ps5-backup-center-{meta.get('engine', '')}-engine.elf"
+    if not frozen.exists() or frozen.read_bytes() != elf:
+        raise SystemExit(f"le moteur de PS5 Center n'est pas celui de Backup Center {meta.get('engine')} figé : build.py all + release, puis center")
+    if subprocess.run([sys.executable, ROOT / "qa/scan_package.py", zp]).returncode:
+        raise SystemExit("paquet PS5 Center refusé par qa/scan_package.py")
+    d = ROOT / "releases/center" / CENTER_VERSION
+    digest = hashlib.sha256(zp.read_bytes()).hexdigest()
+    if (d / "SHA256SUMS").exists():
+        old = (d / "SHA256SUMS").read_text().split()[0]
+        if old != digest:
+            raise SystemExit(f"releases/center/{CENTER_VERSION} existe déjà avec un autre paquet ({old[:12]}…) : version figée, en faire une nouvelle")
+        print(f"[center] releases/center/{CENTER_VERSION} : déjà figée, identique")
+        return d
+    d.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(zp, d / "PPSA99951.zip")
+    (d / "SHA256SUMS").write_text(f"{digest}  PPSA99951.zip\n")
+    print(f"[center] figée : releases/center/{CENTER_VERSION}")
+    return d
 
 
 def release() -> Path:
@@ -527,7 +709,7 @@ echo "$OUT/PPSA99950/  $OUT/PPSA99950.zip  (version $VERSION)"
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("target", nargs="?", default="all", choices=["engine", "app", "package", "release", "all"])
+    ap.add_argument("target", nargs="?", default="all", choices=["engine", "app", "package", "release", "all", "center", "center-release"])
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--clean", action="store_true")
     a = ap.parse_args()
@@ -542,6 +724,11 @@ def main() -> None:
         package()
     if a.target == "release":
         release()
+    if a.target == "center-release":  # gel de PS5 Center (après « center »)
+        release_center()
+    if a.target == "center":  # PS5 Center seulement (jamais avec « all » ni « release »)
+        build_center(a.j)
+        package_center()
     print(f"terminé en {time.time() - t0:.1f} s")
 
 

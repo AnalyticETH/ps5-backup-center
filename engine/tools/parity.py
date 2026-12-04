@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parité télé ↔ web, par les mots : chaque texte que la télé affiche (tr(), trf(), N_() dans app/src) doit exister aussi
-dans le web (T() ou data-i18n dans engine/web), puisque les mêmes fonctions emploient les mêmes mots.
+dans le web (T() ou data-i18n dans engine/web) ; de même pour PS5 Center (app-center/src → engine/web/center), puisque les mêmes fonctions emploient les mêmes mots.
 
 Exceptions : les textes propres à la télé (aides de manette, touches, fenêtres qui n'existent qu'à la télé…), listés avec
 leur raison dans build-system/parite-tele-seulement.txt (« texte<TAB>raison », une ligne par texte).
@@ -30,7 +30,7 @@ def norm(s):  # « %lld », « %zu »… = « %d » : la même phrase des deux c
 
 def tv_keys():
     keys = {}
-    for f in sorted((ROOT / "app/src").glob("*.cpp")):
+    for f in sorted((ROOT / "app/src").glob("*.cpp")) + [ROOT / "app/src/window_kit.hpp"] + sorted((ROOT / "app-center/src").glob("*.cpp")):  # Backup Center, les fenêtres communes (2/12), puis PS5 Center
         text = f.read_text()
         for m in re.finditer(r'\b(?:tr|trf|N_)\(\s*' + STR, text):
             k = unescape(m.group(1))
@@ -41,7 +41,7 @@ def tv_keys():
 
 def web_keys():
     keys = set()
-    for f in list((ROOT / "engine/web").glob("*.js")) + [ROOT / "engine/web/index.html"]:
+    for f in list((ROOT / "engine/web").glob("*.js")) + list((ROOT / "engine/web/center").glob("*.js")) + [ROOT / "engine/web/index.html"]:
         text = f.read_text()
         for m in re.finditer(r'\b(?:T|N_)\(\s*' + STR, text):
             keys.add(unescape(m.group(1)))
@@ -97,7 +97,7 @@ def main():
     # au format du navigateur (« 2026-11-17 » en français canadien) est un écart de détail (audit des cartes, 18/11).
     import re as _re
     dates = []
-    for f in sorted((ROOT / "engine/web").glob("*.js")):
+    for f in sorted((ROOT / "engine/web").glob("*.js")) + sorted((ROOT / "engine/web/center").glob("*.js")):
         for n, line in enumerate(f.read_text().splitlines(), 1):
             if _re.search(r"new Date\([^;]*?\)\.toLocale(Date|Time)?String\(", line):
                 dates.append(f"{f.name}:{n}")

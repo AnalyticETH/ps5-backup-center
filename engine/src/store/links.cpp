@@ -224,7 +224,7 @@ bool load_dropbox(const std::string& url, Tree& t, std::string& err) {
         LNode n;
         n.url = dl;
         std::string type;
-        if (!head_of(dl, n.name, n.size, type, err)) { err = "lien Dropbox expiré, retiré ou privé (" + err + ")"; return false; }
+        if (!head_of(dl, n.name, n.size, type, err)) { err = msgf("lien Dropbox expiré, retiré ou privé (%s)", msg_text(err)); return false; }
         if (n.name.empty() || type.find("text/html") != std::string::npos) { err = "lien Dropbox expiré, retiré ou privé"; return false; }
         t.title = n.name;
         add_node(t, "/", n);
@@ -421,7 +421,7 @@ public:
         c.redirects = 8;
         if (offset) c.headers = {{"Range", "bytes=" + std::to_string(offset) + "-"}};
         http::Reply h;
-        if (!r->dl.begin(c, h)) { err = "lecture refusée par " + t_.service + " (HTTP " + std::to_string(h.status) + ")"; return nullptr; }
+        if (!r->dl.begin(c, h)) { err = msgf("lecture refusée par %s (HTTP %d)", t_.service, h.status); return nullptr; }
         if (offset && h.status != 206) {  // pas de reprise côté service : on saute le début
             char buf[65536];
             for (std::uint64_t left = offset; left > 0;) { const long k = r->dl.read(buf, static_cast<std::size_t>(std::min<std::uint64_t>(left, sizeof buf))); if (k <= 0) { err = "lecture interrompue"; return nullptr; } left -= static_cast<std::uint64_t>(k); }

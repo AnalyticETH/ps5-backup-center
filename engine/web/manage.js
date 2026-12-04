@@ -40,7 +40,9 @@ function mgChosen(g, place = "") {
   g.copies.forEach((c, i) => {
     const k = mgCk(c);
     if (mg.prot.has(k) || c.other_account || c.on_peer || !mgIn(c, place)) return;
-    if (own ? own.has(k) : (g.remove || []).includes(i)) out.add(k);
+    // 3.2.63 : la proposition du moteur par endroit|copie (remove_keys) ; le rang seul, pour un moteur d'avant.
+    const proposed = Array.isArray(g.remove_keys) ? g.remove_keys.includes(k) : (g.remove || []).includes(i);
+    if (own ? own.has(k) : proposed) out.add(k);
   });
   return out;
 }
@@ -79,7 +81,7 @@ function mgTidy(g, list) {
   if (!rows.length) { toast(T("Rien à trier ici")); return; }
   const locked = (r) => {
     if (!g || !r.keep) return false;
-    const others = (g.console && g.console.group === r.letter ? 1 : 0) + g.copies.filter((c) => c.on_peer && c.group === r.letter).length + rows.filter((o) => o !== r && o.keep && o.letter === r.letter).length;
+    const others = g.copies.filter(  /* 3.2.63 (défaut grave) : la console n'est pas une copie, elle ne compte pas */(c) => c.on_peer && c.group === r.letter).length + rows.filter((o) => o !== r && o.keep && o.letter === r.letter).length;
     return others === 0;
   };
   const box = document.createElement("div");
@@ -101,7 +103,7 @@ function mgTidy(g, list) {
       } else {
         const off = new Set(rows.filter((r) => !r.keep).map((r) => r.key));
         for (const x of list) {
-          const by = spreadOf(x), stays = new Set([x.console && x.console.group]);
+          const by = spreadOf(x), stays = new Set();  // 3.2.63 (défaut grave) : jamais la console, qui n'est pas une copie
           for (const c of x.copies) if (!c.other_account && (c.on_peer || !off.has(c.place) || mg.prot.has(mgCk(c)))) stays.add(c.group);
           const drop = new Set(x.copies.filter((c) => spreadCopy(c, by) && off.has(c.place) && !mg.prot.has(mgCk(c)) && stays.has(c.group)).map(mgCk));
           if (drop.size) { mg.csel.set(mgGk(x), drop); touched.push(x); }
@@ -232,6 +234,19 @@ async function openCompare(ref) {
 
 // Endroits : Partout, chaque disque USB, chaque NAS (et l'interne s'il garde des copies), Corbeille.
 const TRASH_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" class="trash-ico" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg>`;
+// B22 (29/11) : ce que dit la carte « Sauvegarde complète » (mêmes règles que la télé, app/src/full_card.hpp) :
+// 0 jamais faite, 1 vérifiée, 2 ancienne (plus de 30 jours, ou date dans le futur), 3 incomplète (pas relue jusqu'au bout).
+function fullCardState(at, verified, now) {
+  if (!(at > 0)) return 0;
+  if (now - at > 30 * 86400 || now < at) return 2;
+  return verified ? 1 : 3;
+}
+function fullCard() {
+  const st = ((state.start && state.start.steps) || []).find((x) => x.id === "full") || {};
+  const s = fullCardState(st.at || 0, !!st.verified, Math.floor(Date.now() / 1000));
+  if (!s) return { sub: T("Jamais faite"), tone: "warn" };
+  return { sub: mgDate(st.at) + " · " + (s === 1 ? T("vérifiée") : s === 2 ? T("ancienne") : T("incomplète")), tone: s === 1 ? "ok" : "warn" };
+}
 const COMPARE_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="10" height="14" rx="2"/><rect x="11" y="7" width="10" height="14" rx="2"/><path d="M14 14l2 2 3-4"/></svg>`;
 function mgPlaceList() {
   const count = new Map();
@@ -270,8 +285,11 @@ function mgPlaceList() {
   // Famille de chaque endroit (comme la télé) : cette PS5 (interne, USB), chaque autre PS5, le NAS, le nuage.
   for (const o of sorted) { const r = rank(o); o.n = o.n || 0; o.fam = r === 0 ? "all" : r === 1 ? "ps5" : r === 2 ? "peer:" + o.id : r === 3 ? "nas" : "cloud"; }
   const left = (mg.sum && mg.sum.to_compare) || 0;  // l'outil dit où on en est (comme la télé)
-  sorted.push({ id: "compare", name: T("Comparer · trier"), sub: left ? T("%d à comparer", left) : T("Tout est comparé"), tone: left ? "warn" : "ok", icon: COMPARE_ICON });
+  // B22 : la Corbeille défile avec les endroits ; à droite, Comparer et trier puis Sauvegarde complète (comme la télé).
   sorted.push({ id: "trash", name: T("Corbeille"), sub: T("gardée 30 jours"), icon: TRASH_ICON });
+  sorted.push({ id: "compare", name: T("Comparer · trier"), sub: left ? T("%d à comparer", left) : T("Tout est comparé"), tone: left ? "warn" : "ok", icon: COMPARE_ICON });
+  const fc = fullCard();
+  sorted.push({ id: "full", name: T("Sauvegarde complète"), sub: fc.sub, tone: fc.tone, icon: ICONS.ps5 });  // 1/12 (propriétaire) : l'image de la PS5
   return sorted;
 }
 
@@ -327,25 +345,26 @@ function backupsTab() {
   const famIcon = (f) => f === "ps5" ? ICONS.ps5 : f === "cloud" ? ICONS.cloud : ICONS.nas;
   const famCopies = (f) => places.filter((p) => p.fam === f).reduce((n, p) => n + (p.n || 0), 0);
   const cards = [], seenFam = new Set();
-  for (const p of places.filter((x) => x.id !== "compare" && x.id !== "trash")) {
+  for (const p of places.filter((x) => x.id !== "compare" && x.id !== "full")) {
     if (p.fam && p.fam !== "all" && famSize[p.fam] > 1 && mg.famOpen !== p.fam) {
       if (seenFam.has(p.fam)) continue;
       seenFam.add(p.fam);
       cards.push(`<button class="tr-dev place-card fam-card" data-fam="${esc(p.fam)}"><span class="dev-ico">${famIcon(p.fam)}</span><span class="grow"><b>${esc(famName(p.fam))}</b><span class="hint">${esc(T("%d copie(s)", famCopies(p.fam)))}</span><span class="hint accent">${esc(T("%d endroits ›", famSize[p.fam]))}</span></span></button>`);
       continue;
     }
-    cards.push(`<button class="tr-dev place-card ${mg.place === p.id ? "chosen" : ""} ${p.fam && mg.famOpen === p.fam && famSize[p.fam] > 1 ? "fam-open" : ""}" data-place="${esc(p.id)}">
+    cards.push(`<button class="tr-dev place-card ${p.id === "trash" ? "trash-card" : ""} ${mg.place === p.id ? "chosen" : ""} ${p.fam && mg.famOpen === p.fam && famSize[p.fam] > 1 ? "fam-open" : ""}" data-place="${esc(p.id)}">
       <span class="dev-ico">${p.icon}</span><span class="grow"><b>${esc(p.name)}</b><span class="hint">${esc(p.sub)}</span>${p.sub2 ? `<span class="hint">${esc(p.sub2)}</span>` : ""}</span></button>`);
   }
   view.innerHTML = `<h1>${T("Sauvegardes")}${mg.loading ? " " + SPIN : ""}</h1><p class="hint tab-help">${esc(T("Vos copies : sur la console, le NAS, le nuage et l'autre PS5."))}</p>
     <div class="tr-label">${T("ENDROITS")}</div>
     <div class="places-wrap"><div class="places" data-scroll="bk-places">${cards.join("")}</div>
-      <div class="place-tools">${places.filter((p) => p.id === "compare" || p.id === "trash").map((p) => `<button class="tr-dev place-card ${p.id === "trash" ? "trash-card" : ""} ${mg.place === p.id ? "chosen" : ""}" data-place="${esc(p.id)}">
+      <div class="place-tools">${places.filter((p) => p.id === "compare" || p.id === "full").map((p) => `<button class="tr-dev place-card ${mg.place === p.id ? "chosen" : ""}" data-place="${esc(p.id)}">
         <span class="dev-ico tool-ico">${p.icon}</span><span class="grow"><b>${esc(p.name)}</b><span class="hint ${p.tone || ""}">${esc(p.sub)}</span></span></button>`).join("")}</div></div>
     <div id="bk-main"></div>`;
   $$("[data-fam]", view).forEach((b) => b.onclick = () => { mg.famOpen = b.dataset.fam; backupsTab(); });
   $$("[data-place]", view).forEach((b) => b.onclick = () => { mg.place = b.dataset.place; mg.gsel.clear(); mg.csel.clear(); if (mg.place === "trash") mg.trash = {}; backupsTab(); });
   const main = $("#bk-main");
+  if (mg.place === "full") { selBar(0); return mgFullView(main); }  // B22 : ne demande pas le résumé des copies
   if (!mg.sum) {
     main.innerHTML = mg.error
       ? `<div class="empty"><p class="bad">${esc(T("Lecture impossible : %s", mg.error))}</p><p class="hint">${T("Il faut le moteur 2.33 ou plus récent pour cet écran.")}</p><button class="secondary" id="mg-retry">${T("Actualiser")}</button></div>`
@@ -363,6 +382,65 @@ function backupsTab() {
     main.insertAdjacentHTML("afterbegin", `<div class="actions"><button class="primary" id="mg-sync">${esc(T("Synchroniser les copies avec %s…", card ? card.name : inst))}</button></div>`);
     $("#mg-sync").onclick = (ev) => syncCopiesDialog(inst, card ? card.name : inst, false);
   }
+}
+
+// B22 (29/11, maquette validée) : Sauvegardes › Sauvegarde complète. En haut, cette PS5 : la dernière archive (date,
+// endroit, taille, vérifiée, ce qui n'a pas été pris), le plan « full » et quatre gestes ; dessous, les archives de chaque
+// PS5 (la liste de Transferts › Sauvegarde complète › Restaurer). Comme la télé.
+const mgFull = { archives: null, at: 0, loading: false, repKey: "", rep: null };
+function mgFullView(main) {
+  const again = () => { if (state.tab === "backups" && mg.place === "full") backupsTab(); };
+  if (!state.start || Date.now() - (state.startAt || 0) > 60000) loadStart().then(again);
+  if (!state.plans) loadPlans().then(again);
+  const running = (mgFull.archives || []).some((x) => x.check && x.check.state === "running");
+  if (!mgFull.loading && (!mgFull.archives || Date.now() - mgFull.at > (running ? 2000 : 60000))) {
+    mgFull.loading = true;
+    api("/fullbackup/archives").then((j) => { mgFull.archives = j.archives || []; }).catch(() => { mgFull.archives = mgFull.archives || []; })
+      .finally(() => { mgFull.loading = false; mgFull.at = Date.now(); again(); });
+  }
+  const list = mgFull.archives || [], mine = list.find((x) => x.mine);
+  if (mine && mgFull.repKey !== mine.place + "|" + mine.bundle) {  // ce qui n'a pas été pris : le bilan de la dernière archive
+    const key = mgFull.repKey = mine.place + "|" + mine.bundle;
+    mgFull.rep = null;
+    api("/fullbackup/report?place=" + encodeURIComponent(mine.place) + "&bundle=" + encodeURIComponent(mine.bundle))
+      .then((j) => { if (mgFull.repKey === key) { mgFull.rep = j; again(); } }).catch(() => {});
+  }
+  const devs = trDevices(), placeName = (id) => (devs.find((d) => d.id === id) || { name: id }).name;
+  let head;
+  if (!mine) head = `<b class="mg-full-title">${esc(!mgFull.archives ? T("Recherche des sauvegardes complètes…") : T("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder »."))}</b>`;
+  else {
+    const ok = mine.state === "complete";
+    const skipped = ((mgFull.rep && mgFull.rep.skipped) || []).map((c) => T((mgFull.rep.categories[c] || {}).label || c)).join(", ");
+    head = `<b class="mg-full-title">${esc(T("Dernière sauvegarde complète : %s", mgDate(mine.created_unix)))}</b>
+      <p class="${ok ? "ok" : "warn"}">${esc(placeName(mine.place))} · ${size(mine.bytes || 0)} · ${esc(ok ? T("vérifiée fichier par fichier") : mine.state === "partial" ? T("incomplète") : T("ancienne version : lue en partie"))}</p>
+      ${skipped ? `<p class="hint">${esc(T("Pas dans cette archive : %s", skipped))}</p>` : mgFull.rep ? `<p class="hint">${esc(T("Rien n'a été laissé de côté."))}</p>` : ""}`;
+  }
+  const plan = (state.plans || []).find((p) => p.rule === "full");
+  const planLine = !plan ? `<p class="hint">${esc(T("Aucun plan : « Régler le plan… » en prépare un, désactivé tant que vous ne l'avez pas enregistré."))}</p>`
+    : plan.enabled === false ? `<p class="hint">${esc(T("Plan « %s » : désactivé", plan.name))}</p>`
+      : `<p class="ok">${esc(plan.next_run ? T("Plan « %s » : activé · prochain passage %s", plan.name, mgDate(plan.next_run)) : T("Plan « %s » : activé", plan.name))}</p>`;
+  main.innerHTML = `<div class="card mg-full"><div class="tr-label">${T("CETTE PS5")}</div>${head}${planLine}
+      <div class="actions"><button class="primary" id="mf-save">${T("Sauvegarder maintenant")}</button><button class="secondary" id="mf-restore">${T("Restaurer…")}</button>
+        <button class="secondary" id="mf-plan">${T("Régler le plan…")}</button><button class="secondary" id="mf-pick">${T("Choisir les éléments…")}</button></div></div>
+    <p class="hint">${esc(T("Les archives de chaque PS5 : ✕ pour voir le bilan et restaurer."))}</p>
+    ${!mgFull.archives ? loading(T("Recherche des sauvegardes complètes…")) : !list.length ? `<p class="hint">${T("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder ».")}</p>`
+      : list.map((x, i) => `<button class="card row-card" data-mfa="${i}"><span class="grow"><b>${esc((x.console && x.console.name) || "PS5")} · ${mgDate(x.created_unix)}</b>
+        <span class="hint ${frCheckWarn(x.check) ? "warn" : ""}">${esc(placeName(x.place))} · ${size(x.bytes || 0)}${esc(frCheckText(x.check))}</span></span>${x.state === "partial" ? `<span class="tag warn">${T("partielle")}</span>` : x.state === "legacy" ? `<span class="tag warn">${T("ancienne version : lue en partie")}</span>` : `<span class="tag ok">${T("complète")}</span>`}</button>`).join("")}`;
+  $("#mf-save").onclick = () => mgOpenFull(0);
+  $("#mf-restore").onclick = () => mgOpenFull(1);
+  $("#mf-plan").onclick = () => planDialog(plan || blankPlan({ name: T("Sauvegarde complète du dimanche"), timing: "weekly", weekdays: 64, minute_of_day: 180, rule: "full", keep: 4, enabled: false }));
+  $("#mf-pick").onclick = (ev) => {  // « Choisir les éléments… » : le mode sélection (B21), catégorie par catégorie
+    const cats = FULL_CATS.filter(([id]) => ["homebrew", "images", "saves", "captures", "accounts"].includes(id));
+    openMenu(ev.currentTarget, cats.map(([id, name]) => ({ label: name, run: () => { mgOpenFull(0); fullDetails(id); } })), "", T("Choisir les éléments…"));
+  };
+  $$("[data-mfa]", main).forEach((b) => b.onclick = () => { const x = list[+b.dataset.mfa]; state.tr.fromBackups = true; frShow(x.place, x.bundle); });
+}
+// L'écran à cocher de Transferts, ouvert d'ici : le fil d'Ariane dit « SAUVEGARDES · », Retour ramène ici.
+function mgOpenFull(mode) {
+  const tr = state.tr;
+  tr.fromBackups = true;
+  tr.screen = "full"; tr.fullMode = mode; tr.frPick = null; tr.frArchives = null;
+  setTab("transfers");
 }
 
 // Synchro des copies (comme la télé) : aperçu de ce qui manque de chaque côté, puis validation.
@@ -750,8 +828,9 @@ function mgPreview(list, place = "") {
   for (const g of list) {
     const ch = mgChosen(g, place);
     if (!ch.size) continue;
-    const pg = { title: g.title, keep: 0, remove: 0, bytes: 0 };
+    const pg = { title: g.title, keep: 0, remove: 0, bytes: 0, left: g.peer_copies || 0 };  // left (3.2.64) : ce qui reste hors console
     for (const c of g.copies) {
+      if (!ch.has(mgCk(c)) && c.complete !== false) pg.left++;
       if (c.other_account || c.on_peer) continue;
       if (!ch.has(mgCk(c))) { pg.keep++; continue; }
       pg.remove++; pg.bytes += mgBytes(c);
@@ -782,6 +861,9 @@ function mgPreview(list, place = "") {
     // Dernière étape : bouton maintenu 5 s (comme la télé et la sauvegarde de la console).
     const nas = copies.some((c) => (c.place || "").startsWith("remote:"));
     const note = `<p>${esc(T("%d copie(s), %s.", copies.length, size(total)))} ${esc(T("Ce sont des sauvegardes (des copies), pas la partie active sur la console. Elles vont à la corbeille de leur disque pendant 30 jours."))}${nas ? " " + esc(T("Une partie est sur le NAS : elle va dans la corbeille du NAS.")) : ""}</p>`;
+    // 3.2.64 : seconde confirmation : après ce nettoyage, un jeu n'aurait plus qu'une copie hors de la console (comme la télé).
+    const lone = games.filter((p) => p.remove > 0 && p.left === 1).map((p) => p.title);
+    if (lone.length && !(await ask(T("Il ne restera qu'une seule copie de %d jeu(x)", lone.length), `<p>${esc(lone.slice(0, 3).join(", ") + (lone.length > 3 ? ", …" : "") + " — " + T("hors de la console, il ne restera qu'une copie. Si elle se perd, la partie est perdue."))}</p>`, T("Supprimer quand même")))) { toast(T("Rien n'a été supprimé")); return; }
     if (!(await holdAsk(T("Mettre ces copies à la corbeille ?"), note, T("Maintenir 5 s pour supprimer")))) return;
     busy = true;
     $$("button", box).forEach((b) => b.disabled = true);
@@ -789,11 +871,11 @@ function mgPreview(list, place = "") {
     for (const c of copies) {
       $("#mg-pv-status", box).innerHTML = SPIN + esc(T("Mise à la corbeille… %d / %d", done + skipped + failed, copies.length));
       try { await post("/backups/delete", { place: c.place, bundle: c.bundle, confirm: true }); done++; }
-      catch (e) { if (/protég/.test(e.message)) skipped++; else { failed++; err = e.message; } }
+      catch (e) { if (/protég|dernière copie|seule copie/.test(e.message) || [T("dernière copie de ce jeu : elle reste"), T("seule copie de cette partie : elle reste (une copie au moins par partie)")].includes(e.message)) skipped++; else { failed++; err = e.message; } }  // 3.2.63 : la dernière copie reste (gardée), dans toutes les langues
     }
     busy = false; box.remove();
     let msg = T("%d copie(s) mise(s) à la corbeille (30 jours)", done);
-    if (skipped) msg += " · " + T("%d protégée(s), gardée(s)", skipped);
+    if (skipped) msg += " · " + T("%d gardée(s) : protégée ou dernière copie", skipped);  // 3.2.63 : comme la télé
     if (failed) msg += " · " + T("%d refusée(s) : %s", failed, err);
     toast(msg);
     mg.gsel.clear(); mg.csel.clear(); mg.trash = {}; mg.disk = {}; state.overview = null;
@@ -870,7 +952,8 @@ async function mgTrashView(root) {
       const days = [...new Set(list.map((t) => t.day))].sort().reverse();
       return `<h3>${esc(p.label)} <span class="hint">· ${esc(T("%d copie(s)", list.length))}</span> <button class="secondary small danger" data-empty="${esc(p.id)}" data-label="${esc(p.label)}" data-count="${list.length}">${T("Vider la corbeille")}</button></h3>` + days.map((d) => {
         const [y, m, dd] = d.split("-");
-        return `<p class="hint">${esc(T("Mise à la corbeille le %s", dd && m ? `${dd}/${m}/${y}` : d))}</p><div class="list">${list.filter((t) => t.day === d).map((t) => {
+        const nday = list.filter((t) => t.day === d).length;  // 3.2.63 : tout un jour remis en une fois
+        return `<p class="hint">${esc(T("Mise à la corbeille le %s", dd && m ? `${dd}/${m}/${y}` : d))} <button class="secondary small" data-day-place="${esc(p.id)}" data-day="${esc(d)}">${esc(T("Tout remettre (%d)", nday))}</button></p><div class="list">${list.filter((t) => t.day === d).map((t) => {
           const plain = (s) => (s || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""), pb = plain(t.bundle);
           const g = (mg.sum.games || []).find((x) => (x.title_id && t.bundle.includes(x.title_id)) || (plain(x.title) && pb.includes(plain(x.title))));
           return `<div class="row"><div><div class="t">${esc(g ? g.title : t.bundle.split("/").pop())}</div><div class="d">${esc(t.bundle)}</div></div>
@@ -889,6 +972,17 @@ async function mgTrashView(root) {
       T("« %s » sera effacée pour de bon : elle ne pourra plus être remise.", b.dataset.delName), T("Copie supprimée pour de bon")));
     $$("[data-empty]", root).forEach((b) => b.onclick = () => purge(b.dataset.empty, { all: true }, T("Vider la corbeille de %s ?", b.dataset.label),
       T("%d copie(s) seront effacées pour de bon : elles ne pourront plus être remises.", +b.dataset.count), T("Corbeille vidée")));
+    $$("[data-day]", root).forEach((b) => b.onclick = async () => {  // 3.2.63
+      b.disabled = true; b.innerHTML = SPIN;
+      try {
+        const r = await post("/trash/restore-day", { place: b.dataset.dayPlace, day: b.dataset.day });
+        toast(T("%d copie(s) remise(s) à leur place", r.restored || 0) + (r.refused ? " · " + T("%d refusée(s) : %s", r.refused, r.last_error || "") : ""));
+        state.overview = null;
+      } catch (e) { toast(e.message); }
+      delete mg.trash[b.dataset.dayPlace];
+      load(places.find((p) => p.id === b.dataset.dayPlace));
+      mgLoad();
+    });
     $$("[data-path]", root).forEach((b) => b.onclick = async () => {
       b.disabled = true; b.innerHTML = SPIN;
       try { await post("/trash/restore", { place: b.dataset.place, path: b.dataset.path }); toast(T("Copie remise à sa place")); state.overview = null; }

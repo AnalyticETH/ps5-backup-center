@@ -333,15 +333,15 @@ public:
     }
     bool commit(std::string& err) override {
         done_ = true;
-        if (failed_) { err = "envoi interrompu vers le stockage" + (err_.empty() ? std::string() : " (" + err_ + ")"); cancel(); return false; }
+        if (failed_) { err = (err_.empty() ? std::string("envoi interrompu vers le stockage") : msgf("envoi interrompu vers le stockage (%s)", msg_text(err_))); cancel(); return false; }
         if (id_.empty()) {
             const http::Reply r = c_.send("PUT", key_, {}, {}, buf_);
-            if (!r.ok()) { err = "envoi refusé : " + why(r); return false; }
+            if (!r.ok()) { err = msgf("envoi refusé : %s", why(r)); return false; }
             return true;
         }
-        if (!buf_.empty() && !send_part()) { err = "envoi refusé : " + err_; cancel(); return false; }
+        if (!buf_.empty() && !send_part()) { err = msgf("envoi refusé : %s", err_); cancel(); return false; }
         const http::Reply r = c_.send("POST", key_, {{"uploadId", id_}}, {}, "<CompleteMultipartUpload>" + parts_ + "</CompleteMultipartUpload>");
-        if (!r.ok() || r.body.find("<Error>") != std::string::npos) { err = "envoi refusé : " + why(r); cancel(); return false; }
+        if (!r.ok() || r.body.find("<Error>") != std::string::npos) { err = msgf("envoi refusé : %s", why(r)); cancel(); return false; }
         kept_drop(kept_);
         return true;
     }
@@ -442,7 +442,7 @@ public:
         http::Reply head;
         bool ok = r->dl.begin(c_.make("GET", c_.key(path), {}, h, kEmptyHash), head);
         if (!ok && c_.fix_clock(head)) ok = r->dl.begin(c_.make("GET", c_.key(path), {}, h, kEmptyHash), head);
-        if (!ok) { err = "lecture refusée : " + why(head); return nullptr; }
+        if (!ok) { err = msgf("lecture refusée : %s", why(head)); return nullptr; }
         if (offset && head.status != 206) {
             char buf[65536];
             while (offset) {

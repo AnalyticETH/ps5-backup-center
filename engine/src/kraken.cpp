@@ -5,6 +5,7 @@
 // arrêté, ni ShadowMount ni la console n'ont déjà ce jeu. La liste de nos jeux est gardée (kraken-titles.json) et la
 // surveillance reprend au démarrage du moteur.
 #include "engine.hpp"
+#include "core/ours.hpp"
 
 #include <pthread.h>
 
@@ -88,6 +89,7 @@ Json Engine::mounting() {
     out.set("shadowmount", tool("/data/shadowmount", "shadowmountplus.elf"));
     out.set("img_mount", settings().img_mount);
     out.set("images_uses", images_uses());
+    if (images_uses() == "ours") if (const std::string k = kstuff_conflict(); !k.empty()) out.set("images_blocked", k);
     out.set("smp_state", smp_state());  // notre ShadowMount intégré : off, starting, running, stopped, failed
     out.set("krakenmount", tool("/data/krakenmount", "kraken-mount.elf"));
     out.set("pkg_mount", settings().pkg_mount);
@@ -139,7 +141,7 @@ Json Engine::kraken_mount(const std::string& path, const std::string& title_id, 
     }
 #endif
     const std::string run = images::running_title();
-    if (!run.empty() && run != "PPSA99950") { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
+    if (!run.empty() && !pbc::is_ours(run)) { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
     if (busy.exchange(true)) { error = "un autre .pkg est en préparation : un instant"; return Json(); }
     kraken_start();
     const std::string host_pkg = fs::host(path);

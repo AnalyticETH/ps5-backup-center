@@ -134,6 +134,9 @@ Result run(const Options&, const std::function<void(const Progress&)>& progress,
 void set_state_dir(const std::string& console_dir);
 // Title ID du jeu en cours d'exécution ("" si aucun) ; remplaçable pour les tests.
 std::string running_title();
+// Comme running_title(), sans jamais attendre plus de 2 s : « ? » si la console ne répond pas (service système bloqué, vu le
+// 24/11 sur la PS5-01). « ? » veut dire « peut-être une partie » : on n'agit pas. Pour ce qui est affiché ou tourne en boucle.
+std::string running_title_soon();
 // Application ou jeu au premier plan (app_id système et Title ID) ; faux si rien n'est ouvert.
 bool foreground_app(int& app_id, std::string& title_id);
 // Fermer une application (par son app_id) ; 0 si accepté.

@@ -40,6 +40,7 @@ public:
     bool available() const;          // compilé avec libtorrent
     bool start(const Config& c, std::string& err);
     void stop();
+    void network_changed();                            // sockets mortes ou nouvelle adresse : tout rouvrir
     void configure(const Config& c);                   // débits, DHT, UPnP (le port ne change qu'au prochain démarrage)
     // Ajoute un lien magnet ou un fichier .torrent (chemin sur la console) ; rend l'identifiant (empreinte hexadécimale).
     std::string add(const std::string& uri_or_path, const std::string& save_dir, std::string& err);

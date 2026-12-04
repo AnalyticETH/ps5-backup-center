@@ -19,7 +19,8 @@ bool is_ignored_dir(std::string_view n) {
 }
 
 std::vector<Root> Scanner::default_roots(const Place& p) {
-    if (p.type == Place::Type::internal) return {{"/data/homebrew", 1}, {"/user/app", 1}};
+    // Stockage étendu (USB au format de la console, M.2) : ses jeux installés, rangés avec cette PS5.
+    if (p.type == Place::Type::internal) return {{"/data/homebrew", 1}, {"/user/app", 1}, {"/mnt/ext0/user/app", 1}, {"/mnt/ext1/user/app", 1}};
     return {{p.mount, 5}};
 }
 
@@ -31,7 +32,10 @@ void Scanner::walk(const Place& place, const std::string& path, int depth, int m
     auto it = cache_.find(path);
     std::vector<fs::Entry> entries;
     bool reuse = false;
-    if (!no_cache && it != cache_.end() && it->second.mtime == self.mtime) {
+    // Date à la seconde : un dossier changé dans la même seconde que la dernière lecture garderait la même date ; on ne se
+    // fie au cache que pour un dossier qui n'a pas bougé depuis 2 s (sinon un jeu installé à l'instant resterait invisible).
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if (!no_cache && it != cache_.end() && it->second.mtime == self.mtime && static_cast<long long>(self.mtime) < static_cast<long long>(now_s) - 2) {
         reuse = true;
     } else if (!fs::list(hp, entries)) {
         return;
@@ -91,7 +95,9 @@ void merge(std::vector<Item>& items) {
             if (same == found->components.end()) { found->components.push_back(std::move(c)); continue; }
             // Même composant vu à deux endroits : /user/app n'est que l'inscription système d'un titre
             // dont le vrai contenu est ailleurs (/data/homebrew, USB) — on garde le vrai contenu.
-            auto registered = [](const Component& x) { return !x.sources.empty() && x.sources[0].source.rfind("/user/app/", 0) == 0; };
+            auto registered = [](const Component& x) {
+                return (!x.sources.empty() && x.sources[0].source.rfind("/user/app/", 0) == 0) || x.meta["native"].as_bool();
+            };
             if (registered(*same) && !registered(c)) { *same = std::move(c); found->place_id = it.place_id; found->kind = it.kind; }
         }
     }
@@ -106,7 +112,8 @@ namespace pbc::scan {
 // À augmenter quand une brique de reconnaissance change ce qu'elle produit : l'ancien cache est ignoré.
 // 2 : jeux PS5 du commerce distingués des homebrews (signature « standard »).
 // 3 : jeux montés depuis une image (mount_img.lnk) : le jeu = l'image, plus son inscription.
-constexpr int cache_version = 3;
+// 4 : jeux installés par la console depuis un .pkg (/user/app/<ID>/app.pkg, sans sce_sys).
+constexpr int cache_version = 4;
 
 bool Scanner::save_cache(const std::string& file) const {
     Json root = Json::object();

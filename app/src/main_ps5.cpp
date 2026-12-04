@@ -20,6 +20,7 @@
 
 #include "audio.hpp"
 #include "demo_renderer.hpp"
+#include "elf_send.hpp"
 #include "fonts.hpp"
 #include "heap.hpp"
 #include "i18n.hpp"
@@ -158,21 +159,13 @@ int connect_local(std::uint16_t port, int timeout_ms) {
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     return fd;
 }
-bool send_all_fd(int fd, const std::string& data) {
-    for (std::size_t sent = 0; sent < data.size();) {
-        const ssize_t w = ::send(fd, data.data() + sent, data.size() - sent, 0);
-        if (w <= 0) return false;
-        sent += static_cast<std::size_t>(w);
-    }
-    return true;
-}
 }  // namespace
 
 bool launch_engine() {
     // Une relance du moteur est en cours (marqueur posé par le moteur, consommé par le nouveau) : ne rien lancer.
     {
         struct stat mk{};
-        if (::stat("/data/pbc-backup-center/takeover-request", &mk) == 0 && ::time(nullptr) - mk.st_mtime < 120) {
+        if (::stat("/data/pbc-backup-center/takeover-request", &mk) == 0 && ::time(nullptr) >= mk.st_mtime && ::time(nullptr) - mk.st_mtime < 120) {  // daté du futur (horloge fausse) : ignoré
             klog("PBC2APP engine launch skipped: engine restart in progress%s%ld\n", "", 0L);
             return false;
         }
@@ -192,20 +185,19 @@ bool launch_engine() {
     if (order.size() == 1 && order[0] == "none") { klog("PBC2APP engine launch: all loaders disabled%s%ld\n", "", 0L); return false; }
     const int f = ::open("/app0/pbc-engine2.elf", O_RDONLY);
     if (f < 0) { klog("PBC2APP engine elf missing errno=%s%ld\n", "", errno); return false; }
-    std::string elf;
-    char buf[65536];
-    for (ssize_t n; (n = ::read(f, buf, sizeof buf)) > 0;) elf.append(buf, static_cast<std::size_t>(n));
-    ::close(f);
     for (const auto& id : order) {
         if (id == "elfldr") {  // chargeur standard des débridages : l'ELF brut sur 9021
             const int fd = connect_local(9021, 700);
             if (fd < 0) continue;
-            const bool ok = send_all_fd(fd, elf);
+            const long sent = app::send_file(f, fd);
+            const bool ok = sent > 0;
             ::close(fd);
-            klog("PBC2APP engine launch loader=elfldr-9021 sent=%s bytes=%ld\n", ok ? "1" : "0", static_cast<long>(elf.size()));
+            ::close(f);
+            klog("PBC2APP engine launch loader=elfldr-9021 sent=%s bytes=%ld\n", ok ? "1" : "0", sent);
             return ok;
         }
     }
+    ::close(f);
     klog("PBC2APP engine launch: no ELF loader found%s%ld\n", "", 0L);
     return false;
 }
@@ -229,35 +221,63 @@ bool engine_launched = false;
 
 // Polices de secours (latin étendu, grec, cyrillique, arabe, CJK) : arène à part, taille exacte
 // (fichiers + cache de glyphes). Sans elle l'app reste utilisable, en latin courant seulement.
-void load_fallback_fonts() {
-    std::size_t sizes[fonts::slot_count] = {}, total = fonts::cache_bytes;
+// Démarrage : seules Inter et la police de la langue de la console sont lues avant le premier écran ; les autres
+// (jusqu'à ~2 Mo chacune) le sont après, une par image (load_next_font) — annoncées (fonts::expect) pour que leur langue
+// reste choisie. Même principe que PS5 Center (lot 61).
+std::size_t font_sizes[fonts::slot_count] = {};
+unsigned char* font_mem[fonts::slot_count] = {};
+bool font_loaded[fonts::slot_count] = {};
+
+void load_font(unsigned i) {
+    font_loaded[i] = true;
+    if (!font_sizes[i] || !font_mem[i]) return;
+    const std::string path = std::string("/app0/assets/fonts/") + fonts::file_names[i];
+    const int f = ::open(path.c_str(), O_RDONLY);
+    std::size_t got = 0;
+    while (f >= 0 && got < font_sizes[i]) { const ssize_t n = ::read(f, font_mem[i] + got, font_sizes[i] - got); if (n <= 0) break; got += static_cast<std::size_t>(n); }
+    if (f >= 0) ::close(f);
+    const bool ok = got == font_sizes[i] && fonts::add(static_cast<fonts::Slot>(i), font_mem[i], got);
+    klog("PBC2APP font %s ok=%ld\n", fonts::file_names[i], ok ? 1 : 0);
+}
+
+void load_fallback_fonts(const std::string& code) {
+    std::size_t total = fonts::cache_bytes;
     for (unsigned i = 0; i < fonts::slot_count; ++i) {
         const std::string path = std::string("/app0/assets/fonts/") + fonts::file_names[i];
         struct stat st {};
-        if (::stat(path.c_str(), &st) == 0 && st.st_size > 0) sizes[i] = static_cast<std::size_t>(st.st_size);
-        total += (sizes[i] + 63) & ~std::size_t{63};
+        if (::stat(path.c_str(), &st) == 0 && st.st_size > 0) font_sizes[i] = static_cast<std::size_t>(st.st_size);
+        total += (font_sizes[i] + 63) & ~std::size_t{63};
     }
     static pbck::UiMemory arena(total);
-    if (!arena.initialize()) { klog("PBC2APP fonts memory failed op=%s status=%ld\n", arena.operation(), arena.status()); return; }
+    if (!arena.initialize()) {
+        klog("PBC2APP fonts memory failed op=%s status=%ld\n", arena.operation(), arena.status());
+        for (bool& l : font_loaded) l = true;
+        return;
+    }
     auto* cache = reinterpret_cast<unsigned char*>(arena.pixels(fonts::cache_bytes / 4));
     fonts::set_cache(cache, cache ? fonts::cache_bytes : 0);
+    for (unsigned i = 0; i < fonts::slot_count; ++i)
+        if (font_sizes[i]) font_mem[i] = reinterpret_cast<unsigned char*>(arena.pixels((font_sizes[i] + 3) / 4));
+    const fonts::Slot lang = fonts::language_slot(code);
     for (unsigned i = 0; i < fonts::slot_count; ++i) {
-        if (!sizes[i]) continue;
-        auto* data = reinterpret_cast<unsigned char*>(arena.pixels((sizes[i] + 3) / 4));
-        const std::string path = std::string("/app0/assets/fonts/") + fonts::file_names[i];
-        const int f = data ? ::open(path.c_str(), O_RDONLY) : -1;
-        std::size_t got = 0;
-        while (f >= 0 && got < sizes[i]) { const ssize_t n = ::read(f, data + got, sizes[i] - got); if (n <= 0) break; got += static_cast<std::size_t>(n); }
-        if (f >= 0) ::close(f);
-        const bool ok = got == sizes[i] && fonts::add(static_cast<fonts::Slot>(i), data, got);
-        klog("PBC2APP font %s ok=%ld\n", fonts::file_names[i], ok ? 1 : 0);
+        const auto s = static_cast<fonts::Slot>(i);
+        if (s == fonts::inter_medium || s == fonts::inter_semibold || s == lang) load_font(i);
+        else if (font_sizes[i] && font_mem[i]) fonts::expect(s);
+        else font_loaded[i] = true;
     }
-    klog("PBC2APP step=fonts used=%s%ld\n", "", static_cast<long>(arena.used()));
+    klog("PBC2APP step=fonts lang=%s used=%ld\n", code.c_str(), static_cast<long>(arena.used()));
+}
+
+// Une police de plus (après le premier écran) ; faux quand toutes sont lues.
+bool load_next_font() {
+    for (unsigned i = 0; i < fonts::slot_count; ++i)
+        if (!font_loaded[i]) { load_font(i); return true; }
+    return false;
 }
 
 void draw(ps5::demo::Canvas& canvas) noexcept {
     static bool first = true;
-    if (first) { first = false; klog("PBC2APP step=first-frame%s%ld\n"); }
+    if (first) { first = false; klog("PBC2APP step=first-frame ms=%s%ld\n", "", static_cast<long>(sceKernelGetProcessTime() / 1000)); }
     const std::uint64_t now = sceKernelGetProcessTime();
     const InputState in = pad.read(now);
     static int marks = 0;  // repères de démarrage (diagnostic) : les trois premières images
@@ -293,6 +313,12 @@ void draw(ps5::demo::Canvas& canvas) noexcept {
         ui->draw(s);
         dirty = false;
         if (marks < 3) klog("PBC2APP step=draw-done frame=%s%ld\n", "", static_cast<long>(marks));
+    } else if (marks >= 3) {  // le premier écran est là : les polices restantes, une par image (textes redessinés)
+        static bool fonts_done = false;
+        if (!fonts_done) {
+            if (load_next_font()) dirty = true;
+            else { fonts_done = true; klog("PBC2APP step=fonts-rest ms=%s%ld\n", "", static_cast<long>(now / 1000)); }
+        }
     }
     if (marks < 3) ++marks;
     canvas.image({frame, static_cast<std::size_t>(screen_w * screen_h)});
@@ -334,7 +360,11 @@ int main() {
         if (f >= 0) ::close(f);
     }
     klog("PBC2APP step=font ok=%s%ld\n", font.atlas.valid() ? "1" : "0");
-    load_fallback_fonts();
+    // Langue : celle de la console (réglage système), tant que le réglage du moteur dit « auto ». Lue avant les polices :
+    // seule la sienne est chargée avant le premier écran.
+    const auto sys = pbck::read_system_language();
+    const std::string console_code = i18n::from_console(sys.status, sys.code);
+    load_fallback_fonts(console_code);
     constexpr int cover_slots = 72;  // 256×256 : 18 Mo
     std::uint32_t* cover_mem = memory.pixels(static_cast<std::size_t>(Covers::size) * Covers::size * cover_slots);
     if (!frame || !font.atlas.valid() || !cover_mem) { klog("PBC2APP assets failed used=%s%ld\n", "", static_cast<long>(memory.used())); return 2; }
@@ -346,9 +376,7 @@ int main() {
     static Covers c(ep, cover_mem, cover_slots);
     if (std::uint32_t* big = memory.pixels(static_cast<std::size_t>(Covers::large) * Covers::large * 2)) c.set_large_memory(big);
     klog("PBC2APP step=covers%s%ld\n");
-    // Langue : celle de la console (réglage système), tant que le réglage du moteur dit « auto ».
-    const auto sys = pbck::read_system_language();
-    i18n::init("/app0/assets/i18n", i18n::from_console(sys.status, sys.code));
+    i18n::init("/app0/assets/i18n", console_code);
     klog("PBC2APP step=language %s code=%ld\n", i18n::current().code.c_str(), sys.code);
     const std::string addr = console_address();
     klog("PBC2APP step=address %s%ld\n", addr.c_str());

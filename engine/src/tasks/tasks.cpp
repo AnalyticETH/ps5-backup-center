@@ -81,11 +81,13 @@ Json Task::to_json(bool with_request) const {
         if (!place.empty()) j.set("place", place);
         if (!bundle.empty()) j.set("bundle_name", bundle.substr(bundle.rfind('/') + 1));
         if (request["item"].is_object()) j.set("title_id", request["item"]["title_id"]);
+        if (request["item"]["key"].as_string() == "system:full-backup") j.set("full_backup", true);  // Détails : « Voir le bilan »
     }
     j.set("state", to_string(state));
     j.set("title", title);
     j.set("error", error);
     j.set("created", created);
+    if (first) j.set("first", first);
     j.set("started", started);
     j.set("finished", finished);
     j.set("progress", progress_json(progress));
@@ -128,6 +130,7 @@ bool Queue::load() {
         t.title = j["title"].as_string();
         t.error = j["error"].as_string();
         t.created = j["created"].as_int();
+        t.first = j["first"].as_int();
         t.started = j["started"].as_int();
         t.finished = j["finished"].as_int();
         t.bundle = j["bundle"].as_string();
@@ -167,6 +170,8 @@ std::string Queue::add_backup(const backup::Request& req) {
     if (!req.bundle_name.empty()) r.set("bundle_name", req.bundle_name);  // fixé à l'avance (rangement par plateforme)
     if (!req.origin.empty()) r.set("origin", req.origin);
     if (!req.console_id.empty()) { r.set("console_id", req.console_id); r.set("console_name", req.console_name); }  // faite par quelle PS5
+    if (!req.console_firmware.empty()) r.set("console_firmware", req.console_firmware);
+    if (!req.console_link.empty()) r.set("console_link", req.console_link);
     t.request = r;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -213,6 +218,16 @@ std::string Queue::add_restore(const backup::RestoreRequest& req, const std::str
     r.set("overwrite", req.overwrite);
     if (!req.item_key.empty()) r.set("item_key", req.item_key);
     if (!req.remote_id.empty()) r.set("remote", req.remote_id);
+    if (!req.categories.empty()) {  // assistant « Restaurer » d'une sauvegarde complète
+        Json c = Json::array();
+        for (const auto& x : req.categories) c.push(x);
+        r.set("categories", c);
+        r.set("same_console", req.same_console);
+        r.set("safety_dir", req.safety_dir);
+        Json fn = Json::array();
+        for (const auto& x : req.force_newer) fn.push(x);
+        r.set("force_newer", fn);
+    }
     t.request = r;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -233,6 +248,19 @@ bool Queue::pause(const std::string& id) {
     t->state = State::paused;
     save(*t);
     ++revision_;
+    return true;
+}
+
+bool Queue::first_in_line(const std::string& id) {
+    std::lock_guard<std::mutex> l(mu_);
+    Task* t = find(id);
+    if (!t || t->state != State::queued) return false;
+    std::int64_t top = 0;
+    for (const auto& x : tasks_) top = std::max(top, x.first);
+    t->first = top + 1;
+    save(*t);
+    ++revision_;
+    log("task first-in-line id=%s", id.c_str());
     return true;
 }
 
@@ -366,8 +394,8 @@ void Queue::worker() {
                 return quit_.load() || std::any_of(tasks_.begin(), tasks_.end(), [](const Task& t) { return t.state == State::queued; });
             });
             if (quit_) return;
-            Task* t = nullptr;
-            for (auto& x : tasks_) if (x.state == State::queued) { t = &x; break; }
+            Task* t = nullptr;  // la première en attente, sauf si une autre a été passée en premier (la plus récente gagne)
+            for (auto& x : tasks_) if (x.state == State::queued && (!t || x.first > t->first)) t = &x;
             t->state = State::running;
             if (!t->started) t->started = now_unix();
             t->error.clear();
@@ -418,6 +446,12 @@ void Queue::worker() {
 
 void Queue::run_one(Task& t) {
     using clock = std::chrono::steady_clock;
+#if !defined(PBCK_PS5)
+    // Essais (Mac seulement) : /data/pbc-test-hang contenant « task:<titre> » retient la tâche de ce titre « en cours »,
+    // jusqu'à sa pause ou son annulation (lancer pendant une tâche, 29/11). Jamais sur la console.
+    for (std::string h; fs::read(fs::host("/data/pbc-test-hang"), h, 4096) && h.find("task:" + t.title) != std::string::npos && !interrupt_;) { ::usleep(20000); h.clear(); }
+    if (interrupt_) return;  // pause / annulation : l'état est fixé par l'appelant
+#endif
     auto last_save = clock::now();
     const auto t0 = clock::now();
     std::uint64_t base = 0;
@@ -452,6 +486,7 @@ void Queue::run_one(Task& t) {
         live->bytes_per_second = secs > 0.5 ? static_cast<double>(p.bytes_done - base) / secs : 0;
         t.progress = p;
         ++revision_;
+        ++progress_;
         if (now - last_save > std::chrono::seconds(2)) { save(*live); last_save = now; }
     };
 
@@ -465,6 +500,8 @@ void Queue::run_one(Task& t) {
         req.flat = t.request["flat"].as_bool();
         req.console_id = t.request["console_id"].as_string();
         req.console_name = t.request["console_name"].as_string();
+        req.console_firmware = t.request["console_firmware"].as_string();
+        req.console_link = t.request["console_link"].as_string();
         if (req.bundle_name.empty()) {
             req.bundle_name = backup::make_bundle_name(req);
             t.request.set("bundle_name", req.bundle_name);
@@ -475,13 +512,45 @@ void Queue::run_one(Task& t) {
         if (!t.request["remote"].as_string().empty()) {
             std::string err;
             remote = open_remote ? open_remote(t.request["remote"].as_string(), err) : nullptr;
-            if (!remote) { t.state = State::failed; t.error = "appareil injoignable : " + err; return; }
+            if (!remote) { t.state = State::failed; t.error = msgf("appareil injoignable : %s", msg_text(err)); return; }
             req.store = remote.get();
+            const std::string rid = t.request["remote"].as_string();
+            req.open_extra = [this, rid](std::string& e) { return open_remote ? open_remote(rid, e) : nullptr; };  // B23
+        }
+        // 3.2.66 : une écriture à la fois dans ce dossier (quel que soit l'accès) : la sauvegarde attend son tour,
+        // l'écran le dit ; une pause ou une annulation pendant l'attente garde le dessus.
+        std::unique_lock<std::recursive_timed_mutex> folder_lock;
+        {
+            const std::string place = !t.request["remote"].as_string().empty() ? t.request["remote"].as_string() : req.disk_id;
+            if (std::recursive_timed_mutex* m = folder_mu && !place.empty() ? folder_mu(place) : nullptr) {
+                folder_lock = std::unique_lock<std::recursive_timed_mutex>(*m, std::defer_lock);
+                bool noted = false;
+                while (!folder_lock.try_lock_for(std::chrono::seconds(1))) {
+                    if (quit_.load()) { t.state = State::queued; return; }  // arrêt du moteur : reprise au prochain démarrage
+                    if (interrupt_.load()) { t.state = State::cancelled; return; }  // pause ou annulation : l'état demandé garde le dessus
+                    if (!noted) {
+                        noted = true;
+                        std::lock_guard<std::mutex> l(mu_);
+                        if (Task* live = find(t.id)) { Json r = live->report.is_object() ? live->report : Json::object(); r.set("waiting", "folder"); live->report = r; ++revision_; }
+                    }
+                }
+                if (noted) { std::lock_guard<std::mutex> l(mu_); if (Task* live = find(t.id)) { Json r = live->report; if (r.is_object()) { Json c = Json::object(); for (const auto& [k, v] : r.members()) if (k != "waiting") c.set(k, v); live->report = c; } ++revision_; } }
+            }
         }
         backup::Journal journal(journal_path(t.id));
         auto r = backup::run(req, journal, progress, interrupt_);
         t.bundle = r.bundle;
-        if (r.ok) { t.state = State::done; ::unlink(journal_path(t.id).c_str()); }
+        if (r.ok) {
+            t.state = State::done;
+            ::unlink(journal_path(t.id).c_str());
+            if (!r.unreadable.empty()) {  // 4/12 : terminée, avec des fichiers laissés de côté (nommés au bilan) : un avertissement
+                if (!t.report.is_object()) t.report = Json::object();
+                Json ur = Json::array();
+                for (const auto& f : r.unreadable) ur.push(f);
+                t.report.set("unreadable", std::move(ur));
+                t.report.set("warning", msgf("%d fichiers illisibles laissés de côté", static_cast<int>(r.unreadable.size())));
+            }
+        }
         else if (interrupt_) t.state = State::running;  // pause/annulation/arrêt : l'état est fixé par l'appelant
         else { t.state = State::failed; t.error = r.error; }
     } else if (t.type == Type::image) {
@@ -489,7 +558,7 @@ void Queue::run_one(Task& t) {
         std::string err;
         Json req = t.request;
         req.set("type", req["op"]);
-        if (!images::Options::from_json(req, o, err)) { t.state = State::failed; t.error = "demande illisible : " + err; return; }
+        if (!images::Options::from_json(req, o, err)) { t.state = State::failed; t.error = msgf("demande illisible : %s", msg_text(err)); return; }
         auto r = images::run(o, [&](const images::Progress& ip) {
             backup::Progress p;
             p.bytes_done = ip.bytes_done;
@@ -512,7 +581,7 @@ void Queue::run_one(Task& t) {
     } else if (t.type == Type::files && t.request["op"].as_string() == "delete") {
         std::string err;
         auto st = open_place ? open_place(t.request["place"].as_string(), err) : nullptr;
-        if (!st) { t.state = State::failed; t.error = "endroit injoignable : " + err; return; }
+        if (!st) { t.state = State::failed; t.error = msgf("endroit injoignable : %s", msg_text(err)); return; }
         std::vector<std::string> names;
         for (const auto& n : t.request["names"].items()) names.push_back(n.as_string());
         auto r = files::remove_items(*st, t.request["dir"].as_string(), names, progress, interrupt_);
@@ -523,15 +592,16 @@ void Queue::run_one(Task& t) {
     } else if (t.type == Type::files) {
         std::string err;
         auto src = open_place ? open_place(t.request["src_place"].as_string(), err) : nullptr;
-        if (!src) { t.state = State::failed; t.error = "départ injoignable : " + err; return; }
+        if (!src) { t.state = State::failed; t.error = msgf("départ injoignable : %s", msg_text(err)); return; }
         auto dst = open_place ? open_place(t.request["dst_place"].as_string(), err) : nullptr;
-        if (!dst) { t.state = State::failed; t.error = "destination injoignable : " + err; return; }
+        if (!dst) { t.state = State::failed; t.error = msgf("destination injoignable : %s", msg_text(err)); return; }
         files::Request fr;
         fr.src = src.get();
         fr.dst = dst.get();
         fr.src_dir = t.request["src_dir"].as_string();
         fr.dst_dir = t.request["dst_dir"].as_string();
         fr.move = t.request["move"].as_bool();
+        fr.as = t.request["as"].as_string();
         for (const auto& n : t.request["names"].items()) fr.names.push_back(n.as_string());
         fr.journal = journal_path(t.id) + ".files";
         auto r = files::run(fr, progress, interrupt_);
@@ -542,7 +612,7 @@ void Queue::run_one(Task& t) {
     } else if (t.type == Type::export_switch) {
         std::string err;
         auto dst = open_remote ? open_remote(t.request["remote"].as_string(), err) : nullptr;
-        if (!dst) { t.state = State::failed; t.error = "Switch injoignable : " + err; return; }
+        if (!dst) { t.state = State::failed; t.error = msgf("Switch injoignable : %s", msg_text(err)); return; }
         saves::SwitchExportRequest req;
         req.eden_root = t.request["eden_root"].as_string();
         req.profile = t.request["profile"].as_string();
@@ -559,7 +629,7 @@ void Queue::run_one(Task& t) {
     } else if (t.type == Type::import_switch) {
         std::string err;
         auto src = open_remote ? open_remote(t.request["remote"].as_string(), err) : nullptr;
-        if (!src) { t.state = State::failed; t.error = "Switch injoignable : " + err; return; }
+        if (!src) { t.state = State::failed; t.error = msgf("Switch injoignable : %s", msg_text(err)); return; }
         saves::SwitchImportRequest req;
         req.game = t.request["game"].as_string();
         req.file = t.request["file"].as_string();
@@ -594,15 +664,15 @@ void Queue::run_one(Task& t) {
         if (!t.request["remote"].as_string().empty()) {
             std::string err;
             auto st = open_remote ? open_remote(t.request["remote"].as_string(), err) : nullptr;
-            if (!st) { t.state = State::failed; t.error = "appareil injoignable : " + err; return; }
+            if (!st) { t.state = State::failed; t.error = msgf("appareil injoignable : %s", msg_text(err)); return; }
             staging = fs::join(t.request["state_dir"].as_string(), "remote-restore/" + t.id);
             fs::remove_tree(fs::host(staging));
             fs::mkdirs(fs::host(staging));
             // Images trouvées jusqu'à 6 niveaux (.pbck ou dossier daté), jamais sdimg_sce_bu_* (saves/inspect.hpp).
             std::string e2;
-            const auto files = saves::fetch_images(*st, req.bundle, staging, t.request["title_id"].as_string(), t.request["user_id"].as_string(), progress, interrupt_, e2);
+            const auto files = saves::fetch_images(*st, req.bundle, staging, t.request["title_id"].as_string(), t.request["user_id"].as_string(), progress, interrupt_, e2, true);  // PS4 à défaut (clé .bin avec)
             if (interrupt_) { fs::remove_tree(fs::host(staging)); return; }
-            if (files.empty()) { fs::remove_tree(fs::host(staging)); t.state = State::failed; t.error = "NAS : " + e2; return; }
+            if (files.empty()) { fs::remove_tree(fs::host(staging)); t.state = State::failed; t.error = msgf("NAS : %s", msg_text(e2)); return; }
             req.images_dir = staging;
             req.bundle.clear();
         }
@@ -624,11 +694,15 @@ void Queue::run_one(Task& t) {
         req.parts = parts_from(t.request["parts"]);
         req.target = t.request["target"].as_string();
         req.overwrite = t.request["overwrite"].as_bool();
+        for (const auto& c : t.request["categories"].items()) req.categories.push_back(c.as_string());
+        req.same_console = t.request["same_console"].as_bool();
+        req.safety_dir = t.request["safety_dir"].as_string();
+        for (const auto& c : t.request["force_newer"].items()) req.force_newer.push_back(c.as_string());
         std::unique_ptr<store::Store> remote;
         if (!t.request["remote"].as_string().empty()) {
             std::string err;
             remote = open_remote ? open_remote(t.request["remote"].as_string(), err) : nullptr;
-            if (!remote) { t.state = State::failed; t.error = "appareil injoignable : " + err; return; }
+            if (!remote) { t.state = State::failed; t.error = msgf("appareil injoignable : %s", msg_text(err)); return; }
             req.store = remote.get();
         }
         auto r = backup::restore(req, progress, interrupt_);

@@ -149,6 +149,13 @@
    "url": "https://github.com/nayuki/QR-Code-generator"
   },
   {
+   "name": "jxrlib (JPEG XR)",
+   "author": "Microsoft",
+   "license": "BSD-2-Clause",
+   "role": "Vignettes et captures HDR de la galerie (PS5 Center)",
+   "url": "https://github.com/4creators/jxrlib"
+  },
+  {
    "name": "PS5 Dump Forge",
    "author": "quer3q",
    "license": "GPL-3.0-or-later",
@@ -203,6 +210,13 @@
    "license": "MIT",
    "role": "Lecture JSON pour notre ShadowMount intégré",
    "url": "https://github.com/json-c/json-c"
+  },
+  {
+   "name": "chiaki-ng",
+   "author": "streetpea et contributeurs, d'après Chiaki (Florian Märkl et contributeurs)",
+   "license": "AGPL-3.0 (exception OpenSSL)",
+   "role": "Lecture à distance : association par code PIN (portée dans le moteur de PS5 Center)",
+   "url": "https://github.com/streetpea/chiaki-ng"
   }
  ],
  "thanks": [

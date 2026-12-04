@@ -21,7 +21,7 @@ struct FtpConfig {
     std::string tls = "auto";
     std::string bucket, region;       // S3 : compartiment et région (user = clé d'accès, password = clé secrète)
     std::string service;              // S3 : « aws », « b2 » ou « other » (host = adresse du service)
-    std::string pin;                  // WebDAV : empreinte du certificat maison du NAS (vide : certificat vérifié)
+    std::string pin;                  // WebDAV, FTPS : empreinte du certificat du NAS ; SFTP : de sa clé (vide : non retenue)
     // Rangement des backups : « pbc » (dossier « PBC Backup ») ou « platform » (rangement classique :
     // « PS5 backup/[PS5] Nom (ID)/saves/<date>/ », « Switch backup/… »).
     std::string layout = "pbc";
@@ -33,5 +33,8 @@ struct FtpConfig {
 
 // Connexion + identification ; nullptr et `err` lisible si l'appareil refuse.
 std::unique_ptr<Store> ftp(const FtpConfig& cfg, std::string& err);
+// Premier ajout ou réglage : se connecte et retient dans cfg.pin l'empreinte du certificat FTPS présenté (vide si
+// l'appareil ne chiffre pas). Les connexions suivantes refusent un autre certificat, ou un retour au FTP en clair.
+bool ftp_trust(FtpConfig& cfg, std::string& err);
 
 }  // namespace pbc::store

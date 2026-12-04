@@ -61,7 +61,13 @@ void collect(const accounts::Account& a, const char* sub, const char* meta_sub, 
         if (!f.images) continue;
         f.meta_dir = fs::join(fs::join(fs::join(home, meta_sub), "user"), t.name);
         std::vector<fs::Entry> meta;
-        if (fs::list(fs::host(f.meta_dir), meta)) {
+        bool listed = fs::list(fs::host(f.meta_dir), meta);
+        // Une partie PS4 remise par un autre outil peut avoir ses images (icône, titre) rangées avec celles des parties PS5.
+        if (!listed && std::string(sub) == "savedata") {
+            f.meta_dir = fs::join(fs::join(fs::join(home, "savedata_prospero_meta"), "user"), t.name);
+            listed = fs::list(fs::host(f.meta_dir), meta);
+        }
+        if (listed) {
             for (const auto& x : meta) {
                 if (x.dir) continue;
                 f.bytes += x.size;

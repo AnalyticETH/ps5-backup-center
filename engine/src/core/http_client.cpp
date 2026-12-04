@@ -1,6 +1,11 @@
 #include "core/http_client.hpp"
+#include "core/util.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <string>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
@@ -71,7 +76,24 @@ int connect_to(const Url& u, int timeout_s, std::string& error) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
-        if (::getaddrinfo(u.host.c_str(), nullptr, &hints, &res) != 0 || !res) { error = "adresse introuvable : " + u.host; return -1; }
+        // 1/12 (PS5-02, DNS cassés) : un nom introuvable est retenu 2 min ; pendant ce temps, les essais suivants (nuages
+        // réessayés toutes les 30 s) échouent tout de suite au lieu d'attendre le délai du DNS à chaque fois.
+        static std::mutex neg_mu;
+        static std::map<std::string, std::chrono::steady_clock::time_point> neg;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> l(neg_mu);
+            const auto it = neg.find(u.host);
+            if (it != neg.end() && now - it->second < std::chrono::minutes(2)) { error = msgf("adresse introuvable : %s", u.host); return -1; }
+        }
+        if (::getaddrinfo(u.host.c_str(), nullptr, &hints, &res) != 0 || !res) {
+            std::lock_guard<std::mutex> l(neg_mu);
+            if (neg.size() > 200) neg.clear();
+            neg[u.host] = now;
+            error = msgf("adresse introuvable : %s", u.host);
+            return -1;
+        }
+        { std::lock_guard<std::mutex> l(neg_mu); neg.erase(u.host); }
         a.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
         ::freeaddrinfo(res);
     }
@@ -93,7 +115,7 @@ int connect_to(const Url& u, int timeout_s, std::string& error) {
     }
     ::fcntl(fd, F_SETFL, flags);
     if (rc != 0) {
-        error = "connexion impossible à " + u.host + ":" + std::to_string(u.port);
+        error = msgf("connexion impossible à %s:%d", u.host, u.port);
         ::close(fd);
         return -1;
     }
@@ -187,7 +209,7 @@ Response get(const std::string& url, const std::function<bool(const char*, std::
             current = h.location.rfind("http", 0) == 0 ? h.location : resolve(current, h.location);
             continue;
         }
-        if (r.status != 200) { r.error = "réponse " + std::to_string(r.status); st.close(); return r; }
+        if (r.status != 200) { r.error = msgf("réponse %d", r.status); st.close(); return r; }
         char buf[65536];
         bool ok = true;
         if (h.chunked) {
@@ -264,7 +286,7 @@ Response post_raw(const std::string& url, const std::string& host_file, std::str
     else if (read_head(st, r, extra)) {
         body = extra;
         for (ssize_t n; (!r.length || body.size() < r.length) && (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) body.append(buf, static_cast<std::size_t>(n));
-        if (r.status != 200) r.error = "réponse " + std::to_string(r.status);
+        if (r.status != 200) r.error = msgf("réponse %d", r.status);
     }
     ::close(fd);
     return r;
@@ -290,7 +312,7 @@ Response request(const std::string& method, const std::string& url, const std::s
         out = extra;
         char buf[65536];
         for (ssize_t n; (!r.length || out.size() < r.length) && out.size() < (16u << 20) && (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) out.append(buf, static_cast<std::size_t>(n));
-        if (r.status != 200 && r.error.empty()) r.error = "réponse " + std::to_string(r.status);
+        if (r.status != 200 && r.error.empty()) r.error = msgf("réponse %d", r.status);
     } else if (r.error.empty()) r.error = "réponse illisible";
     ::close(fd);
     return r;
@@ -315,7 +337,7 @@ Response request_raw(const std::string& method, const std::string& url, const st
         out = extra;
         char buf[65536];
         for (ssize_t n; (!r.length || out.size() < r.length) && out.size() < (1u << 20) && (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) out.append(buf, static_cast<std::size_t>(n));
-        if (r.status != 200 && r.error.empty()) r.error = "réponse " + std::to_string(r.status);
+        if (r.status != 200 && r.error.empty()) r.error = msgf("réponse %d", r.status);
     } else if (r.error.empty()) r.error = "réponse illisible";
     ::close(fd);
     return r;
@@ -347,7 +369,7 @@ Response put_file(const std::string& url, const std::string& token, const std::s
     else if (read_head(st, r, extra)) {
         out = extra;
         for (ssize_t n; (!r.length || out.size() < r.length) && out.size() < (1u << 20) && (n = ::recv(fd, buf, sizeof buf, 0)) > 0;) out.append(buf, static_cast<std::size_t>(n));
-        if (r.status != 200 && r.error.empty()) r.error = "réponse " + std::to_string(r.status);
+        if (r.status != 200 && r.error.empty()) r.error = msgf("réponse %d", r.status);
     } else if (r.error.empty()) r.error = "réponse illisible";
     ::close(fd);
     return r;
@@ -370,7 +392,7 @@ Response post_file(const std::string& url, const std::string& field, const std::
         !send_all(fd, tail.data(), tail.size()))
         r.error = "envoi impossible";
     else if (Stream st{fd, nullptr}; read_head(st, r, extra) && r.status != 200)
-        r.error = "réponse " + std::to_string(r.status);
+        r.error = msgf("réponse %d", r.status);
     ::close(fd);
     return r;
 }

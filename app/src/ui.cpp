@@ -1,7 +1,11 @@
 #include <cmath>
+#include "core/ours.hpp"
 #include "ui.hpp"
 #include "ui_util.hpp"
 #include "audio.hpp"
+#include "kb_layout.hpp"  // ticket #3 : la disposition du clavier selon la langue
+#include "window_kit.hpp"  // fenêtres communes avec PS5 Center (2/12) : seule la couleur change
+#include "vault_flow.cpp"  // le parcours du coffre, commun avec PS5 Center (inclus ici, jamais compilé seul)
 
 #include <algorithm>
 #include <cstdio>
@@ -33,8 +37,31 @@ const PlanPreset plan_presets[] = {
 // Sections des Paramètres, dans l'ordre affiché (« Nouveautés » en premier, comme BlackBox).
 // Textes de support.json (liste en ligne) traduits à l'affichage
 [[maybe_unused]] const char* support_names[] = {N_("Offrir un cadeau"), N_("cartes cadeaux, abonnements, matériel"), N_("carte, PayPal")};
-enum Section { sec_news, sec_general, sec_sources, sec_ignored, sec_accounts, sec_devices, sec_storage, sec_network, sec_updates, sec_diag, sec_report, sec_goals, sec_support, sec_thanks, section_count };
-const char* section_names[] = {N_("Nouveautés"), N_("Général"), N_("Sources et émulateurs"), N_("Éléments ignorés"), N_("Utilisateurs"), N_("Appareils"), N_("Où ranger"), N_("Réseau"), N_("Mises à jour et démarrage"), N_("Diagnostic et à propos"), N_("Signaler un problème"), N_("Projets à financer"), N_("Soutenir le projet"), N_("Remerciements")};
+enum Section { sec_news, sec_start, sec_notices, sec_general, sec_sources, sec_ignored, sec_accounts, sec_devices, sec_storage, sec_vault, sec_network, sec_updates, sec_diag, sec_report, sec_goals, sec_support, sec_thanks, sec_sounds, section_count };
+const char* section_names[] = {N_("Quoi de neuf"), N_("Commencer"), N_("Notifications"), N_("Général"), N_("Sources et émulateurs"), N_("Éléments ignorés"), N_("Utilisateurs"), N_("Appareils"), N_("Où ranger"), N_("Coffre"), N_("Réseau"), N_("Mises à jour et démarrage"), N_("Diagnostic et à propos"), N_("Signaler un problème"), N_("Projets à financer"), N_("Soutenir le projet"), N_("Remerciements"), N_("Sons")};
+// 29/11 (maquette validée : « tant qu'on perd rien ») : 11 rubriques, les noms et l'ordre de PS5 Center. Chaque section
+// d'avant garde sa place dans une rubrique ; □ passe d'une section à l'autre dans la rubrique (pastilles en haut à droite).
+struct Rubric { const char* name; std::vector<int> secs; };
+const std::vector<Rubric>& rubrics() {
+    static const std::vector<Rubric> r = {
+        {N_("Commencer"), {sec_start}},
+        {N_("Général"), {sec_general, sec_sounds, sec_notices}},  // 1/12 (propriétaire) : Sons et Notifications, onglets de Général (□) ; 3.2.63 : Langue, Thème, Son, Notifications
+        {N_("Sauvegarde"), {sec_storage, sec_sources, sec_accounts, sec_ignored}},
+        {N_("Coffre"), {sec_vault}},
+        {N_("Appareils et réseau"), {sec_devices, sec_network}},
+        {N_("Mises à jour et démarrage"), {sec_updates, sec_news}},
+        {N_("Dépannage"), {sec_diag, sec_report}},
+        {N_("Soutenir le projet"), {sec_support, sec_goals}},
+        {N_("À propos"), {sec_thanks}},
+    };
+    return r;
+}
+int rubric_of(int sec) {
+    const auto& r = rubrics();
+    for (std::size_t i = 0; i < r.size(); ++i)
+        for (int x : r[i].secs) if (x == sec) return static_cast<int>(i);
+    return 0;
+}
 // Texte de recherche : minuscules, sans accents (é → e, ç → c…), pour « pokemon » = « Pokémon ».
 std::string fold(const std::string& in) {
     static const char* from[] = {"à", "â", "ä", "á", "ã", "é", "è", "ê", "ë", "î", "ï", "í", "ô", "ö", "ó", "õ", "ù", "û", "ü", "ú", "ç", "ñ",
@@ -122,14 +149,19 @@ std::vector<const Item*> Ui::visible_items() const {
     return v;
 }
 
-void Ui::toast(std::string msg) {
+void Ui::toast(std::string msg) { toast_sound(std::move(msg), false); }
+
+void Ui::toast_sound(std::string msg, bool result) {
+    msg = tr(msg.c_str());  // un refus du moteur (texte français fixe) est traduit s'il est au catalogue ; sinon tel quel
     // Son du message : grave s'il annonce un échec (français ou anglais), sinon une cloche douce.
     static constexpr const char* bad[] = {"mpossible", "chec", "choué", "rreur", "rror", "ailed", "nable", "annot", "ntrouvable", "njoignable", "nreachable", "efus", "not found"};
     bool err = false;
     for (const char* b : bad) err = err || msg.find(b) != std::string::npos;
-    audio::play(err ? audio::Sound::error : audio::Sound::notify);
+    // E14 (charte commune) : un son pour une erreur ou le résultat d'une action, pas pour chaque petit message.
+    if (err) audio::play(audio::Sound::error);
+    else if (result) audio::play(audio::Sound::notify);
     toast_ = std::move(msg);
-    toast_until_ = now_ + 3500;
+    toast_until_ = now_ + 4000;
 }
 
 // Un effet par touche, choisi ici une fois pour toutes plutôt que dans chaque écran.
@@ -182,9 +214,12 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
         { std::lock_guard<std::mutex> l(async_mu_); ui.swap(pending_ui_); }
         for (auto& f : ui) { f(); dirty = true; }
     }
+    if (!vault_) vault_setup();
+    first_tick();  // 2/12 : une fois, l'écran de départ (première installation seulement)
+    vault_->tick(now_, snap_ && snap_->connected && popup_ == 0 && !kb_open_ && whats_new_.empty() && !has_pending_whats_new_ && tab_ == home);
     {
         std::lock_guard<std::mutex> l(async_mu_);
-        if (!pending_toast_.empty()) { toast(std::move(pending_toast_)); pending_toast_.clear(); dirty = true; }
+        if (!pending_toast_.empty()) { toast_sound(std::move(pending_toast_), true); pending_toast_.clear(); dirty = true; }  // résultat d'une action : avec son
         if (has_pending_backups_) {
             disk_cache_[pending_backups_place_] = std::move(pending_backups_);
             disk_at_[pending_backups_place_] = now_;
@@ -205,7 +240,10 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
         // de 15 s tournait sans qu'on le voie.
         if (has_pending_whats_new_ && !reopen_popup_) { whats_new_ = std::move(pending_whats_new_); has_pending_whats_new_ = false; dirty = true; }
         if (has_pending_overview_) { overview_ = std::move(pending_overview_); has_pending_overview_ = false; dirty = true; }
-        if (has_pending_players_) { players_ = std::move(pending_players_); has_pending_players_ = false; dirty = true; }
+        if (has_pending_players_) {
+            players_ = std::move(pending_players_); has_pending_players_ = false; dirty = true;
+            if (players_["pending"].as_bool()) players_at_ = now_ > 28500 ? now_ - 28500 : 1;  // 3.2.64 : les copies arrivent : redemandé dans 1,5 s
+        }
         if (has_pending_link_peers_) { link_peers_ = std::move(pending_link_peers_); has_pending_link_peers_ = false; dirty = true; }
         if (has_pending_tk_) {
             tk_ = std::move(pending_tk_); has_pending_tk_ = false; tk_loading_ = false; dirty = true;
@@ -252,6 +290,14 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
             has_pending_images_ = false; tr_images_loading_ = false; dirty = true;
         }
         if (has_pending_full_info_) { tr_full_info_ = std::move(pending_full_info_); has_pending_full_info_ = false; tr_full_loading_ = false; dirty = true; }
+        if (has_pending_fr_archives_) { fr_archives_ = std::move(pending_fr_archives_); has_pending_fr_archives_ = false; fr_loading_ = false; dirty = true; }
+        if (has_pending_fr_report_) { fr_report_ = std::move(pending_fr_report_); has_pending_fr_report_ = false; dirty = true; }
+        if (has_pending_fr_plan_) { fr_plan_ = std::move(pending_fr_plan_); has_pending_fr_plan_ = false; dirty = true; }
+        if (has_pending_fr_peer_) {
+            fr_peer_ = std::move(pending_fr_peer_);
+            has_pending_fr_peer_ = false; fr_peer_loading_ = false; dirty = true;
+            if (fr_peer_["tasks"].size() && !fr_peer_["active"].as_int()) fr_peer_live_ = false;  // tout est fini chez elle
+        }
     }
     if (in.quit_progress != quit_ || in.connected != connected_pad_) { quit_ = in.quit_progress; connected_pad_ = in.connected; dirty = true; }
     if (!toast_.empty() && now > toast_until_) { toast_.clear(); dirty = true; }
@@ -320,7 +366,7 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
     if (!whats_new_checked_ && snap_->connected && snap_->settings_loaded) {
         whats_new_checked_ = true;
         if (snap_->tv_seen_version != app_version)
-            model_.command("GET", "/api/v2/changelog", "", [this, seen = snap_->tv_seen_version](const std::string& e, const std::string& body) {
+            model_.command("GET", "/api/v2/changelog?limit=3", "", [this, seen = snap_->tv_seen_version](const std::string& e, const std::string& body) {
                 Json j;
                 if (!e.empty() || !Json::parse(body, j)) return;
                 std::vector<ChangelogEntry> list;
@@ -444,6 +490,7 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
     if (pe_open_) { input_plan_editor(k); return true; }
     if (pp_open_) { input_item_plans(k); return true; }
     if (em_open_) { input_emulator(k); return true; }
+    if (chk_open_) { input_checklist(k); return true; }  // l'écran à cocher de la sauvegarde complète
     if (cl_open_) { input_cloud_link(k); return true; }
     if (ed_open_) { input_editor(k); return true; }
     if (mag_open_ && !popup_) { input_magnet(k); return true; }
@@ -451,6 +498,7 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
     if (wh_open_ && !popup_) { input_where(k); return true; }
     if (td_open_ && !popup_) { input_torrent_detail(k); return true; }
     if (popup_) { input_popup(k); return true; }
+    if (first_shown()) { input_first(k); return true; }  // 2/12 : l'écran de départ
     if (guide_) { if (k & (key::cross | key::circle)) guide_ = false; return true; }
     if (countdown_until_ && (k & (key::cross | key::circle))) { countdown_until_ = 0; toast(tr("Redémarrage annulé")); return true; }
 
@@ -479,17 +527,19 @@ bool Ui::update(const InputState& in, std::uint64_t now) {
         return true;
     }
     if (loupe_) {
-        if (k & key::r1) { loupe_ = false; tab_ = settings; }
+        if (k & key::r1) { loupe_ = false; tab_ = settings; set_back_tab_ = static_cast<int>(tasks); }  // E2 : ○ ramène à Tâches
         else if (k & key::l1) { loupe_ = false; heart_ = true; }  // retour sur le cœur
         else if (k & key::cross) { loupe_ = false; tab_ = library; lib_zone_ = 1; input_library(key::triangle); }
         else if (k & (key::circle | key::down)) loupe_ = false;
         return true;
     }
+    if ((k & (key::l1 | key::r1)) && mg_full_open_) mg_full_close(false);  // B22 : Transferts revient comme on l'avait laissé
     if ((k & key::r1) && tab_ == tasks) { heart_ = true; bar_ = false; return true; }
-    if (k & (key::l1 | key::r1)) set_back_tab_ = -1;  // on a changé d'onglet soi-même : Rond ne ramène plus ailleurs
+    if (k & (key::l1 | key::r1)) set_back_tab_ = -1;  // on a changé d'onglet soi-même
     if ((k & key::l1) && tab_ == settings) { loupe_ = true; tab_ = tasks; bar_ = false; return true; }
-    if (k & key::l1) { tab_ = static_cast<Tab>((tab_ + tab_count - 1) % tab_count); bar_ = false; return true; }
-    if (k & key::r1) { tab_ = static_cast<Tab>((tab_ + 1) % tab_count); bar_ = false; return true; }
+    // E2 (charte commune) : arrivé dans Paramètres par L1 / R1, ○ ramène quand même à l'onglet d'avant.
+    if (k & key::l1) { const Tab old = tab_; tab_ = static_cast<Tab>((tab_ + tab_count - 1) % tab_count); if (tab_ == settings) set_back_tab_ = static_cast<int>(old); bar_ = false; return true; }
+    if (k & key::r1) { const Tab old = tab_; tab_ = static_cast<Tab>((tab_ + 1) % tab_count); if (tab_ == settings) set_back_tab_ = static_cast<int>(old); bar_ = false; return true; }
     switch (tab_) {
         case home: input_home(k); break;
         case library: input_library(k); break;
@@ -604,7 +654,7 @@ void Ui::input_library(std::uint32_t k) {
         };
         std::vector<std::pair<std::string, std::function<void()>>> acts;
         if (with_save) acts.push_back({trf("Sauvegarder leurs parties là-bas (%d)", with_save), [each] { each("backup_saves", true); }});
-        if (full) acts.push_back({trf("Faire un backup complet là-bas (%d)", full), [each] { each("backup", false); }});
+        if (full) acts.push_back({trf("Faire une copie complète là-bas (%d)", full), [each] { each("backup", false); }});
         if (newer_there) acts.push_back({trf("Prendre ici les parties plus récentes là-bas (%d)", newer_there), [this, inst, tids] {
             Json b = Json::object();
             b.set("peer", inst); b.set("title_ids", tids); b.set("one", true);
@@ -665,8 +715,8 @@ void Ui::input_library(std::uint32_t k) {
             acts.push_back({tr("Tout cocher"), [this] { for (const auto& sh : library_shelves()) if (sh.gl_first < 0) for (const Item* it : sh.items) lib_marks_.insert(it->key); }});
             // Désinstaller (jeu ou appli installés ici ; jamais Backup Center ; pas une sauvegarde seule).
             if ((focus->kind == "game_ps5" || focus->kind == "game_ps4" || focus->kind == "app") && focus->key.rfind("save:", 0) != 0 &&
-                tid.size() == 9 && tid != "PPSA99950" && (tid.rfind("PPSA", 0) == 0 || tid.rfind("CUSA", 0) == 0)) {
-                const std::string detail = focus->image_type + (focus->location.empty() ? std::string() : "  ·  " + focus->location);
+                tid.size() == 9 && !pbc::is_ours(tid) && (tid.rfind("PPSA", 0) == 0 || tid.rfind("CUSA", 0) == 0)) {
+                const std::string detail = std::string(tr(focus->image_type.c_str())) + (focus->location.empty() ? std::string() : "  ·  " + focus->location);
                 acts.push_back({tr("Désinstaller de cette PS5…"), [this, tid, title2, detail] { uninstall_flow("", "", tid, title2, detail); }});
             }
         }
@@ -680,19 +730,7 @@ void Ui::input_library(std::uint32_t k) {
 
 // ---- Clavier à l'écran ----
 namespace {
-// Trois pages : lettres (avec les accents utiles), majuscules (L1), caractères spéciaux (R1).
-const char* const kb_keys[4][10] = {{"a", "z", "e", "r", "t", "y", "u", "i", "o", "p"},
-                                    {"q", "s", "d", "f", "g", "h", "j", "k", "l", "m"},
-                                    {"w", "x", "c", "v", "b", "n", "é", "è", "à", "ç"},
-                                    {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"}};
-const char* const kb_shift_keys[4][10] = {{"A", "Z", "E", "R", "T", "Y", "U", "I", "O", "P"},
-                                          {"Q", "S", "D", "F", "G", "H", "J", "K", "L", "M"},
-                                          {"W", "X", "C", "V", "B", "N", "É", "È", "À", "Ç"},
-                                          {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"}};
-const char* const kb_sym_keys[4][10] = {{"!", "@", "#", "$", "%", "&", "*", "(", ")", "?"},
-                                        {"-", "_", "=", "+", "/", "\\", "|", "~", "^", "\""},
-                                        {".", ",", ":", ";", "'", "`", "[", "]", "{", "}"},
-                                        {"<", ">", "€", "£", "°", "§", "µ", "²", "«", "»"}};
+// Les touches : app/src/kb_layout.hpp (disposition selon la langue, ticket #3).
 // Services S3 proposés par leur nom : identifiant pour le moteur, nom affiché, région par défaut.
 struct S3Service { const char* id; const char* name; const char* region; };
 const S3Service kS3Services[] = {{"aws", "Amazon S3", "eu-west-3"}, {"b2", "Backblaze B2", "us-west-004"}, {"wasabi", "Wasabi", "eu-central-1"},
@@ -726,7 +764,8 @@ void Ui::open_keyboard(std::string title, std::string text, std::function<void(c
     kb_apply_ = std::move(apply);
     kb_done_ = nullptr;
     kb_row_ = kb_col_ = 0;
-    kb_shift_ = kb_sym_ = kb_secret_ = false;
+    kb_shift_ = kb_secret_ = false;
+    kb_step_ = 0;
 }
 
 void Ui::input_keyboard(std::uint32_t k) {
@@ -738,23 +777,28 @@ void Ui::input_keyboard(std::uint32_t k) {
         kb_text_.resize(n);
         changed();
     };
-    const int cols = kb_row_ == 4 ? 5 : 10;
+    const std::string kb_lang = i18n::current().code;
+    const int n = kb::cols(kb_lang, kb_step_), cols = kb_row_ == 4 ? 5 : n;  // 10 colonnes, 12 en russe et en arabe
     const int from = kb_row_;
     if (k & key::up) kb_row_ = std::max(0, kb_row_ - 1);
     if (k & key::down) kb_row_ = std::min(4, kb_row_ + 1);
-    if (kb_row_ != from) kb_col_ = kb_row_ == 4 ? std::min(4, kb_col_ / 2) : from == 4 ? std::min(9, kb_col_ * 2) : kb_col_;
+    if (kb_row_ != from) kb_col_ = kb_row_ == 4 ? std::min(4, kb_col_ * 5 / n) : from == 4 ? std::min(n - 1, kb_col_ * n / 5) : kb_col_;
     if (k & key::left) kb_col_ = (kb_col_ + cols - 1) % cols;
     if (k & key::right) kb_col_ = (kb_col_ + 1) % cols;
     if (k & key::square) backspace();
     if (k & key::triangle) { kb_text_ += ' '; changed(); }
     if (k & (key::circle | key::options | key::r2)) { kb_open_ = false; if (kb_done_) kb_done_(); return; }  // le texte reste appliqué
     if (k & key::l2) { kb_text_.clear(); changed(); }
-    auto shift = [&] { kb_shift_ = !kb_shift_; kb_sym_ = false; };
-    auto sym = [&] { kb_sym_ = !kb_sym_; kb_shift_ = false; };
+    auto shift = [&] { kb_shift_ = !kb_shift_; };
+    auto sym = [&] {  // R1 : la page suivante (russe et arabe : leur alphabet, puis le latin, les symboles, les accents)
+        kb_step_ = (kb_step_ + 1) % kb::steps(kb_lang);
+        kb_shift_ = false;
+        if (kb_row_ < 4) kb_col_ = std::min(kb_col_, kb::cols(kb_lang, kb_step_) - 1);
+    };
     if (k & key::l1) shift();
     if (k & key::r1) sym();
     if (k & key::cross) {
-        if (kb_row_ < 4) { if (kb_text_.size() < 60) { kb_text_ += (kb_sym_ ? kb_sym_keys : kb_shift_ ? kb_shift_keys : kb_keys)[kb_row_][kb_col_]; changed(); } }
+        if (kb_row_ < 4) { if (kb_text_.size() < 120) { kb::type(kb_text_, kb::key(kb_lang, kb_step_, kb_shift_, kb_row_, kb_col_)); changed(); } }
         else if (kb_col_ == 0) shift();
         else if (kb_col_ == 1) sym();
         else if (kb_col_ == 2) { kb_text_ += ' '; changed(); }
@@ -771,25 +815,29 @@ void Ui::draw_keyboard(Surface& s) {
     // Champ de texte avec un curseur.
     s.rect(x + 40, y + 66, w - 80, 64, rgb(4, 12, 24, 220), 16);
     const std::string shown = kb_secret_ ? std::string(kb_text_.size(), '*') : kb_text_;
-    const int tw = s.text(font_, x + 62, y + 79, shown, large, color::text, w - 140);
-    if ((now_ / 500) % 2 == 0 || kb_text_.empty()) s.rect(x + 64 + tw, y + 80, 3, 36, color::accent, 1);
+    const bool rtl = kb::rtl_text(shown);  // arabe : écrit de droite à gauche, aligné à droite, le curseur à gauche
+    const int fx = rtl ? x + w - 62 - std::min(Surface::measure(shown, large), w - 140) : x + 62;
+    const int tw = s.text(font_, fx, y + 79, shown, large, color::text, w - 140);
+    if ((now_ / 500) % 2 == 0 || kb_text_.empty()) s.rect(rtl ? fx - 6 : x + 64 + tw, y + 80, 3, 36, color::accent, 1);
     if (kb_text_.empty()) s.text(font_, x + 76, y + 79, tr("Tapez quelques lettres…"), large, rgb(110, 130, 155));
-    const int kw = 92, kh = 62, gx = x + (w - (10 * kw + 9 * 8)) / 2, gy = y + 156;
+    const std::string kb_lang = i18n::current().code;
+    const int n = kb::cols(kb_lang, kb_step_), tot = 10 * 92 + 9 * 8;  // même largeur pour 10 ou 12 colonnes
+    const int kw = (tot - (n - 1) * 8) / n, kh = 62, gx = x + (w - tot) / 2, gy = y + 156;
     for (int r = 0; r < 4; ++r)
-        for (int c = 0; c < 10; ++c) {
+        for (int c = 0; c < n; ++c) {
             const int kx = gx + c * (kw + 8), ky = gy + r * (kh + 8);
             const bool on = kb_row_ == r && kb_col_ == c;
             s.rect(kx, ky, kw, kh, on ? color::text : rgb(255, 255, 255, 22), 14);
-            const std::string label = (kb_sym_ ? kb_sym_keys : kb_shift_ ? kb_shift_keys : kb_keys)[r][c];
+            const std::string label = kb::label(kb::key(kb_lang, kb_step_, kb_shift_, r, c));
             s.text(font_, kx + (kw - Surface::measure(label, large)) / 2, ky + 12, label, large, on ? color::bg : color::text);
         }
     // Rangée du bas : 5 boutons de même largeur, alignés sur les touches ; chacun montre sa touche de manette.
-    const int aw = (10 * kw + 9 * 8 - 4 * 8) / 5, ay = gy + 4 * (kh + 8);
+    const int aw = (tot - 4 * 8) / 5, ay = gy + 4 * (kh + 8);
     for (int c = 0; c < 5; ++c) {
         const int ax = gx + c * (aw + 8);
-        const bool on = kb_row_ == 4 && kb_col_ == c, lit = (c == 0 && kb_shift_) || (c == 1 && kb_sym_);
+        const bool on = kb_row_ == 4 && kb_col_ == c, lit = (c == 0 && kb_shift_) || (c == 1 && kb_step_ != 0);
         s.rect(ax, ay, aw, kh, on ? color::text : lit ? rgb(61, 139, 255, 200) : c == 4 ? rgb(61, 139, 255, 120) : rgb(255, 255, 255, 22), 14);
-        const char* label = c == 1 ? kb_actions[c] : tr(kb_actions[c]);
+        const char* label = c == 1 ? kb::next_label(kb_lang, kb_step_) : tr(kb_actions[c]);
         const int bw = kb_action_keys[c] ? Surface::measure(kb_action_keys[c], small) + 20 : 34;
         const int lw = Surface::measure(label, body), cx = ax + (aw - (bw + 10 + lw)) / 2;
         if (kb_action_keys[c]) {  // L1, R1, R2 : petite pastille avec le nom de la touche
@@ -800,6 +848,41 @@ void Ui::draw_keyboard(Surface& s) {
     }
     s.rect(0, 996, 1920, 84, color::bg, 0);  // les aides de l'écran du dessous laissent la place
     draw_footer(s, {{0, tr("Taper")}, {-1, tr("L2 tout effacer")}, {1, tr("Fermer (le texte reste)")}});
+}
+
+// Coffre : les fenêtres, le clavier et les appels de Backup Center pour le parcours commun (vault_flow.cpp).
+void Ui::vault_setup() {
+    if (!vault_) vault_ = std::make_shared<vaultui::Flow>();
+    vaultui::Host h;
+    h.menu = [this](std::string title, std::string note, std::vector<vaultui::Choice> items, int sel) {
+        // Au tour suivant : la fenêtre d'avant est fermée, ○ ferme le parcours (pas de retour sur une étape passée).
+        auto list = std::make_shared<std::vector<vaultui::Choice>>(std::move(items));
+        post_ui([this, title, note, list, sel] {
+            std::vector<std::pair<std::string, std::function<void()>>> acts;
+            const std::string at = sel >= 0 && sel < static_cast<int>(list->size()) ? (*list)[static_cast<std::size_t>(sel)].label : std::string();
+            for (auto& c : *list) acts.push_back({c.label, c.fn});
+            popup_back_.clear();
+            open_actions(title, std::move(acts));
+            popup_note_ = note;
+            for (std::size_t i = 0; i < popup_items_.size(); ++i) if (popup_items_[i] == at) { popup_sel_ = static_cast<int>(i); break; }
+            vault_title_ = title;
+        });
+    };
+    h.ask = [this](std::string title, std::function<void(std::string)> done) {
+        open_keyboard(std::move(title), "", nullptr);
+        kb_done_ = [this, done] { std::string t = std::move(kb_text_); kb_text_.clear(); done(std::move(t)); };
+    };
+    h.call = [this](std::string method, std::string path, std::string body, std::function<void(std::string, Json)> done) {
+        model_.command(std::move(method), std::move(path), std::move(body), [this, done](const std::string& e, const std::string& b) {
+            Json j;
+            if (!b.empty()) (void)Json::parse(b, j);
+            post_ui([done, e, j] { done(e, j); });
+        });
+    };
+    h.toast = [this](std::string t) { toast(std::move(t)); };
+    h.dismiss = [this] { if (popup_ == 11 && popup_title_ == vault_title_) popup_ = 0; };
+    h.start = [this] { start_at_ = 0; load_start(); tab_ = settings; set_section_ = sec_start; set_zone_ = 1; set_row_ = 0; };
+    vault_->set_host(std::move(h));
 }
 
 void Ui::open_popup(int kind, std::string title, std::vector<std::string> options, int selected) {
@@ -951,7 +1034,7 @@ void Ui::input_popup(std::uint32_t k) {
 
 // Guide affiché après un envoi vers la Switch : la restauration se termine dans JKSV.
 void Ui::draw_guide(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int x = 260, w = 1400, y = 110, h = 860;
     s.rect(x, y, w, h, color::panel, 28);
     s.outline(x, y, w, h, color::line, 28, 2);
@@ -975,12 +1058,11 @@ void Ui::draw_guide(Surface& s) {
         yy += Surface::measure(steps[i], body) > w - 172 ? 112 : 84;
     }
     s.text(font_, x + 48, y + h - 70, tr("Rien n'a été effacé sur la Switch. Si la partie ne convient pas, restaurez la copie faite à l'étape 4."), small, color::muted, w - 96);
-    s.rect(0, 990, 1920, 90, color::bg);
     draw_footer(s, {{0, tr("Compris")}});
 }
 
 void Ui::draw_popup(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int n = static_cast<int>(popup_items_.size()), shown = std::min(n, 9);
     // Largeur : assez pour le titre (rien ne sort du cadre), entre 760 et 1600.
     int widest = Surface::measure(popup_title_, large) + 96;
@@ -1025,7 +1107,7 @@ void Ui::draw_popup(Surface& s) {
             s.rect(x + 40, y + 104 + note_h + i * 64 + gap - 10, w - 80, 2, color::line, 1);  // trait de séparation
         }
         const int yy = y + 104 + note_h + i * 64 + gap;
-        if (idx == popup_sel_) { s.rect(x + 24, yy, w - 48, 54, color::panel2, 27); s.outline(x + 20, yy - 4, w - 40, 62, kd == 1 ? color::bad : color::accent, 31, 3); }
+        if (idx == popup_sel_) win::selected(s, x, yy, w, window_palette(), kd == 1);  // remplie d'une teinte légère et entourée (2/12)
         s.text(font_, x + 52, yy + 11, popup_items_[static_cast<std::size_t>(idx)], body, kd == 1 ? color::bad : idx == popup_sel_ ? color::text : color::muted, w - 104);
         if (static_cast<std::size_t>(idx) < popup_subs_.size() && !popup_subs_[static_cast<std::size_t>(idx)].empty()) {
             const int lx = x + 52 + Surface::measure(popup_items_[static_cast<std::size_t>(idx)], body) + 24;
@@ -1042,12 +1124,7 @@ void Ui::draw_popup(Surface& s) {
         s.rect(x + 40, y + h - 64 - 20, std::max(8, fill), 8, color::warn, 4);
     }
     // L'aide dans la fenêtre, en bas : ✕ Choisir · ○ Fermer.
-    s.rect(x + 24, y + h - 64, w - 48, 2, color::line, 1);
-    icon(s, 0, x + 40, y + h - 46, color::muted);
-    const int cw = s.text(font_, x + 76, y + h - 48, tr("Choisir"), small, color::muted);
-    icon(s, 1, x + 76 + cw + 40, y + h - 46, color::muted);
-    s.text(font_, x + 112 + cw + 40, y + h - 48, tr("Fermer"), small, color::muted);
-    s.rect(0, 990, 1920, 90, color::bg);  // l'aide de l'écran du dessous s'efface : celle de la fenêtre suffit
+    win::legend(s, font_, x, y, w, h, tr("Choisir"), tr("Fermer"), window_palette());
 }
 
 void Ui::input_sheet(std::uint32_t k) {
@@ -1457,19 +1534,41 @@ void Ui::input_plans(std::uint32_t k) {
 }
 
 void Ui::input_settings(std::uint32_t k) {
+    // 3.2.63 (propriétaire : « on ne voit pas qu'il y a une suite » dans Commencer, Appareils, Réseau) : ↓ sur la dernière carte
+    // fait descendre la page jusqu'à la fin (le texte sous les cartes se lit) ; ↑, une autre carte ou une autre rubrique : non.
+    struct TailWatch {
+        Ui& u; int row0, sec0, zone0; std::uint32_t k;
+        ~TailWatch() {
+            const bool same = u.set_row_ == row0 && static_cast<int>(u.set_section_) == sec0 && u.set_zone_ == zone0;
+            if (same && u.set_zone_ == 1 && (k & key::down)) u.set_tail_ = true;
+            else if (!same || (k & key::up)) u.set_tail_ = false;
+        }
+    } tail_watch{*this, set_row_, static_cast<int>(set_section_), set_zone_, k};
     if (support_big_) { if (k & (key::circle | key::cross)) support_big_ = false; return; }  // code QR agrandi : n'importe quel retour le ferme
     if (set_zone_ == 0) {
         if ((k & key::circle) && set_back_tab_ >= 0) { tab_ = static_cast<Tab>(set_back_tab_); set_back_tab_ = -1; return; }  // venu par R3 : retour où on était
-        if (k & key::up) set_section_ = std::max(0, set_section_ - 1);
-        if (k & key::down) set_section_ = std::min(section_count - 1, set_section_ + 1);
-        if (k & (key::right | key::cross)) { set_zone_ = 1; set_row_ = 0; }
+        const int rb = rubric_of(set_section_), nr = static_cast<int>(rubrics().size());
+        if (k & key::up) set_section_ = rubrics()[static_cast<std::size_t>(std::max(0, rb - 1))].secs[0];
+        if (k & key::down) set_section_ = rubrics()[static_cast<std::size_t>(std::min(nr - 1, rb + 1))].secs[0];
+        if (k & key::square) { const auto& ss = rubrics()[static_cast<std::size_t>(rb)].secs; for (std::size_t i = 0; i < ss.size(); ++i) if (ss[i] == set_section_) { set_section_ = ss[(i + 1) % ss.size()]; break; } }
+        if (k & (key::right | key::cross)) { set_zone_ = 1; set_row_ = 0; if (set_section_ == sec_vault && vault_) vault_->open(); }
         return;
+    }
+    if (k & key::square) {  // □ : section suivante de la rubrique (Sauvegarde : Où ranger, Sources, Utilisateurs, Éléments ignorés…)
+        const auto& ss = rubrics()[static_cast<std::size_t>(rubric_of(set_section_))].secs;
+        if (ss.size() > 1) {
+            for (std::size_t i = 0; i < ss.size(); ++i) if (ss[i] == set_section_) { set_section_ = ss[(i + 1) % ss.size()]; break; }
+            set_row_ = 0;
+            if (set_section_ == sec_vault && vault_) vault_->open();
+            return;
+        }
     }
     if (set_section_ == sec_network) { input_network(k); return; }
     if (set_section_ == sec_storage) { input_storage(k); return; }
-    // Paramètres › Général : 0 langue (Croix), 1 thème, 2 à 4 son (gauche / droite ou Croix).
-    if (set_section_ == sec_general && (k & (key::up | key::down))) { set_row_ = std::clamp(set_row_ + (k & key::up ? -1 : 1), 0, 4); return; }
-    if (set_section_ == sec_general && set_row_ >= 2 && (k & (key::left | key::right | key::cross))) { change_sound(set_row_ - 1, k & key::left ? -1 : 1); return; }
+    // Paramètres › Général : 0 langue (Croix), 1 thème. Sons (rubrique à part) : 0 à 2 (gauche / droite ou Croix).
+    if (set_section_ == sec_general && (k & (key::up | key::down))) { set_row_ = std::clamp(set_row_ + (k & key::up ? -1 : 1), 0, 1); return; }
+    if (set_section_ == sec_sounds && (k & (key::up | key::down))) { set_row_ = std::clamp(set_row_ + (k & key::up ? -1 : 1), 0, 2); return; }
+    if (set_section_ == sec_sounds && (k & (key::left | key::right | key::cross))) { change_sound(set_row_ + 1, k & key::left ? -1 : 1); return; }
     if (set_section_ == sec_general && set_row_ == 1 && (k & (key::left | key::right | key::cross))) { cycle_theme(k & key::left ? -1 : 1); return; }
     if (k & (key::left | key::circle)) { set_zone_ = 0; return; }
     if (set_section_ == sec_sources) {  // émulateurs : Croix ouvre les réglages de l'émulateur choisi
@@ -1481,18 +1580,7 @@ void Ui::input_settings(std::uint32_t k) {
         if ((k & key::cross) && set_row_ < n) open_emulator(*ems[static_cast<std::size_t>(set_row_)]);
         return;
     }
-    if (set_section_ == sec_general && set_row_ == 0 && (k & key::cross)) {  // langue : Automatique (celle de la console) ou une langue
-        const i18n::Language* sys = i18n::find(i18n::system_code());
-        std::vector<std::string> opts{trf("Automatique (%s)", !sys ? "English" : sys->tv_ok ? i18n::label(*sys).c_str() : sys->english.c_str())};
-        int sel = 0;
-        for (const auto& l : i18n::languages()) {
-            if (l.code == i18n::setting()) sel = static_cast<int>(opts.size());
-            // Police de la télé encore latine : le nom anglais, et l'anglais à l'écran en attendant (le web l'affiche déjà).
-            opts.push_back(l.tv_ok ? i18n::label(l) : trf("%s (bientôt sur la télé)", l.english.c_str()));
-        }
-        open_popup(10, tr("Langue"), opts, sel);
-        return;
-    }
+    if (set_section_ == sec_general && set_row_ == 0 && (k & key::cross)) { open_language(); return; }  // langue : Automatique (celle de la console) ou une langue
     if (set_section_ == sec_ignored) {  // éléments ignorés : Croix = ne plus ignorer
         const auto rows = ignored_rows(*snap_, unignored_);
         const int n = static_cast<int>(rows.size());
@@ -1575,6 +1663,30 @@ void Ui::input_settings(std::uint32_t k) {
     if (set_section_ == sec_news) {  // nouveautés : une version à la fois en haut
         if (k & key::up) set_row_ = std::max(0, set_row_ - 1);
         if (k & key::down) set_row_ = std::min(std::max(0, static_cast<int>(news_.size()) - 1), set_row_ + 1);
+    }
+    if (set_section_ == sec_vault && (k & key::cross)) { if (vault_) vault_->open(); return; }
+    if (set_section_ == sec_start) {  // 2/12 : ↑ ↓ une étape (puis la carte de l'Accueil), ✕ Voir ; ≡ la liste en fenêtre, comme avant
+        const auto steps = start_steps();
+        const int n = static_cast<int>(steps.size()) + 2;  // + la carte de l'Accueil, + « Revoir l'écran de départ » (2/12)
+        if (k & key::up) set_row_ = std::max(0, set_row_ - 1);
+        if (k & key::down) set_row_ = std::min(n - 1, set_row_ + 1);
+        if (k & key::options) { open_start(); return; }
+        if (k & key::cross) {
+            if (set_row_ < static_cast<int>(steps.size())) {
+                const Json& st = *steps[static_cast<std::size_t>(set_row_)];
+                if (!(st["id"].as_string() == "restore" && st["state"].as_string() == "skip")) run_start_step(st["id"].as_string());  // rien à reprendre ici (comme le web : pas de bouton)
+            }
+            else if (set_row_ == static_cast<int>(steps.size())) start_hide(!start_["hidden"].as_bool());
+            else open_first(true);
+            return;
+        }
+    }
+    if (set_section_ == sec_notices) {  // 1/12 : ↑ ↓ une notification, ✕ vue ou effacée, ≡ réglages et actions
+        const int n = static_cast<int>(notice_ids_.size());
+        if (k & key::up) set_row_ = std::max(0, set_row_ - 1);
+        if (k & key::down) set_row_ = std::min(std::max(0, n - 1), set_row_ + 1);
+        if ((k & key::cross) && n && set_row_ < n) { open_notice_item(notice_ids_[static_cast<std::size_t>(set_row_)]); return; }
+        if (k & (key::cross | key::options)) { open_notices_menu(); return; }
     }
     if (set_section_ == sec_devices && (k & key::cross)) { tab_ = destinations; set_zone_ = 0; return; }
     if (set_section_ == sec_network) { input_network(k); return; }  // réglages des appareils : onglet Appareils
@@ -1664,6 +1776,7 @@ std::vector<int> Ui::update_actions() const {
     a.push_back(11);  // montage des jeux (ShadowMountPlus, Kraken Mount ou le nôtre)
     a.push_back(12);  // outils de la console (payloads : lancer, arrêter)
     a.push_back(13);  // bibliothèques de jeux non installés (dossiers déclarés)
+    if (snap_->suite_known) a.push_back(14);  // PS5 Center : l'installer ou le mettre à jour d'ici
     if (!u.previous.empty() && u.state != "downloading" && u.state != "installing" && u.state != "checking") a.push_back(8);  // revenir à la version d'avant
     a.push_back(9);  // versions disponibles (dépôt de versions)
     a.push_back(7);  // alimentation de la console  // démarrage du moteur (chargeurs, démarrer avec la console)
@@ -1689,6 +1802,7 @@ void Ui::run_update_action(int action) {
         case 11: open_mounting_menu(); break;
         case 12: open_tools_menu(); break;
         case 13: open_gamelibs(); break;
+        case 14: open_center_menu(); break;
         case 7: open_power_menu(); break;
         case 9: open_versions_menu(); break;
         case 8: {
@@ -1741,7 +1855,7 @@ void Ui::open_mounting_menu() {
                                          + ", ShadowMountPlus " + ours["shadowmountplus"].as_string();
             std::vector<std::pair<std::string, std::function<void()>>> c;
             c.push_back({trf("Images et dossiers : ShadowMountPlus %s", state(st["shadowmount"]).c_str()), [this, st] {
-                toast(st["images_uses"].as_string() == "ours" ? tr("Les images et les dossiers sont montés par notre version intégrée (ShadowMountPlus 1.7)")
+                toast(st.has("images_blocked") ? tr("kstuff monte déjà les applis lui-même : notre version intégrée reste arrêtée pour ne pas se battre avec lui") : st["images_uses"].as_string() == "ours" ? tr("Les images et les dossiers sont montés par notre version intégrée (ShadowMountPlus 1.7)")
                                                               : tr("Les images et les dossiers sont montés par le ShadowMountPlus installé"));
             }});
             {
@@ -1930,6 +2044,36 @@ void Ui::open_versions_menu() {
 }
 
 // Alimentation de cette console : chaque action est confirmée ; refusée par le moteur pendant une partie ou une copie.
+// PS5 Center, l'appli sœur : l'installer (ou la mettre à jour) depuis Backup Center. Le moteur la cherche dans le
+// sous-dossier center/ de la source des mises à jour, vérifie chaque fichier, puis l'inscrit dans la bibliothèque.
+void Ui::open_center_menu() {
+    const bool installed = !snap_->center_version.empty();
+    auto go = [this] {
+        model_.command("POST", "/api/v2/apps/install", "{\"tid\":\"PPSA99951\"}", [this](const std::string& e, const std::string&) {
+            post_toast(e.empty() ? std::string(tr("PS5 Center : recherche puis installation…")) : e);
+        });
+    };
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    if (installed)  // 29/11 : ouvrir l'appli sœur (Backup Center se ferme, le moteur ouvre PS5 Center), comme sa tuile chez elle
+        acts.push_back({tr("Ouvrir PS5 Center"), [this] {
+            open_actions(tr("Ouvrir PS5 Center ?"), {{tr("Annuler"), [] {}}, {tr("Ouvrir"), [this] {
+                model_.command("POST", "/api/v2/update/relaunch-app", "{\"delay\":2,\"title_id\":\"PPSA99951\"}", [this](const std::string& e, const std::string&) {
+                    post_toast(e.empty() ? std::string(tr("PS5 Center s'ouvre…")) : e);
+                });
+            }}});
+            popup_note_ = tr("Backup Center se ferme ; son moteur continue (sauvegardes, synchro). Jamais pendant une partie.");
+        }});
+    acts.push_back(
+        {installed ? tr("Mettre à jour PS5 Center") : tr("Installer PS5 Center"), [this, go, installed] {
+            open_actions(installed ? tr("Mettre à jour PS5 Center ?") : tr("Installer PS5 Center ?"), {{tr("Annuler"), [] {}}, {tr("Confirmer"), go}});
+            popup_note_ = tr("Jamais pendant une partie. Rien n'est changé dans Backup Center.");
+        }});
+    acts.push_back({tr("Fermer"), [] {}});
+    open_actions("PS5 Center", std::move(acts));
+    popup_note_ = installed ? trf("Version %s installée. Sa page web : l'adresse de cette PS5, port 52372.", snap_->center_version.c_str())
+                            : tr("L'appli sœur pour gérer toutes vos consoles. Elle partage le moteur de Backup Center ; sa page web : l'adresse de cette PS5, port 52372.");
+}
+
 void Ui::open_power_menu() {
     auto ask = [this](const char* action, std::string title) {
         const std::string act = action;
@@ -1953,16 +2097,8 @@ void Ui::open_power_menu() {
 // ---- Dessin -----------------------------------------------------------------------------
 
 void Ui::icon(Surface& s, int which, int x, int y, std::uint32_t) {
-    // Touches de la manette, à leurs vraies couleurs, sur une pastille sombre.
-    // 0 croix (bleu), 1 rond (rouge), 2 carré (rose), 3 triangle (vert).
-    static const std::uint32_t tone[4] = {rgb(122, 180, 255), rgb(255, 107, 107), rgb(243, 154, 215), rgb(63, 213, 176)};
-    const std::uint32_t c = tone[which & 3];
-    s.rect(x - 4, y - 4, 34, 34, rgb(12, 27, 46), 17);
-    s.outline(x - 4, y - 4, 34, 34, rgb(255, 255, 255, 40), 17, 1);
-    if (which == 0) for (int i = 0; i < 14; ++i) { s.rect(x + 5 + i, y + 5 + i, 3, 3, c); s.rect(x + 18 - i, y + 5 + i, 3, 3, c); }
-    if (which == 1) s.outline(x + 4, y + 4, 18, 18, c, 9, 3);
-    if (which == 2) s.outline(x + 5, y + 5, 16, 16, c, 2, 3);
-    if (which == 3) { for (int i = 0; i < 15; ++i) { s.rect(x + 12 - i / 2, y + 4 + i, 3, 3, c); s.rect(x + 12 + i / 2, y + 4 + i, 3, 3, c); } s.rect(x + 5, y + 17, 17, 3, c); }
+    // Touches de la manette, à leurs vraies couleurs, sur une pastille sombre (dessin commun avec PS5 Center).
+    win::glyph(s, which, x, y, rgb(12, 27, 46));
 }
 
 // Aide permanente en bas à droite : « pavé tactile : Accueil » (hors Accueil), puis « Maintenir 2 s : quitter ».
@@ -2053,7 +2189,7 @@ static std::string hours_text(std::int64_t s) {
 
 void Ui::draw_footer(Surface& s, std::initializer_list<std::pair<int, const char*>> hints) {
     // Sur la rangée de filtres, les aides de la liste ne servent pas : on dit comment s'y déplacer.
-    const std::initializer_list<std::pair<int, const char*>> on_bar = {{-1, tr("Gauche / droite")}, {2, tr("changer")}, {0, tr("Revenir à la liste")}, {1, tr("Retour")}};
+    const std::initializer_list<std::pair<int, const char*>> on_bar = {{2, tr("changer")}, {0, tr("Revenir à la liste")}, {1, tr("Retour")}};
     if (bar_ && tab_ == tasks && !popup_ && !sync_menu_ && !sync_stage_) hints = on_bar;
     // Sur le cœur ou la loupe (posés au-dessus de Tâches) : leurs propres aides, pas celles de Tâches.
     const std::initializer_list<std::pair<int, const char*>> on_heart = {{0, tr("Soutenir le projet")}, {-1, tr("L1 / R1 : onglets")}, {1, tr("Fermer")}};
@@ -2204,7 +2340,7 @@ void Ui::cover(Surface& s, const Item& it, int x, int y, int sz, bool badges) {
         push();
         if (!line.empty()) lines.push_back(line);
         if (lines.size() > 3) { lines.resize(3); lines[2] += "…"; }
-        int ty = y + sz - 16 - static_cast<int>(lines.size()) * lh;
+        int ty = y + sz - (badges ? 48 : 16) - static_cast<int>(lines.size()) * lh;  // au-dessus de la pastille (App, PS5…)
         for (const auto& l : lines) { s.text(font_, x + 16, ty, l, pf, color::text, maxw); ty += lh; }
     }
     if (!badges) return;
@@ -2257,9 +2393,20 @@ void Ui::draw_header(Surface& s) {
     const int st_right = hx0 - 18, st_left = st_right - lab_w - 22;
     s.rect(st_left, 56, 12, 12, ok ? color::ok : snap_->ever_connected ? color::bad : color::warn, 6);
     s.text(font_, st_left + 22, 49, label, small, color::muted, lab_w);
+    // B14 : « ↓ 2 » — transferts et téléchargements en cours, visible depuis tous les onglets (le détail : Transferts en cours).
+    int moving = 0;
+    for (const auto& t : snap_->tasks) if (t.state == "running" || t.state == "queued") ++moving;
+    int dl_left = st_left;
+    if (moving) {
+        const std::string b = "↓ " + std::to_string(moving);  // ↓ (U+2193) : dans la police de la télé ; ⬇ ne l est pas
+        const int bw = Surface::measure(b, small) + 28;
+        dl_left = st_left - bw - 14;
+        s.rect(dl_left, 44, bw, 36, color::accent2, 18);
+        s.text(font_, dl_left + 14, 48, b, small, color::text);
+    }
     // Onglets : une pastille de largeur fixe entre la marque et l'état ; s'ils ne tiennent pas tous, elle défile (L1 / R1)
     // et de petites flèches ‹ › disent qu'il y en a d'autres de ce côté.
-    const int px0 = margin + 72 + brand_w + 44, px1 = st_left - 26;
+    const int px0 = margin + 72 + brand_w + 44, px1 = dl_left - 26;
     hdr_px0_ = px0; hdr_px1_ = px1;
     s.rect(px0, 34, px1 - px0, 56, rgb(255, 255, 255, 16), 28);
     s.outline(px0, 34, px1 - px0, 56, rgb(255, 255, 255, 22), 28, 1);
@@ -2367,11 +2514,18 @@ void Ui::draw_header(Surface& s) {
 void Ui::load_overview() {
     overview_loaded_ = now_;
     if (overview_inflight_.exchange(true)) return;  // la demande précédente n'est pas revenue : on ne l'empile pas
-    model_.command("GET", "/api/v2/saves/overview", "", [this](const std::string& e, const std::string& body) {
+    model_.command("GET", "/api/v2/saves/overview?full=1", "", [this](const std::string& e, const std::string& body) {  // 3.2.65 : toutes les copies (restaurer, versions)
         Json j;
         overview_inflight_ = false;
         if (e.empty() && Json::parse(body, j)) { std::lock_guard<std::mutex> l(async_mu_); pending_overview_ = j; has_pending_overview_ = true; }
     });
+}
+
+// 3.2.64 : « à sauvegarder » décidé par le moteur (même source pour le nombre et la liste) ; un ancien moteur : l'état.
+static bool to_save(const Json& e) {
+    if (e.has("to_save")) return e["to_save"].as_bool();
+    const std::string st = e["status"].as_string();
+    return st == "console_newer" || st == "not_backed_up";
 }
 
 // Carrousel : d'abord les jeux dont la sauvegarde n'est pas protégée (jamais sauvegardée, ou jouée
@@ -2387,7 +2541,7 @@ std::vector<const Item*> Ui::hero_items() const {
     };
     for (const char* want : {"console_newer", "not_backed_up"})  // les jeux d'abord, les applications ensuite
         for (const auto& e : overview_["entries"].items())
-            if (e["status"].as_string() == want)
+            if (e["status"].as_string() == want && to_save(e))
                 if (const Item* it = find(e["item"].as_string()); it && it->kind.rfind("game", 0) == 0) add(it);
     for (const auto& i : snap_->items) if (i.kind.rfind("game", 0) == 0) add(&i);
     for (const auto& i : snap_->items) add(&i);
@@ -2689,13 +2843,34 @@ std::vector<Ui::Shelf> Ui::home_shelves() const {
 std::vector<Ui::HomeCard> Ui::home_cards() const {
     using Games = std::vector<std::pair<std::string, std::string>>;
     std::vector<HomeCard> out;
+    if (start_["left"].as_int() > 0 && !start_["hidden"].as_bool()) {  // « Commencer » : tant qu'une étape manque
+        std::string next;
+        for (const auto& st : start_["steps"].items()) if (st["id"].as_string() == start_["next"].as_string()) next = start_text(st).first;
+        out.push_back({tr("COMMENCER"), trf("Encore %d étape(s)", static_cast<int>(start_["left"].as_int())), "", rgb(79, 209, 197), 12,
+                       {{"pbc:logo", next.empty() ? std::string() : trf("Prochaine : %s", next.c_str())}}});
+    }
+    if (notices_["unread"].as_int() > 0) {  // E13 (charte commune avec PS5 Center) : les notifications non lues, comme là-bas
+        std::int64_t grave = 0;
+        Games g;
+        const auto items = notices_["items"].items();
+        // les plus récentes en premier
+        for (auto it = items.begin(); it != items.end(); ++it) { if ((*it)["read"].as_bool()) continue; if ((*it)["grave"].as_bool()) ++grave; if (g.size() < 6) g.push_back({"pbc:logo", (*it)["title"].as_string()}); }
+        out.push_back({tr("NOTIFICATIONS"), trf("%d non lue(s)", static_cast<int>(notices_["unread"].as_int())), grave ? trf("dont %d grave(s)", static_cast<int>(grave)) : std::string(), grave ? color::warn : rgb(124, 196, 255), 13, g});
+    }
+    {   // 29/11 (propriétaire) : la tuile de l'appli sœur, seulement s'il y a quelque chose à faire : absente (« Activer »,
+        // téléchargée et installée en un geste) ou une mise à jour trouvée. À jour : pas de tuile (Paramètres › Mises à jour).
+        const bool has = !snap_->center_version.empty(), upd = has && !snap_->center_update_available.empty();
+        if (!has || upd)
+            out.push_back({tr("PS5 CENTER"), has ? trf("Mise à jour %s disponible", snap_->center_update_available.c_str()) : std::string(tr("Activer PS5 Center")), "",
+                           color::accent, 14,
+                           {{has ? std::string("title:PPSA99951") : std::string("pbc:logo"), has ? trf("Version %s installée", snap_->center_version.c_str()) : std::string(tr("Téléchargé et installé en un geste"))}}});
+    }
     auto ignored = [&](const std::string& key) { for (const auto& i : snap_->items) if (i.key == key) return i.ignored; return false; };
     Games save;
     for (const auto& a : overview_["accounts"].items()) {
         if (!a["on_console"].as_bool()) continue;
         for (const auto& e : overview_["entries"].items()) {
-            const std::string st = e["status"].as_string();
-            if (e["account"].as_string() == a["key"].as_string() && (st == "console_newer" || st == "not_backed_up") && !ignored(e["item"].as_string()))
+            if (e["account"].as_string() == a["key"].as_string() && to_save(e) && !ignored(e["item"].as_string()))
                 save.push_back({e["item"].as_string(), e["title"].as_string()});
         }
     }
@@ -2858,6 +3033,13 @@ std::vector<Ui::HomeCard> Ui::home_cards() const {
         }
     }
     if (out.empty()) out.push_back({"", tr("Tout est en ordre"), tr("Rien ne demande votre attention."), color::ok, -1, {}});
+    {   // 29/11 (propriétaire) : une tuile masquée revient seule quand ce qu'elle montre change. Synchro garde son propre « Pas maintenant ».
+        const auto& acked = home_ack_at_ && now_ - home_ack_at_ < 8000 ? home_ack_local_ : snap_->home_ack_bc;
+        std::vector<HomeCard> kept;
+        for (auto& c : out)
+            if (c.action >= 100 || !home_card_hidden(acked, home_card_sig(c))) kept.push_back(std::move(c));
+        out = std::move(kept);
+    }
     return out;
 }
 
@@ -2885,17 +3067,51 @@ std::set<std::string> Ui::sync_acked() const {
     return std::set<std::string>(snap_->home_ack_sync.begin(), snap_->home_ack_sync.end());
 }
 
+std::string Ui::home_card_sig(const HomeCard& c) {
+    std::string sg = c.eyebrow + "|" + c.title + "|" + (c.games.empty() ? std::string() : c.games[0].second);  // même signature que le web
+    return sg.size() > 200 ? sg.substr(0, 200) : sg;
+}
+
+// 1/12 : « signature » = masquée jusqu'au prochain changement ; « signature@T » = jusqu'à l'heure T (Unix). Même format
+// que le web et PS5 Center.
+bool Ui::home_card_hidden(const std::vector<std::string>& acked, const std::string& sig) {
+    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    for (const auto& k : acked) {
+        if (k == sig) return true;
+        if (k.size() > sig.size() + 1 && k.compare(0, sig.size(), sig) == 0 && k[sig.size()] == '@' && std::atoll(k.c_str() + sig.size() + 1) > now) return true;
+    }
+    return false;
+}
+
+void Ui::home_card_hide(const HomeCard& c, std::int64_t until) {
+    std::vector<std::string> keys = snap_->home_ack_bc;
+    const std::string sg = home_card_sig(c);
+    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    keys.erase(std::remove_if(keys.begin(), keys.end(), [&](const std::string& k) {
+        const auto at = k.rfind('@');
+        return k.rfind(c.eyebrow + "|", 0) == 0 || (at != std::string::npos && std::atoll(k.c_str() + at + 1) <= now);  // une par tuile ; les échues partent
+    }), keys.end());
+    keys.push_back(until ? sg + "@" + std::to_string(until) : sg);
+    home_ack_local_ = keys;
+    home_ack_at_ = now_ ? now_ : 1;
+    Json b = Json::object(), a = Json::array();
+    for (const auto& k : keys) a.push(k);
+    b.set("card", "bc_home");
+    b.set("keys", a);
+    model_.command("POST", "/api/v2/home-ack", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+    toast(until ? tr("Revient demain") : tr("Masquée jusqu'au prochain changement"));
+}
+
 void Ui::sync_ack(bool on) {
     sync_ack_local_.clear();
     if (on) for (const auto& k : sync_card_keys()) sync_ack_local_.insert(k);
     sync_ack_at_ = now_ ? now_ : 1;
     Json keys = Json::array();
     for (const auto& k : sync_ack_local_) keys.push(k);
-    Json ack = Json::object();
-    if (on) ack.set("sync", keys);
     Json b = Json::object();
-    b.set("home_ack", ack);
-    model_.command("POST", "/api/v2/settings", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+    b.set("card", "sync");
+    b.set("keys", on ? keys : Json::array());
+    model_.command("POST", "/api/v2/home-ack", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
     toast(on ? tr("Synchro masquée sur l'Accueil : elle reviendra s'il y a du nouveau") : tr("Carte Synchro réaffichée sur l'Accueil"));
 }
 
@@ -2904,12 +3120,22 @@ void Ui::draw_page_head(Surface& s, const std::string& name, const std::string& 
     if (!sub.empty()) s.text(font_, margin + tw + 32, 146, sub, small, color::muted, 1920 - margin - (margin + tw + 32));
 }
 
-void Ui::window_frame(Surface& s, int x, int y, int w, int h, int band, bool danger) {
-    for (int g = 4; g >= 1; --g) s.rect(x - g * 6, y - g * 6 + 10, w + g * 12, h + g * 12, rgb(0, 0, 0, 22), 34 + g * 6);
-    s.rect(x, y, w, h, color::panel, 28);
-    if (band > 0) s.rect(x, y, w, band, danger ? rgb(255, 94, 91, 18) : rgb(255, 255, 255, 10), 28);
-    s.outline(x, y, w, h, danger ? color::bad : color::line, 28, danger ? 3 : 2);
+// Lot 71 : une carte ou une fenêtre a un fond opaque qui couvre entièrement ses lignes [y + r, y + h - r) de x à
+// x + w (les coins arrondis ne touchent que les r premières et dernières lignes). Ce qui est dessiné dessous (halo,
+// ombre) n'est donc calculé qu'autour de ce trou, en bandes (découpes) ; le contour, vide à l'intérieur, seulement sur
+// ses bandes. Même image au pixel près, moins de travail.
+static void rect_around(Surface& s, int x, int y, int w, int h, std::uint32_t c, int r, int hx0, int hy0, int hx1, int hy1) { win::rect_around(s, x, y, w, h, c, r, hx0, hy0, hx1, hy1); }
+static void outline_bands(Surface& s, int x, int y, int w, int h, std::uint32_t c, int r, int t) { win::outline_bands(s, x, y, w, h, c, r, t); }
+
+// Fenêtres communes (2/12) : la palette bleue de Backup Center ; PS5 Center passe la sienne, violette, au même code.
+const win::Palette& Ui::window_palette() {
+    static const win::Palette p{color::panel, color::line, color::text, color::muted, color::accent, (color::accent & 0xFFFFFFu) | (46u << 24),
+                                color::bad, color::ok, color::warn, rgb(255, 255, 255, 10), rgb(12, 27, 46),
+                                color::panel, color::panel2, rgb(80, 150, 255, 20), color::accent};
+    return p;
 }
+
+void Ui::window_frame(Surface& s, int x, int y, int w, int h, int band, bool danger) { win::frame(s, x, y, w, h, window_palette(), band, danger); }
 
 // Dégradé horizontal qui suit les coins arrondis d'une carte (rayon r) : sans ça, le reflet rectangulaire dépasse
 // dans les coins et laisse des « bords carrés ».
@@ -2922,12 +3148,26 @@ static void rounded_fade(Surface& s, int x, int y, int w, int h, std::uint32_t c
     }
 }
 
+// Charte C35 (commune avec PS5 Center) : une vue ou un filtre = une pastille de verre ; l'active plus claire, texte blanc et
+// un trait d'accent sous le texte ; jamais remplie de couleur (une couleur pleine voudrait dire « bouton »).
+void Ui::pill(Surface& s, int x, int y, int w, int h, const std::string& text, bool active, std::uint32_t text_col) {
+    s.rect(x, y, w, h, active ? rgb(255, 255, 255, 51) : rgb(255, 255, 255, 20), h / 2);
+    const int tw = Surface::measure(text, body);
+    s.text(font_, x + (w - tw) / 2, y + (h - 30) / 2, text, body, text_col ? text_col : active ? color::text : rgb(185, 203, 224));
+    if (active) s.rect(x + (w - tw) / 2, y + h - 8, tw, 4, color::accent, 2);
+}
+
 void Ui::card_frame(Surface& s, int x, int y, int w, int h, bool focus, bool chosen, bool light) {
-    if (focus) for (int g = 3; g >= 1; --g) s.rect(x - g * 5, y - g * 5, w + g * 10, h + g * 10, rgb(80, 150, 255, 20), 22 + g * 5);
-    if (!light) s.rect(x + 6, y + 10, w, h, rgb(0, 0, 0, 70), 22);
+    const bool holed = !light && w >= 44 && h >= 46;  // fond opaque (carte « légère » : translucide, comme avant)
+    const int hx0 = x, hy0 = y + 22, hx1 = x + w, hy1 = y + h - 22;
+    if (focus) for (int g = 3; g >= 1; --g) {
+        if (holed) rect_around(s, x - g * 5, y - g * 5, w + g * 10, h + g * 10, rgb(80, 150, 255, 20), 22 + g * 5, hx0, hy0, hx1, hy1);
+        else s.rect(x - g * 5, y - g * 5, w + g * 10, h + g * 10, rgb(80, 150, 255, 20), 22 + g * 5);
+    }
+    if (!light) { if (holed) rect_around(s, x + 6, y + 10, w, h, rgb(0, 0, 0, 70), 22, hx0, hy0, hx1, hy1); else s.rect(x + 6, y + 10, w, h, rgb(0, 0, 0, 70), 22); }
     s.rect(x, y, w, h, light ? rgb(255, 255, 255, 8) : chosen ? color::panel2 : color::panel, 22);
     if (!light) rounded_fade(s, x, y, std::min(200, w / 2), h, rgb(124, 196, 255, 28), 22);
-    s.outline(x, y, w, h, focus ? color::accent : chosen ? color::accent2 : color::line, 22, focus ? 4 : chosen ? 3 : 2);
+    outline_bands(s, x, y, w, h, focus ? color::accent : chosen ? color::accent2 : color::line, 22, focus ? 4 : chosen ? 3 : 2);
 }
 
 int Ui::device_card(Surface& s, const DevCard& c, int x, int y, int w, int h, bool focus, bool chosen) {
@@ -2986,11 +3226,13 @@ void Ui::input_network(std::uint32_t k) {
     const Json& n = snap_->net;
     const bool right_col = set_row_ >= 6 && set_row_ <= 14;
     if (k & key::circle) { set_zone_ = 0; return; }
-    // Colonne de gauche : 0 à 4 (ports), 15 (Options BitTorrent), 16 (Adresse publique), 5 (Tester).
-    if (k & key::up) { set_row_ = right_col ? std::max(6, set_row_ - 1) : set_row_ == 5 ? 16 : set_row_ == 16 ? 15 : set_row_ == 15 ? 4 : std::max(0, set_row_ - 1); return; }
-    if (k & key::down) { set_row_ = right_col ? std::min(14, set_row_ + 1) : set_row_ == 4 ? 15 : set_row_ == 15 ? 16 : set_row_ == 16 ? 5 : std::min(5, set_row_ + 1); return; }
+    // Colonne de gauche (3.2.64) : 0 (ports fixes, une ligne), 2 à 4 (depuis Internet), 15 (Options BitTorrent),
+    // 16 (Adresse publique), 5 (Tester). Le numéro 1 n'existe plus.
+    if (set_row_ == 1) set_row_ = 0;
+    if (k & key::up) { set_row_ = right_col ? std::max(6, set_row_ - 1) : set_row_ == 5 ? 16 : set_row_ == 16 ? 15 : set_row_ == 15 ? 4 : set_row_ == 2 ? 0 : std::max(0, set_row_ - 1); return; }
+    if (k & key::down) { set_row_ = right_col ? std::min(14, set_row_ + 1) : set_row_ == 0 ? 2 : set_row_ == 4 ? 15 : set_row_ == 15 ? 16 : set_row_ == 16 ? 5 : std::min(5, set_row_ + 1); return; }
     if (k & key::right) { if (!right_col) set_row_ = set_row_ == 15 ? 11 : set_row_ == 16 ? 12 : std::min(14, 6 + set_row_); return; }
-    if (k & key::left) { if (right_col) set_row_ = std::min(5, set_row_ - 6); else set_zone_ = 0; return; }
+    if (k & key::left) { if (right_col) { set_row_ = std::min(5, set_row_ - 6); if (set_row_ == 1) set_row_ = 0; } else set_zone_ = 0; return; }
     if (!(k & key::cross)) return;
     using Acts = std::vector<std::pair<std::string, std::function<void()>>>;
     auto mark = [](bool on, const std::string& t) { return (on ? std::string("● ") : std::string("○ ")) + t; };
@@ -3021,7 +3263,7 @@ void Ui::input_network(std::uint32_t k) {
         return false;
     };
     switch (set_row_) {
-        case 0: case 1: toast(tr("Port fixe : les PS5 se trouvent par lui")); return;
+        case 0: case 1: toast(tr("Ports fixes, sur le réseau local seulement : rien à ouvrir sur la box")); return;
         case 2: {  // PS5 à distance
             const bool on = n["wan_enabled"].as_bool();
             open_actions(tr("PS5 à distance (par Internet)"), {
@@ -3109,6 +3351,13 @@ void Ui::run_home_card(int action) {
         });
     }
     else if (action == 11) open_arrivals();
+    else if (action == 12) {  // 2/12 : la tuile Commencer mène à la page Paramètres › Commencer, sur la première étape à faire
+        set_back_tab_ = static_cast<int>(tab_); tab_ = settings; set_section_ = sec_start; set_zone_ = 1; set_row_ = 0;
+        const auto steps = start_steps();
+        for (std::size_t i = 0; i < steps.size(); ++i) { const std::string st = (*steps[i])["state"].as_string(); if (st != "done" && st != "skip") { set_row_ = static_cast<int>(i); break; } }
+    }
+    else if (action == 14) open_center_menu();  // 29/11 : la tuile de PS5 Center
+    else if (action == 13) { set_back_tab_ = static_cast<int>(tab_); tab_ = settings; set_section_ = sec_notices; set_zone_ = 1; set_row_ = 0; notices_at_ = 0; }  // E13 : le journal
     else if (action == 9) offer_reopen(snap_->version);  // rouvrir l'appli : la même fenêtre de confirmation (avant : un compte à rebours invisible ici)
     else if (action == 8) tab_ = settings;  // mise à jour en cours : son avancement dans Paramètres
     else if (action == 10) {  // mise à jour disponible : l'installer (l'avancement remplace la bulle)
@@ -3126,6 +3375,346 @@ void Ui::run_home_card(int action) {
     }
 }
 
+void Ui::load_start() {
+    start_at_ = now_ ? now_ : 1;
+    model_.command("GET", "/api/v2/start", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j) || !j.is_object()) return;
+        post_ui([this, j] { start_ = j; });
+    });
+}
+
+// C24 : l'étape « suite » (proposer PS5 Center) ne se montre que si PS5 Center manque ici et n'a pas été refusée.
+static bool start_hidden(const Json& st) {
+    if (st["id"].as_string() != "suite") return false;
+    if (st["state"].as_string() == "skip") return true;
+    for (const auto& m : st["missing"].items()) if (m.as_string() == "PPSA99951") return false;
+    return true;
+}
+
+// B4 : pourquoi chaque étape, et ce qu'on en fait (maquette docs/maquettes/commencer-explique-b4.html).
+const char* Ui::start_why(const std::string& id) const {
+    if (id == "restore") return tr("Après une remise à zéro, la sauvegarde complète et le coffre ramènent tout : réglages, appareils, plans.");
+    if (id == "places") return tr("La console seule peut lâcher : choisissez une clé USB, un NAS ou un nuage où vont les copies.");
+    if (id == "vault") return tr("Vos connexions (NAS, nuages, Switch) chiffrées avec la sauvegarde : après une remise à zéro, rien à retaper.");
+    if (id == "full") return tr("Toute la PS5 d'un coup (comptes, parties, jeux, homebrews, réglages), à remettre sur cette PS5 dans le bon ordre.");
+    if (id == "plans") return tr("On oublie toujours : un plan sauvegarde vos parties chaque nuit, ou après chaque partie.");
+    if (id == "pair") return tr("Envoyer un jeu ou une partie vers l'autre PS5, et suivre tout depuis le téléphone.");
+    if (id == "three") return tr("La règle 3-2-1 : la console, une clé, un NAS ou un nuage. On voit où chaque partie existe et ce qui manque.");
+    if (id == "suite") return tr("Voir ce que fait chaque PS5, jouer à distance, la boutique : une appli de plus, avec le même moteur.");
+    if (id == "sony") return tr("La copie officielle de toute la console, par Sony : le dernier recours. Deux redémarrages, lancés par vous.");
+    return "";
+}
+
+std::pair<std::string, std::string> Ui::start_text(const Json& st) const {
+    const std::string id = st["id"].as_string(), state = st["state"].as_string();
+    auto n = [&](const char* k) { return static_cast<int>(st[k].as_int()); };
+    if (id == "restore") return {tr("Reprendre mes réglages"), state == "todo" ? std::string(tr("Console neuve : un coffre peut tout ramener")) : std::string(tr("Pas nécessaire : cette PS5 est déjà réglée"))};
+    if (id == "places") return {tr("Où ranger les sauvegardes"), state == "done" ? trf("%d endroit(s) hors de la console", n("count")) : std::string(tr("Clé USB, NAS ou nuage : au moins un endroit hors de la console"))};
+    if (id == "vault") return {tr("Créer le coffre"), state == "done" ? std::string(tr("Coffre en place")) : std::string(tr("Vos connexions et leurs mots de passe, chiffrés"))};
+    if (id == "full") {
+        if (!st["at"].as_int()) return {tr("Sauvegarde complète de cette PS5"), tr("Jamais faite")};
+        const std::time_t tt = static_cast<std::time_t>(st["at"].as_int());
+        char b[24];
+        std::strftime(b, sizeof b, "%d/%m/%Y", std::localtime(&tt));
+        const std::string d = b;
+        if (st["old"].as_bool()) return {tr("Sauvegarde complète de cette PS5"), trf("Dernière : %s, il y a plus d'un mois", d.c_str())};
+        if (state == "warn") return {tr("Sauvegarde complète de cette PS5"), trf("Dernière : %s, sans coffre : connexions à retaper", d.c_str())};
+        return {tr("Sauvegarde complète de cette PS5"), st["vault"].as_bool() ? trf("Dernière : %s, avec le coffre", d.c_str()) : trf("Dernière : %s", d.c_str())};
+    }
+    if (id == "plans") return {tr("Parties sauvegardées toutes seules"), state == "done" ? trf("%d plan(s) automatique(s)", n("count")) : std::string(tr("Aucun plan automatique"))};
+    if (id == "pair") return {tr("Une autre PS5 ou un téléphone"), state == "done" ? trf("%d PS5 jumelée(s), %d appareil(s) associé(s)", n("ps5"), n("phones")) : std::string(tr("Rien de jumelé ni d'associé"))};
+    if (id == "three") return {tr("Copie à trois endroits (conseil)"), trf("%d sur 3 : la console, puis une clé USB et un NAS ou un nuage", n("count"))};
+    if (id == "suite") return {tr("PS5 Center, l'appli sœur"), tr("Conseil : toutes vos PS5 sur un seul écran, à installer en un geste")};  // C24
+    if (id == "sony") {
+        if (!st["at"].as_int()) return {tr("Sauvegarde Sony sur clé USB"), tr("Conseil : toute la console copiée par Sony, sur une clé")};
+        const std::time_t tt = static_cast<std::time_t>(st["at"].as_int());
+        char b[24];
+        std::strftime(b, sizeof b, "%d/%m/%Y", std::localtime(&tt));
+        return {tr("Sauvegarde Sony sur clé USB"), state == "done" ? trf("Confirmée le %s", b) : trf("Dernière confirmée le %s, il y a plus de 3 mois", b)};
+    }
+    return {id, ""};
+}
+
+// Chaque étape ouvre l'écran qui la fait ; rien ne se lance d'ici.
+void Ui::run_start_step(const std::string& id) {
+    if (id == "restore") { if (vault_) vault_->restore(); }
+    else if (id == "vault") { if (vault_) vault_->open(); }
+    else if (id == "places" || id == "three") tab_ = destinations;
+    else if (id == "full") { tab_ = transfers; tr_screen_ = 3; tr_tab_ = -1; tr_zone_ = 1; tr_full_ = 0; }  // l'écran lui-même (aussi en mode simple)
+    else if (id == "plans") { tab_ = tasks; tasks_group_ = 4; }
+    else if (id == "pair") { tab_ = settings; set_section_ = sec_devices; set_zone_ = 1; set_row_ = 0; }
+    else if (id == "sony") sony_flow();
+    else if (id == "suite") {  // C24 : installer PS5 Center, ou ne plus le proposer
+        open_actions(tr("PS5 Center, l'appli sœur"), {
+            {tr("Installer PS5 Center…"), [this] { open_center_menu(); }},
+            {tr("Ne plus proposer"), [this] { model_.command("POST", "/api/v2/settings", "{\"suite_suggest_off\":true}"); toast(tr("Ne sera plus proposé (Paramètres › Mises à jour pour l'installer)")); start_at_ = 0; }},
+            {tr("Fermer"), [] {}},
+        });
+        popup_note_ = tr("Voir ce que fait chaque PS5, jouer à distance, la boutique : une appli de plus, avec le même moteur.");
+    }
+    start_at_ = 0;  // relu au retour
+}
+
+// B12 / C23 : le journal des notifications du moteur (GET /notices), comme dans PS5 Center ; lu en ouvrant la section.
+void Ui::load_notices() {
+    notices_at_ = now_ ? now_ : 1;
+    model_.command("GET", "/api/v2/notices", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j) || !j.is_object()) return;
+        post_ui([this, j] {
+            notices_ = j;  // 1/12 (propriétaire) : plus rien n'est marqué vu d'office ; chaque notification se marque vue ou s'efface
+        });
+    });
+}
+
+void Ui::open_notices_menu() {
+    const Json r = notices_["rules"];
+    auto rule = [this](const std::string& k, bool v, const char* ok) {
+        model_.command("POST", "/api/v2/notices/rules", std::string("{\"") + k + "\":" + (v ? "true" : "false") + "}", [this, ok](const std::string& e, const std::string&) {
+            post_toast(e.empty() ? std::string(ok) : e);
+            post_ui([this] { notices_at_ = 0; });
+        });
+    };
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    const bool silent = r["silent"].as_bool(), quiet = r["quiet"].as_bool(), game = r["in_game"].as_bool(true);
+    acts.push_back({silent ? tr("Remettre le son des notifications") : tr("Rendre les notifications silencieuses"), [rule, silent] { rule("silent", !silent, tr("Réglage enregistré")); }});
+    acts.push_back({quiet ? tr("Plus d'heures calmes") : tr("Heures calmes de 22 h à 8 h"), [rule, quiet] { rule("quiet", !quiet, tr("Réglage enregistré")); }});
+    acts.push_back({game ? tr("Rien pendant une partie") : tr("Aussi pendant une partie"), [rule, game] { rule("in_game", !game, tr("Réglage enregistré")); }});
+    acts.push_back({tr("Envoyer une notification d'essai"), [this] { model_.command("POST", "/api/v2/notices/test", "{}", [this](const std::string& e, const std::string&) { post_toast(e.empty() ? std::string(tr("Envoyée")) : e); }); }});
+    if (!snap_->home_ack_bc.empty() || !snap_->home_ack_sync.empty())  // 29/11 : les tuiles masquées de l'Accueil reviennent
+        acts.push_back({trf("Remettre les tuiles masquées (%d)", static_cast<int>(snap_->home_ack_bc.size() + (snap_->home_ack_sync.empty() ? 0 : 1))), [this] {
+            for (const char* card : {"bc_home", "sync"})
+                model_.command("POST", "/api/v2/home-ack", std::string("{\"card\":\"") + card + "\",\"keys\":[]}", [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+            home_ack_local_.clear(); home_ack_at_ = now_ ? now_ : 1;
+            sync_ack_local_.clear(); sync_ack_at_ = now_ ? now_ : 1;
+            toast(tr("Les tuiles masquées reviennent sur l'Accueil"));
+        }});
+    if (notices_["unread"].as_int() > 0)
+        acts.push_back({tr("Tout marquer comme vu"), [this] {
+            model_.command("POST", "/api/v2/notices/read", "{}", [this](const std::string& e, const std::string&) { post_toast(e.empty() ? std::string(tr("Tout est marqué comme vu")) : e); post_ui([this] { notices_at_ = 0; }); });
+        }});
+    acts.push_back({tr("Vider le journal…"), [this] {
+        open_actions(tr("Vider le journal des notifications ?"), {{tr("Annuler"), [] {}}, {tr("Oui, vider"), [this] {
+            model_.command("POST", "/api/v2/notices/clear", "{}", [this](const std::string& e, const std::string&) { post_toast(e.empty() ? std::string(tr("Journal vidé")) : e); post_ui([this] { notices_at_ = 0; }); });
+        }}});
+    }});
+    acts.push_back({tr("Fermer"), [] {}});
+    open_actions(tr("Notifications"), std::move(acts));
+    popup_note_ = tr("Les alertes graves (disque plein, tâche échouée, chaleur, sauvegarde incomplète) passent toujours.");
+}
+
+// 1/12 (propriétaire) : une notification à la fois — la marquer comme vue, ou l'effacer.
+void Ui::open_notice_item(std::int64_t id) {
+    const Json* it = nullptr;
+    for (const auto& x : notices_["items"].items()) if (x["id"].as_int(-1) == id) { it = &x; break; }
+    if (!it) return;
+    const bool read = (*it)["read"].as_bool();
+    const std::string title = (*it)["title"].as_string();
+    auto act = [this, id](const char* what, const char* ok) {
+        model_.command("POST", std::string("/api/v2/notices/") + what, "{\"id\":" + std::to_string(id) + "}", [this, ok](const std::string& e, const std::string& body) {
+            Json j;
+            if (e.empty() && Json::parse(body, j) && j.is_object()) post_ui([this, j] { notices_ = j; notices_at_ = now_ ? now_ : 1; });
+            post_toast(e.empty() ? std::string(ok) : e);
+        });
+    };
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    if (!read) acts.push_back({tr("Marquer comme vue"), [act] { act("ack", tr("Marquée comme vue")); }});
+    acts.push_back({tr("Effacer cette notification"), [act] { act("dismiss", tr("Notification effacée")); }});
+    acts.push_back({tr("Fermer"), [] {}});
+    open_actions(title, std::move(acts));
+    popup_note_ = (*it)["detail"].as_string();
+}
+
+// Les étapes montrées : les mêmes que la page d'avant et que le web (seules les étapes masquées manquent). 3.2.57 : « Reprendre
+// mes réglages » reste là, « ✓ Pas nécessaire » sur une console déjà réglée (rien de perdu) ; seule la fenêtre ≡ la cache.
+std::vector<const Json*> Ui::start_steps() const {
+    std::vector<const Json*> out;
+    for (const auto& st : start_["steps"].items()) {
+        if (start_hidden(st)) continue;
+        out.push_back(&st);
+    }
+    return out;
+}
+
+void Ui::start_hide(bool hide) {
+    Json b = Json::object();
+    b.set("hide", hide);
+    model_.command("POST", "/api/v2/start/hide", b.dump(), [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (e.empty() && Json::parse(body, j)) post_ui([this, j] { start_ = j; });
+    });
+}
+
+void Ui::open_start() {
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    for (const auto& st : start_["steps"].items()) {
+        const std::string state = st["state"].as_string(), id = st["id"].as_string();
+        if (state == "skip" && id == "restore") continue;  // rien à reprendre sur une console déjà réglée
+        if (start_hidden(st)) continue;
+        const auto [title, line] = start_text(st);
+        acts.push_back({std::string(state == "done" ? "✓ " : state == "warn" ? "! " : "") + title + " · " + line + " — " + start_why(id), [this, id] { run_start_step(id); }});
+    }
+    if (acts.empty()) { load_start(); toast(tr("Lecture…")); return; }
+    const bool hidden = start_["hidden"].as_bool();
+    acts.push_back({hidden ? tr("Remettre la carte sur l'Accueil") : tr("Ne plus afficher sur l'Accueil"), [this, hidden] { start_hide(!hidden); }});
+    acts.push_back({tr("Revoir l'écran de départ"), [this] { open_first(true); }});  // 2/12
+    acts.push_back({tr("Fermer"), [] {}});
+    open_actions(trf("Commencer · %d étape(s) sur %d", static_cast<int>(start_["done"].as_int()), static_cast<int>(start_["total"].as_int())), std::move(acts));
+}
+
+void Ui::open_language() {
+    const i18n::Language* sys = i18n::find(i18n::system_code());
+    std::vector<std::string> opts{trf("Automatique (%s)", !sys ? "English" : sys->tv_ok ? i18n::label(*sys).c_str() : sys->english.c_str())};
+    int sel = 0;
+    for (const auto& l : i18n::languages()) {
+        if (l.code == i18n::setting()) sel = static_cast<int>(opts.size());
+        // Police de la télé encore latine : le nom anglais, et l'anglais à l'écran en attendant (le web l'affiche déjà).
+        opts.push_back(l.tv_ok ? i18n::label(l) : trf("%s (bientôt sur la télé)", l.english.c_str()));
+    }
+    open_popup(10, tr("Langue"), opts, sel);
+}
+
+// ---- 2/12 : l'écran de départ commun aux deux applis -------------------------------------------------------------------
+// Seulement si le moteur est né sans réglage (première installation) ; après une mise à jour, c'est « Quoi de neuf ». Il se
+// pose sur l'Accueil : une étape qui mène ailleurs (Appareils, Tâches…) le laisse attendre, il revient au retour à l'Accueil.
+bool Ui::first_shown() const { return first_on_ && !first_list_.empty() && tab_ == home && !sheet_ && !menus_open_; }
+
+void Ui::first_tick() {
+    if (first_asked_ || !snap_ || !snap_->connected || !snap_->settings_loaded) return;
+    first_asked_ = true;
+    model_.command("GET", "/api/v2/start/screen?app=PPSA99950&look=1", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j) || !j.is_object() || !j["open"].as_bool()) return;  // moteur d'avant, ou rien à montrer
+        post_ui([this, j] {
+            first_ = j;
+            first_list_.clear();
+            for (const auto& x : j["left"].items()) first_list_.push_back(x.as_string());
+            open_first(false);
+        });
+    });
+}
+
+void Ui::open_first(bool review) {
+    if (review) first_list_ = {"welcome", "essentials", "sister", "phone"};
+    if (first_list_.empty()) return;
+    first_review_ = review;
+    first_on_ = true;
+    first_i_ = first_row_ = 0;
+    first_auto_ = review ? snap_->update_auto_install : true;  // 2/12 (propriétaire) : activé par défaut, décochable
+    if (review) { close_overlays(); tab_ = home; home_zone_ = 0; }
+    start_at_ = 0;  // les étapes de « L'essentiel », relues
+}
+
+// Un écran passé (« Plus tard » compris) : noté dans le moteur pour les deux applis ; sa tuile reste dans Commencer.
+void Ui::first_next() {
+    const std::string id = first_list_[static_cast<std::size_t>(first_i_)];
+    if (id == "sister") model_.command("POST", "/api/v2/settings", std::string("{\"update_auto_install\":") + (first_auto_ ? "true" : "false") + "}", nullptr);
+    if (!first_review_) {
+        Json b = Json::object();
+        b.set("app", "PPSA99950");
+        b.set("seen", id);
+        model_.command("POST", "/api/v2/start/screen", b.dump(), nullptr);
+    }
+    first_row_ = 0;
+    if (++first_i_ >= static_cast<int>(first_list_.size())) { first_on_ = false; first_i_ = 0; start_at_ = 0; }
+}
+
+// 3.2.60 : ○ « Plus tard » ferme la fenêtre. Les écrans qui restent sont notés passés dans le moteur (ils ne reviennent pas
+// tout seuls ; « Revoir l'écran de départ » les remontre) ; leurs étapes restent dans la tuile « Commencer ». La case de
+// mise à jour des deux applis n'est écrite que si son écran est à l'écran.
+void Ui::first_close() {
+    if (first_list_.empty()) { first_on_ = false; return; }
+    if (first_list_[static_cast<std::size_t>(first_i_)] == "sister")
+        model_.command("POST", "/api/v2/settings", std::string("{\"update_auto_install\":") + (first_auto_ ? "true" : "false") + "}", nullptr);
+    if (!first_review_)
+        for (std::size_t i = static_cast<std::size_t>(first_i_); i < first_list_.size(); ++i) {
+            Json b = Json::object();
+            b.set("app", "PPSA99950");
+            b.set("seen", first_list_[i]);
+            model_.command("POST", "/api/v2/start/screen", b.dump(), nullptr);
+        }
+    first_on_ = false;
+    first_i_ = first_row_ = 0;
+}
+
+std::vector<win::FirstRow> Ui::first_rows(std::vector<std::function<void()>>& acts) {
+    std::vector<win::FirstRow> r;
+    acts.clear();
+    auto add = [&](win::FirstRow row, std::function<void()> fn) { r.push_back(std::move(row)); acts.push_back(std::move(fn)); };
+    const std::string id = first_list_[static_cast<std::size_t>(first_i_)];
+    if (id == "welcome") {
+        const int v = static_cast<int>(first_["vaults"].as_int()), f = static_cast<int>(first_["fulls"].as_int());
+        if ((v || f) && !first_review_)  // trouvé sur cette console : en premier
+            add({"\xE2\x86\xBA", tr("Reprendre mes réglages"), v ? tr("Un coffre est sur cette console : NAS, nuages, appareils, plans et réglages reviennent.") : tr("Une sauvegarde complète est sur cette console : toute la PS5 peut revenir, dans le bon ordre."), tr("Reprendre"), 1},
+                [this, v] { if (v) { if (vault_) vault_->restore(); } else run_start_step("full"); });
+        const i18n::Language* sys = i18n::find(i18n::system_code());
+        const i18n::Language* chosen = i18n::find(i18n::setting());
+        auto shown = [](const i18n::Language* l) { return !l ? std::string("English") : l->tv_ok ? i18n::label(*l) : l->english; };
+        add({"Aa", tr("Langue"), i18n::setting() == "auto" || !chosen ? trf("Automatique (%s)", shown(sys).c_str()) : shown(chosen), tr("Changer"), 0}, [this] { open_language(); });
+    } else if (id == "essentials") {
+        for (const char* want : {"places", "plans", "full"})
+            for (const Json* st : start_steps()) {
+                if ((*st)["id"].as_string() != want) continue;
+                const auto [title, line] = start_text(*st);
+                const bool done = (*st)["state"].as_string() == "done", places = std::string(want) == "places", plans = std::string(want) == "plans";
+                add({places ? "\xE2\x86\x93" : plans ? "\xE2\x9C\x93" : "\xE2\x96\xA0", title, line, done ? std::string(tr("fait")) : std::string(places ? tr("Choisir") : plans ? tr("Activer") : tr("Voir")), done ? 2 : 0},
+                    [this, w = std::string(want)] { run_start_step(w); });
+            }
+    } else if (id == "sister") {
+        const bool has = !snap_->center_version.empty();
+        add({"C", has ? "PS5 Center " + snap_->center_version : std::string(tr("Installer aussi PS5 Center")), tr("Toutes vos PS5 sur un écran : jeux, santé, mises à jour. Le même moteur, rien à régler en plus."),
+             has ? tr("installé") : tr("Installer"), has ? 2 : 1},
+            [this, has] {
+                if (has) return;
+                open_actions(tr("Installer PS5 Center ?"), {{tr("Annuler"), [] {}}, {tr("Confirmer"), [this] {
+                    model_.command("POST", "/api/v2/apps/install", "{\"tid\":\"PPSA99951\"}", [this](const std::string& e, const std::string&) { post_toast(e.empty() ? std::string(tr("PS5 Center : recherche puis installation…")) : e); });
+                }}});
+                popup_note_ = tr("Jamais pendant une partie. Rien n'est changé dans Backup Center.");
+            });
+        add({"\xE2\x86\xBB", tr("Mettre à jour les deux applis toutes seules"), tr("Jamais pendant une partie ni une copie."), first_auto_ ? tr("Activé") : tr("Désactivé"), 0}, [this] { first_auto_ = !first_auto_; });
+    } else {
+        std::string pc = address_;
+        if (const auto p = pc.rfind(":52370"); p != std::string::npos) pc.replace(p, 6, ":52372");
+        add({"@", tr("Adresse de la page"), trf("Backup Center : %s · PS5 Center : %s", address_.c_str(), pc.c_str()), "", 3}, nullptr);
+        const std::string code = snap_->pair_code.size() == 6 ? snap_->pair_code.substr(0, 3) + " " + snap_->pair_code.substr(3) : std::string("\xE2\x80\x94");
+        add({"#", tr("Code à 6 chiffres"), trf("La première fois, la page demande ce code : %s. Les appareils associés le restent.", code.c_str()), "", 3}, nullptr);
+    }
+    return r;
+}
+
+void Ui::draw_first(Surface& s) {
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
+    std::vector<std::function<void()>> acts;
+    const auto rows = first_rows(acts);
+    const std::string id = first_list_[static_cast<std::size_t>(first_i_)];
+    const bool last = first_i_ + 1 >= static_cast<int>(first_list_.size());
+    const std::string title = id == "welcome" ? trf("Bienvenue dans %s", "Backup Center") : id == "essentials" ? tr("L'essentiel") : id == "sister" ? tr("L'appli sœur") : tr("Sur votre téléphone");
+    const char* sub = id == "welcome" ? tr("Vos parties, jeux et réglages, gardés ailleurs que sur la console.")
+                    : id == "essentials" ? tr("Ce qui protège vos parties dès aujourd'hui. Ce qui est passé reste dans la tuile « Commencer ».")
+                    : id == "sister" ? tr("Deux applis distinctes, le même moteur : ce qui est réglé ici sert aux deux.")
+                                     : tr("La page s'ouvre dans un navigateur du même réseau, sans rien installer.");
+    const int n = static_cast<int>(rows.size());
+    win::first_screen(s, font_, title, sub, first_i_, static_cast<int>(first_list_.size()), rows, n ? std::min(first_row_, n - 1) : -1,
+                      last ? tr("Commencer") : tr("Choisir"), last ? "" : tr("Plus tard"), last ? "" : tr("Suivant"), window_palette());
+}
+
+// ↑ ↓ une ligne ; ✕ son bouton (dernier écran : Commencer) ; ○ Plus tard et R1 : l'écran suivant ; L1 : celui d'avant.
+void Ui::input_first(std::uint32_t k) {
+    std::vector<std::function<void()>> acts;
+    const auto rows = first_rows(acts);
+    const int n = static_cast<int>(rows.size());
+    const bool last = first_i_ + 1 >= static_cast<int>(first_list_.size());
+    if (k & key::up) first_row_ = std::max(0, first_row_ - 1);
+    if (k & key::down) first_row_ = std::min(std::max(0, n - 1), first_row_ + 1);
+    if (k & key::l1) { if (first_i_ > 0) { --first_i_; first_row_ = 0; } return; }
+    if (k & key::circle) { first_close(); return; }  // 3.2.60 (vu à la télé) : « Plus tard » ferme, jamais l'écran suivant
+    if (k & key::r1) { first_next(); return; }
+    if (!(k & key::cross)) return;
+    if (n && first_row_ < n && acts[static_cast<std::size_t>(first_row_)] && rows[static_cast<std::size_t>(first_row_)].kind < 2) { auto fn = acts[static_cast<std::size_t>(first_row_)]; fn(); return; }
+    if (last) first_next();
+}
+
 void Ui::input_home(std::uint32_t k) {
     const auto hero = hero_items();
     const auto shelves = home_shelves();
@@ -3138,6 +3727,17 @@ void Ui::input_home(std::uint32_t k) {
         if ((k & key::down) && !shelves.empty()) home_zone_ = 1;
         if ((k & key::cross) && hero_ < n) open(hero[static_cast<std::size_t>(hero_)]);
         if (k & key::triangle) { tab_ = library; lib_zone_ = 1; input_library(key::triangle); }  // la loupe
+        if ((k & key::options) && hero_ < n) {  // E10 (charte commune) : ≡ sur le carrousel = les actions du jeu montré, comme « Récemment joués »
+            const Item* focus = hero[static_cast<std::size_t>(hero_)];
+            const std::string key2 = focus->key, tid = focus->title_id, title2 = focus->title;
+            std::vector<std::pair<std::string, std::function<void()>>> acts;
+            acts.push_back({tr("Ouvrir la fiche"), [this, key2] { sheet_ = true; sheet_key_ = key2; sheet_focus_ = sheet_go; unchecked_.clear(); dest_ = 0; sheet_place_.clear(); }});
+            acts.push_back({tr("Détails"), [this, key2, tid, title2] { open_versions("", tid, title2, key2); }});
+            acts.push_back({tr("Ignorer…"), [this, key2, tid, title2] { open_ignore({{tid.empty() ? "key" : "title_id", tid.empty() ? key2 : tid, title2}}, -1); }});
+            if (has_console_save(tid)) acts.push_back({tr("Supprimer la partie de la console…"), [this, tid, title2] { delete_console_save(tid, title2); }});
+            acts.push_back({tr("Fermer"), [] {}});
+            open_actions(title2, std::move(acts));
+        }
         return;
     }
     const int row = home_zone_ - 1;
@@ -3173,6 +3773,14 @@ void Ui::input_home(std::uint32_t k) {
     }
     if ((k & key::options) && shelves[static_cast<std::size_t>(row)].todo && col < n) {  // carte Synchro : « Pas maintenant »
         const auto cards = home_cards();
+        if (col < static_cast<int>(cards.size()) && cards[static_cast<std::size_t>(col)].action < 100) {  // 29/11 : toute tuile se masque
+            const HomeCard c = cards[static_cast<std::size_t>(col)];
+            open_actions(c.eyebrow, {{tr("Ouvrir"), [this, c] { run_home_card(c.action); }},
+                                     {tr("Masquer jusqu'au prochain changement"), [this, c] { home_card_hide(c); }},
+                                     {tr("Me le rappeler demain"), [this, c] { home_card_hide(c, static_cast<std::int64_t>(std::time(nullptr)) + 86400); }}});
+            popup_note_ = tr("Elle revient seule quand ce qu'elle montre change. Paramètres › Notifications pour toutes les remettre.");
+            return;
+        }
         if (col < static_cast<int>(cards.size()) && cards[static_cast<std::size_t>(col)].action >= 100) {
             const int action = cards[static_cast<std::size_t>(col)].action;
             open_actions(tr("Synchro"), {{tr("Ouvrir Synchro"), [this, action] { run_home_card(action); }},
@@ -3338,6 +3946,8 @@ void Ui::draw_home(Surface& s) {
     if (!overview_loaded_ || now_ - overview_loaded_ > 15000) load_overview();
     if (overview_.is_object() && !mg_sum_at_) { mg_sum_account_ = mg_account(); mg_load_summary(); }  // cartes « À faire »
     if (!arrivals_at_ || now_ - arrivals_at_ > 30000) load_arrivals();  // Orbit / BlackBox : jeux amenés pas encore sauvegardés
+    if (!start_at_ || now_ - start_at_ > 30000) load_start();  // carte « Commencer »
+    if (!notices_at_ || now_ - notices_at_ > 30000) load_notices();  // E13 : carte « Notifications »
     // Synchro des copies : avancement (toutes les 2 s pendant qu'elle tourne), état par PS5 jumelée (toutes les 60 s).
     const bool sync_running = sync_copies_status_["state"].as_string() == "running";
     if (!sync_copies_at_ || now_ - sync_copies_at_ > (sync_running ? 2000u : 20000u)) {
@@ -3367,6 +3977,7 @@ void Ui::draw_home(Surface& s) {
     const auto shelves = home_shelves();
     if (home_cols_.size() != shelves.size()) home_cols_.assign(shelves.size(), 0);
     if (hero.empty()) {
+        base_frame(s, base_key(0, Image{}, 0, std::string()), [&] { s.backdrop(); });
         draw_header(s);
         s.text(font_, margin, 300, tr("Votre collection apparaît ici dès le premier relevé."), large, color::muted);
         draw_footer(s, {{-1, tr("L1 / R1  onglets")}});
@@ -3394,20 +4005,25 @@ void Ui::draw_home(Surface& s) {
     {
         const Image big = covers_.get_large(cover_key(*featured));
         const Image img = big.valid() ? big : featured->has_cover ? covers_.get(cover_key(*featured)) : Image{};
-        if (img.valid()) {
-            s.image_soft(img, 820, -160, 1240, 1240, home_zone_ == 0 ? 150 : 90);
+        const unsigned soft = home_zone_ == 0 ? 150 : 90;
+        if (img.valid()) base_frame(s, base_key(1, img, soft, cover_key(*featured)), [&] {
+            s.backdrop();
+            s.image_soft(img, 820, -160, 1240, 1240, soft);
             s.fade(820, 0, 760, 1080, color::bg, true, true);
             s.fade(0, 560, 1920, 520, color::bg, false, false);
             s.rect(0, 0, 820, 1080, color::bg, 0);
             s.fade(0, 0, 1920, 120, rgb(6, 16, 29, 200), false, true);
-        }
+        });
+        else base_frame(s, base_key(0, Image{}, 0, std::string()), [&] { s.backdrop(); });
         // Jaquette nette du carrousel à droite, avec une ombre : de la profondeur.
         const Image hb = covers_.get_large(cover_key(it));
         const Image himg = hb.valid() ? hb : covers_.get(cover_key(it));
-        if (himg.valid() && 170 + dy + 380 > 0) {
+        if (himg.valid() && 170 + dy + 380 > 110) {  // 3.2.60 (vu à la télé) : coupée sous la barre du haut, comme les rangées
+            s.push_clip(0, 110, 1920, 880);
             s.rect(1400 + 10, 170 + 16 + dy, 380, 380, rgb(0, 0, 0, 110), 26);
             s.image(himg, 1400, 170 + dy, 380, 380, 24);
             s.outline(1400, 170 + dy, 380, 380, rgb(255, 255, 255, 40), 24, 2);
+            s.pop_clip();
         }
     }
     s.push_clip(0, 110, 1920, 880);
@@ -3582,7 +4198,7 @@ void Ui::draw_home(Surface& s) {
     draw_header(s);
     if (sheet_) {}  // la fiche dessine ses propres aides
     else if (home_zone_ == 0)  // ✕ : le même texte que le bouton du bandeau
-        draw_footer(s, {{0, hero_btn_.empty() ? tr("Ouvrir la fiche") : hero_btn_.c_str()}, {3, tr("Rechercher")}, {-1, tr("Gauche / droite : défiler")}, {-1, tr("Bas : vos rangées")}});
+        draw_footer(s, {{0, hero_btn_.empty() ? tr("Ouvrir la fiche") : hero_btn_.c_str()}, {3, tr("Rechercher")}, {-1, tr("Options : actions")}, {-1, tr("Bas : vos rangées")}});  // E10
     else {  // ✕ dit ce qu'il fait sur CETTE rangée ; Options seulement là où il agit
         const int r = home_zone_ - 1;
         const bool ok = r >= 0 && r < static_cast<int>(shelves.size());
@@ -3595,7 +4211,7 @@ void Ui::draw_home(Surface& s) {
             todo_sync = c >= 0 && c < static_cast<int>(cards.size()) && cards[static_cast<std::size_t>(c)].action >= 100;
         }
         draw_footer(s, {{0, todo ? tr("Faire") : bk ? tr("Détails") : peer ? tr("Fiche et actions") : gl ? tr("Installer…") : tr("Ouvrir la fiche")},
-                        {-1, todo_sync ? tr("Options : pas maintenant…") : todo || bk || gl ? "" : tr("Options : actions")}, {-1, tr("Haut / bas : rangées")}, {3, tr("Rechercher")}, {1, tr("À la une")}});
+                        {-1, todo_sync ? tr("Options : pas maintenant…") : todo || bk || gl ? "" : tr("Options : actions")}, {3, tr("Rechercher")}, {1, tr("À la une")}});
     }
 }
 
@@ -3624,16 +4240,18 @@ void Ui::draw_library(Surface& s) {
         const auto& sh = shelves[static_cast<std::size_t>(lib_row_)];
         focus_item = sh.items[static_cast<std::size_t>(std::min(lib_cols_[static_cast<std::size_t>(lib_row_)], static_cast<int>(sh.items.size()) - 1))];
     }
-    if (focus_item) {
-        const Image big = focus_item->has_cover ? covers_.get_large(cover_key(*focus_item)) : Image{};
-        const Image img = big.valid() ? big : focus_item->has_cover ? covers_.get(cover_key(*focus_item)) : Image{};
-        if (img.valid()) {
+    {
+        const Image big = focus_item && focus_item->has_cover ? covers_.get_large(cover_key(*focus_item)) : Image{};
+        const Image img = big.valid() ? big : focus_item && focus_item->has_cover ? covers_.get(cover_key(*focus_item)) : Image{};
+        if (img.valid()) base_frame(s, base_key(2, img, 130, cover_key(*focus_item)), [&] {
+            s.backdrop();
             s.image_soft(img, 760, -300, 1300, 1300, 130);
             s.fade(760, 0, 700, 560, color::bg, true, true);
             s.fade(0, 170, 1920, 330, color::bg, false, false);
             s.rect(0, 500, 1920, 580, color::bg, 0);
             s.fade(0, 0, 1920, 110, rgb(6, 16, 29, 190), false, true);
-        }
+        });
+        else base_frame(s, base_key(0, Image{}, 0, std::string()), [&] { s.backdrop(); });
     }
     draw_header(s);
     const int sw = s.text(font_, margin, 150, sub, small, color::accent);
@@ -3783,8 +4401,8 @@ void Ui::draw_library(Surface& s) {
     if (!lib_marks_.empty() && !sheet_) draw_checked(s, static_cast<int>(lib_marks_.size()));
     const std::string next_kind = trf("Voir : %s", chips[(kind_ + 1) % kind_count].c_str());
     if (!sheet_ && !rsheet_ && lib_zone_ == 0) draw_footer(s, {{0, tr("Choisir ce filtre")}, {-1, tr("Gauche / droite : filtres")}, {2, next_kind.c_str()}, {-1, tr("Bas : la liste")}});
-    else if (!sheet_ && !rsheet_ && !lib_peer_.empty()) draw_footer(s, {{0, tr("Fiche et actions")}, {-1, tr("L2 : cocher")}, {-1, tr("Options : actions")}, {2, next_kind.c_str()}, {3, tr("Rechercher")}, {-1, tr("R2 : page suivante")}, {1, lib_marks_.empty() ? tr("Retour") : tr("Tout décocher")}});
-    else if (!sheet_ && !rsheet_) draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L2 : cocher")}, {-1, tr("Options : actions")}, {2, next_kind.c_str()}, {3, tr("Rechercher")}, {-1, tr("R2 : page suivante")}, {1, lib_marks_.empty() ? tr("Retour") : tr("Tout décocher")}});
+    else if (!sheet_ && !rsheet_ && !lib_peer_.empty()) draw_footer(s, {{0, tr("Fiche et actions")}, {-1, tr("L2 : cocher")}, {-1, tr("Options : actions")}, {2, next_kind.c_str()}, {1, lib_marks_.empty() ? tr("Retour") : tr("Tout décocher")}});
+    else if (!sheet_ && !rsheet_) draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L2 : cocher")}, {-1, tr("Options : actions")}, {2, next_kind.c_str()}, {1, lib_marks_.empty() ? tr("Retour") : tr("Tout décocher")}});
 }
 
 void Ui::draw_sheet(Surface& s) {
@@ -3858,7 +4476,7 @@ void Ui::draw_sheet(Surface& s) {
         else if (g["mounted"].as_bool()) chips.push_back(tr("Monté"));
     } else {
         for (const auto& p : snap_->places) if (p.id == it->place) chips.push_back(p.label);
-        if (!it->image_type.empty()) chips.push_back(it->image_type);
+        if (!it->image_type.empty()) chips.push_back(tr(it->image_type.c_str()));
     }
     for (const auto& a : it->apps) chips.push_back(a);
     if (it->via.is_object()) {  // Orbit / BlackBox : d'où il vient, et s'il est déjà sauvegardé
@@ -4043,7 +4661,7 @@ void Ui::draw_destinations(Surface& s) {
         const std::string service = share ? r["config"]["host"].as_string() : r["config"]["service"].as_string();
         card(sw ? dev_switch : s3 ? cloud_dev(r["type"].as_string(), service) : dev_nas, false);  // nuage : logo du service ; FTP = un NAS (boîtier)
         const int tx = x + 200, tw = cw - 220;
-        const char* tag = share ? tr("Partage") : sw ? "Switch" : drive ? (r["type"].as_string() == "gdrive" ? "Drive" : r["type"].as_string() == "dropbox" ? "Dropbox" : "OneDrive") : r["type"].as_string() == "mega" ? "MEGA" : s3 ? (service == "b2" ? "B2" : "S3") : r["type"].as_string() == "webdav" ? "WebDAV" : "FTP";
+        const char* tag = share ? tr("Partage") : sw ? "Switch" : drive ? (r["type"].as_string() == "gdrive" ? "Drive" : r["type"].as_string() == "dropbox" ? "Dropbox" : "OneDrive") : r["type"].as_string() == "mega" ? "MEGA" : s3 ? (service == "b2" ? "B2" : "S3") : r["type"].as_string() == "webdav" ? "WebDAV" : r["type"].as_string() == "sftp" ? "SFTP" : r["type"].as_string() == "nfs" ? "NFS" : "FTP";
         card_title(s, tx, y, r["name"].as_string(), cw - 20 - Surface::measure(tag, small) - 16 - (tx - x));  // le nom s'arrête avant l'étiquette
         s.text(font_, x + cw - 20 - Surface::measure(tag, small), y + 30, tag, small, sw ? rgb(255, 120, 120) : share ? rgb(180, 140, 255) : color::accent);
         if (share) {  // service, lecture seule, temps restant
@@ -4059,7 +4677,9 @@ void Ui::draw_destinations(Surface& s) {
         const std::string where = drive ? r["config"]["bucket"].as_string() : !s3 ? r["config"]["host"].as_string() + ":" + std::to_string(r["config"]["port"].as_int())
             : (service == "b2" ? std::string("Backblaze B2") : service == "other" ? r["config"]["host"].as_string() : std::string("Amazon S3")) +
               (r["config"]["region"].as_string().empty() ? std::string() : " · " + r["config"]["region"].as_string()) + " · " + r["config"]["bucket"].as_string();
-        s.text(font_, tx, y + 66, where, small, color::muted, tw);
+        std::int64_t accesses = 0;  // 3.2.65 : un même dossier par plusieurs accès : « un NAS, 3 accès », compté une fois
+        for (const auto& p : snap_->places) if (p.id == r["id"].as_string()) accesses = p.accesses;
+        s.text(font_, tx, y + 66, accesses > 1 ? where + " · " + trf("un NAS, %d accès", static_cast<int>(accesses)) : where, small, color::muted, tw);
         if (sw) s.text(font_, tx, y + 110, tr("Options : ses parties, synchroniser"), small, color::text, tw);
         else {  // à quoi il sert : étiquettes allumées (vert) ou éteintes (grises)
             const std::string use = r["use"].as_string();
@@ -4229,7 +4849,7 @@ void Ui::draw_destinations(Surface& s) {
     }
     s.pop_clip();
     if (dest_zone_ == 0) draw_footer(s, {{0, tr("Disque par défaut / Réglages")}, {-1, tr("Options : actions")}, {3, tr("Parcourir")}, {-1, tr("Bas : ajouter un appareil")}});
-    else draw_footer(s, {{0, tr("Ajouter")}, {-1, tr("Gauche / droite")}, {-1, tr("Haut : vos appareils")}});
+    else draw_footer(s, {{0, tr("Ajouter")}, {-1, tr("Haut : vos appareils")}});
 }
 
 // ---- Destinations : choisir, régler, ajouter ----
@@ -4371,8 +4991,42 @@ void Ui::input_destinations(std::uint32_t k) {
 }
 
 // « Ajouter un service » : un seul choix pour tous les appareils (Appareils, et la bulle + Ajouter de Transferts).
+// Ajout guidé : les NAS et ordinateurs du réseau (mDNS, SSDP) ; choisir l'un d'eux ouvre le formulaire déjà rempli.
+void Ui::open_discover() {
+    toast(tr("Recherche sur le réseau…"));
+    model_.command("GET", "/api/v2/remotes/discover", "", [this](const std::string& e, const std::string& body) {
+        Json list;
+        if (!e.empty() || !Json::parse(body, list) || !list.is_array()) { post_toast(e.empty() ? std::string(tr("réponse illisible")) : e); return; }
+        post_ui([this, list] {
+            static const char* order[] = {"smb", "sftp", "nfs", "webdav", "ftp"};
+            static const char* label[] = {"SMB", "SFTP", "NFS", "WebDAV", "FTP"};
+            std::vector<std::pair<std::string, std::function<void()>>> items;
+            for (const auto& d : list.items()) {
+                for (int i = 0; i < 5; ++i)
+                    for (const auto& s : d["services"].items()) {
+                        if (s["type"].as_string() != order[i]) continue;
+                        const std::string name = d["name"].as_string(), host = d["host"].as_string(), type = order[i];
+                        const std::string port = s["port"].as_int() > 0 ? std::to_string(s["port"].as_int()) : std::string();
+                        const std::string model = d["model"].as_string();
+                        items.push_back({name + "  ·  " + label[i] + (model.empty() ? std::string() : "  ·  " + model), [this, name, host, type, port] {
+                            open_editor("", type);
+                            ed_fields_[0].second = name;
+                            ed_fields_[1].second = host;
+                            if (!port.empty()) ed_fields_[2].second = port;
+                        }});
+                    }
+            }
+            if (items.empty()) { toast(tr("Aucun NAS trouvé sur le réseau : ajoutez-le à la main avec son adresse.")); return; }
+            items.push_back({tr("Annuler"), [] {}});
+            open_actions(tr("Trouvés sur le réseau"), items);
+            popup_note_ = tr("Choisissez un appareil et sa façon d'y accéder : le formulaire s'ouvre déjà rempli.");
+        });
+    });
+}
+
 void Ui::open_add_service() {
     open_actions(tr("Ajouter un service"), {
+        {tr("Trouvés sur le réseau…"), [this] { open_discover(); }},
         {tr("Une autre PS5"), [this] { add_device(0); }},
         {tr("PS5 à distance (par Internet)"), [this] { add_device(1); }},
         {tr("Disque USB"), [this] { add_device(2); }},
@@ -4726,7 +5380,12 @@ void Ui::open_other_ps5() {
     for (const auto& p : link_peers_.items()) {
         const std::string inst = p["instance"].as_string(), host = p["host"].as_string();
         const std::string name = p["name"].as_string().empty() ? host : p["name"].as_string();
-        if (p["paired"].as_bool()) {  // une ligne par console jumelée ; ses actions dans un sous-menu
+        if (p.has("replaces")) {  // même console revenue avec une nouvelle identité (remise à zéro) : rejumeler une fois
+            acts.push_back({trf("Rejumeler %s (remise à zéro)…", name.c_str()), [this, host, name] { link_pair(host, name); }});
+        } else if (p.has("replaced_by")) {  // son ancienne fiche : partira toute seule après le nouveau jumelage
+            const Json pc = p;
+            acts.push_back({trf("%s — ancienne fiche (remise à zéro)", name.c_str()), [this, pc] { open_peer(pc); }});
+        } else if (p["paired"].as_bool()) {  // une ligne par console jumelée ; ses actions dans un sous-menu
             const bool online = p["online"].as_bool();
             const Json pc = p;
             acts.push_back({trf(online ? "%s — jumelée ✓, en ligne" : "%s — jumelée ✓, hors ligne", name.c_str()), [this, pc] { open_peer(pc); }});
@@ -4813,6 +5472,21 @@ void Ui::open_remote_menu(const Json& w) {
     acts.push_back({on ? trf("Liaison par Internet : activée (port %s)", port.c_str()) : std::string(tr("Liaison par Internet : désactivée")),
                     [set, on] { set(std::string("{\"wan_enabled\":") + (on ? "false" : "true") + "}", on ? tr("Liaison par Internet désactivée") : tr("Liaison par Internet activée")); }});
     if (on && !w["error"].as_string().empty()) acts.push_back({w["error"].as_string(), [] {}});
+    {   // C29a : la box. Ouverte toute seule (UPnP / NAT-PMP), ou ce qui bloque et quoi faire ; ✕ = réessayer.
+        const Json& b = w["box"];
+        const std::string v = b["verdict"].as_string();
+        std::string line;
+        if (v == "open") line = trf("Box « %s » : port ouvert tout seul, rien à régler.", b["box"].as_string().c_str());
+        else if (v == "double_nat") line = tr("Une autre box est devant la vôtre : ouvrez le port sur la première, ou mettez votre box en mode bridge.");
+        else if (v == "cgnat") line = tr("Votre opérateur partage votre adresse : personne ne peut entrer chez vous. L'autre PS5 doit être joignable, ou passez par Tailscale.");
+        else if (v == "refused") line = trf("La box refuse d'ouvrir le port (%s) : activez UPnP sur la box, ou redirigez le port à la main.", tr(b["error"].as_string().c_str()));
+        else if (v == "no_box") line = tr("Aucune box n'a répondu (UPnP coupé ?) : activez-le sur la box, ou redirigez le port à la main.");
+        if (on && !line.empty()) acts.push_back({line, [this] { model_.command("POST", "/api/v2/wan/box/retry", "{}"); post_toast(tr("Nouvel essai avec la box…")); }});
+        if (on && b["ipv6"].as_bool()) acts.push_back({tr("IPv6 : cette PS5 a aussi une adresse publique."), [] {}});
+        const bool upnp = w["upnp"].as_bool(true);
+        if (on) acts.push_back({upnp ? tr("Ouvrir le port sur la box tout seul : oui") : tr("Ouvrir le port sur la box tout seul : non"),
+                                [set, upnp] { set(std::string("{\"wan_upnp\":") + (upnp ? "false" : "true") + "}", tr("Réglage enregistré")); }});
+    }
     acts.push_back({tr("Créer une invitation…"), [this] {
         model_.command("POST", "/api/v2/wan/invite", "{}", [this](const std::string& e, const std::string& body) {
             Json j;
@@ -4963,7 +5637,7 @@ void Ui::open_editor(const std::string& id, const std::string& type) {
             user = r["config"]["user"].as_string();
             root = r["config"]["root"].as_string();
             if (r["config"]["layout"].as_string() == "platform") layout = "platform";
-            if (r["type"].as_string() == "smb" || r["type"].as_string() == "webdav") ed_type_ = r["type"].as_string();
+            if (r["type"].as_string() == "smb" || r["type"].as_string() == "webdav" || r["type"].as_string() == "sftp" || r["type"].as_string() == "nfs") ed_type_ = r["type"].as_string();
             if (r["config"]["proto"].as_string() == "smb") proto = "smb";
             if (r["type"].as_string() == "gdrive" || r["type"].as_string() == "onedrive" || r["type"].as_string() == "dropbox") { ed_type_ = r["type"].as_string(); bucket = r["config"]["bucket"].as_string(); }
             if (r["type"].as_string() == "mega") ed_type_ = "mega";
@@ -5020,7 +5694,7 @@ void Ui::open_editor(const std::string& id, const std::string& type) {
     if (!sw) ed_fields_.push_back({N_("Rangement"), layout == "platform" ? N_("Par plateforme (PS5 backup…)") : N_("Dossier PBC Backup")});
     // Protocole du NAS : FTP (FTPS si proposé), SMB (partages Windows / Synology / QNAP) ou WebDAV (https) — Croix : suivant.
     // Switch : FTP (ftpd, sphaira) ou SMB (serveur SMB sur la Switch, ou dossier JKSV partagé ailleurs).
-    ed_fields_.push_back({N_("Protocole"), (sw ? proto == "smb" : ed_type_ == "smb") ? "SMB" : ed_type_ == "webdav" ? "WebDAV" : "FTP"});
+    ed_fields_.push_back({N_("Protocole"), (sw ? proto == "smb" : ed_type_ == "smb") ? "SMB" : ed_type_ == "webdav" ? "WebDAV" : ed_type_ == "sftp" ? "SFTP" : ed_type_ == "nfs" ? "NFS" : "FTP"});
     // À quoi sert ce NAS : Sauvegardes, Synchro ou les deux (une autre entrée du même NAS peut servir à autre chose).
     if (!sw) ed_fields_.push_back({N_("Utilisé pour"), use == "backups" ? N_("Sauvegardes seulement") : use == "sync" ? N_("Synchro seulement") : N_("Sauvegardes et Synchro")});
 }
@@ -5164,7 +5838,7 @@ void Ui::draw_cloud_link(Surface& s) {
     }
     const bool g = cl_provider_ == "gdrive", dbx = cl_provider_ == "dropbox";
     const char* name = g ? "Google Drive" : dbx ? "Dropbox" : "OneDrive";
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 170));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1240, h = 640, x = (1920 - w) / 2, y = 170;
     window_frame(s, x, y, w, h + 64, 148);
     help_in(x, y, w, h + 64);  // l'aide de la fenêtre, en bas dans le cadre
@@ -5212,7 +5886,6 @@ void Ui::draw_cloud_link(Surface& s) {
         else { spinner(s, tx + 16, sy + 18, 14); s.text(font_, tx + 44, sy, tr("En attente de votre accord…"), body, color::accent, tw - 44); }
     }
     s.text(font_, x + 50, y + h - 56, tr("L'appli n'aura accès qu'à son propre dossier, jamais à vos autres fichiers."), small, color::muted, w - 100);
-    s.rect(0, 996, 1920, 84, color::bg, 0);
     draw_footer(s, {{2, tr("Nouveau code")}, {1, tr("Annuler")}});
 }
 
@@ -5265,13 +5938,16 @@ void Ui::input_editor(std::uint32_t k) {
     if (ed_row_ < fields && ed_fields_[static_cast<std::size_t>(ed_row_)].first == "Protocole") {  // FTP → SMB → WebDAV (le port suit)
         auto& v = ed_fields_[static_cast<std::size_t>(ed_row_)].second;
         const bool sw = ed_type_ == "switch";  // une Switch reste une Switch : FTP ↔ SMB seulement
-        const std::string next = v == "FTP" ? "SMB" : v == "SMB" && !sw ? "WebDAV" : "FTP";
-        auto port_of = [sw](const std::string& p) { return p == "SMB" ? "445" : p == "WebDAV" ? "5006" : sw ? "5000" : "21"; };
+        // NAS : FTP → SMB → WebDAV → SFTP → NFS → FTP ; Switch : FTP ↔ SMB.
+        const std::string next = v == "FTP" ? "SMB" : sw ? "FTP" : v == "SMB" ? "WebDAV" : v == "WebDAV" ? "SFTP" : v == "SFTP" ? "NFS" : "FTP";
+        auto port_of = [sw](const std::string& p) { return p == "SMB" ? "445" : p == "WebDAV" ? "5006" : p == "SFTP" ? "22" : p == "NFS" ? "2049" : sw ? "5000" : "21"; };
         if (ed_fields_[2].second == port_of(v)) ed_fields_[2].second = port_of(next);
         v = next;
-        if (!sw) ed_type_ = next == "SMB" ? "smb" : next == "WebDAV" ? "webdav" : "ftp";
+        if (!sw) ed_type_ = next == "SMB" ? "smb" : next == "WebDAV" ? "webdav" : next == "SFTP" ? "sftp" : next == "NFS" ? "nfs" : "ftp";
         if (next == "SMB") toast(tr("SMB : le premier dossier est le partage (ex. /Partage/Sauvegardes)."));
         if (next == "WebDAV") toast(tr("WebDAV : activez « WebDAV Server » sur le NAS (Synology : port 5006 en https)."));
+        if (next == "SFTP") toast(tr("SFTP : activez SSH / SFTP sur le NAS. Mot de passe, ou clé privée collée à la place."));
+        if (next == "NFS") toast(tr("NFS : pas de mot de passe ; autorisez l'adresse de la PS5 dans les règles NFS du NAS. Dossier : chemin complet (ex. /volume1/Jeux)."));
         return;
     }
     if (ed_row_ < fields && ed_fields_[static_cast<std::size_t>(ed_row_)].first == "Utilisé pour") {  // les deux → Sauvegardes → Synchro
@@ -5416,7 +6092,7 @@ void Ui::draw_editor(Surface& s) {
         if (static_cast<int>(remotes_all_.size()) > ed_count0_) { ed_open_ = false; ed_count0_ = -1; toast(tr("Appareil enregistré depuis le téléphone")); return; }
         if (now_ - switches_loaded_ > 3000) load_remotes();
     }
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 170));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1000, h = 690 + std::max(0, static_cast<int>(ed_fields_.size()) - 6) * 66, x = (1920 - w) / 2, y = std::max(40, 150 - std::max(0, static_cast<int>(ed_fields_.size()) - 7) * 50);  // une ligne de plus par champ (Rangement, Protocole)
     window_frame(s, x, y, w, h + 64, 144);
     help_in(x, y, w, h + 64);  // l'aide de la fenêtre, en bas dans le cadre
@@ -5424,7 +6100,7 @@ void Ui::draw_editor(Surface& s) {
     const int dev = sw ? dev_switch : s3 || drive ? cloud_dev(ed_type_, ed_service_) : dev_nas;
     if (devices_[dev].valid()) s.image(devices_[dev], x + 36, y + 26, 96, 96);
     const std::string s3_title = share ? std::string(tr("Ajouter un lien de partage")) : ed_type_ == "mega" ? std::string(tr("Ajouter un compte MEGA")) : trf("Ajouter un stockage %s", ed_service_ == "other" ? "S3" : s3_service(ed_service_).name);
-    s.text(font_, x + 150, y + 36, drive ? (ed_type_ == "gdrive" ? "Google Drive" : ed_type_ == "dropbox" ? "Dropbox" : "OneDrive") : ed_id_.empty() ? (sw ? tr("Ajouter une Switch") : s3 ? s3_title.c_str() : ed_type_ == "smb" ? tr("Ajouter un partage SMB") : ed_type_ == "webdav" ? tr("Ajouter un NAS en WebDAV") : tr("Ajouter un serveur FTP")) : tr("Régler l'appareil"), large, color::text);
+    s.text(font_, x + 150, y + 36, drive ? (ed_type_ == "gdrive" ? "Google Drive" : ed_type_ == "dropbox" ? "Dropbox" : "OneDrive") : ed_id_.empty() ? (sw ? tr("Ajouter une Switch") : s3 ? s3_title.c_str() : ed_type_ == "smb" ? tr("Ajouter un partage SMB") : ed_type_ == "webdav" ? tr("Ajouter un NAS en WebDAV") : ed_type_ == "sftp" ? tr("Ajouter un NAS en SFTP") : ed_type_ == "nfs" ? tr("Ajouter un NAS en NFS") : tr("Ajouter un serveur FTP")) : tr("Régler l'appareil"), large, color::text);
     if (s3 || drive) {  // deux lignes : la mise en garde reste lisible en entier
         int ly = y + 78;
         for (const auto& line : wrap(share ? tr("Lecture seule : rien n'y est jamais écrit. Transferts, Fichiers et Sauvegardes s'en servent comme d'un disque.")
@@ -5488,8 +6164,7 @@ void Ui::draw_editor(Surface& s) {
     }
     if (ed_busy_) { spinner(s, x + 56, y + h - 40, 16); s.text(font_, x + 86, y + h - 52, tr("Connexion à l'appareil…"), body, color::accent, w - 120); }
     else s.text(font_, x + 36, y + h - 50, tr("Enregistrer teste d'abord la connexion : rien n'est gardé si elle échoue."), small, color::muted, w - 72);
-    s.rect(0, 996, 1920, 84, color::bg, 0);
-    draw_footer(s, {{0, tr("Modifier / valider")}, {-1, tr("Haut / bas")}, {1, tr("Fermer sans enregistrer")}});
+    draw_footer(s, {{0, tr("Modifier / valider")}, {1, tr("Fermer sans enregistrer")}});
 }
 
 // ---- Réglages d'un émulateur ----
@@ -5541,7 +6216,7 @@ void Ui::input_emulator(std::uint32_t k) {
 }
 
 void Ui::draw_emulator(Surface& s) {
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 170));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1160, x = (1920 - w) / 2, y = 130, roms = static_cast<int>(em_roms_.size());
     const int h = std::min(830, 124 + (roms + 3) * 62 + 110);
     window_frame(s, x, y, w, h + 64, 116);
@@ -5570,9 +6245,8 @@ void Ui::draw_emulator(Surface& s) {
         s.text(font_, ax + 22, yy + 25, acts[a], body, on ? color::bg : color::text);
         ax += aw + 14;
     }
-    s.rect(0, 996, 1920, 84, color::bg, 0);
     if (em_row_ < roms) draw_footer(s, {{0, tr("Changer le dossier")}, {2, tr("Retirer")}, {1, tr("Fermer sans enregistrer")}});
-    else draw_footer(s, {{0, tr("Choisir / valider")}, {-1, tr("Haut / bas")}, {1, tr("Fermer sans enregistrer")}});
+    else draw_footer(s, {{0, tr("Choisir / valider")}, {1, tr("Fermer sans enregistrer")}});
 }
 
 // ---- Explorateur de dossiers ----
@@ -5675,7 +6349,7 @@ void Ui::draw_browser(Surface& s) {
             browse_to(sl == 0 || sl == std::string::npos ? "/" : br_path_.substr(0, sl));
         } else br_fallback_ = false;
     }
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 150));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 150));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1100, h = 800, x = (1920 - w) / 2, y = 120;
     window_frame(s, x, y, w, h + 64, 76);
     help_in(x, y, w, h + 64);  // l'aide de la fenêtre, en bas dans le cadre
@@ -5712,7 +6386,6 @@ void Ui::draw_browser(Surface& s) {
         if (on) s.outline(x + 40, yy, w - 80, 52, color::accent, 12, 3);
         s.text(font_, x + 64, yy + 11, std::string("+  ") + tr("Nouveau dossier…"), body, color::accent, w - 300);
     }
-    s.rect(0, 996, 1920, 84, color::bg, 0);
     if (br_view_) draw_footer(s, {{0, tr("Ouvrir le dossier")}, {3, tr("Dossier parent")}, {-1, tr("L2 / R2 : 10 lignes")}, {1, tr("Fermer")}});
     else if (br_any_) draw_footer(s, {{0, tr("Ouvrir / choisir ce fichier")}, {3, tr("Choisir ce dossier")}, {-1, tr("Gauche : dossier parent")}, {1, tr("Fermer")}});
     else if (br_files_) draw_footer(s, {{0, tr("Ouvrir / choisir ce fichier")}, {3, tr("Dossier parent")}, {1, tr("Fermer")}});
@@ -5735,9 +6408,9 @@ void Ui::spinner(Surface& s, int cx, int cy, int r) {
 namespace {
 // Avec un point : « Jeu » seul est déjà « Jeu » (un jeu), une autre traduction.
 const char* const weekday_short[7] = {N_("Lun."), N_("Mar."), N_("Mer."), N_("Jeu."), N_("Ven."), N_("Sam."), N_("Dim.")};
-constexpr int rule_count = 5;
-const char* const rule_keys[rule_count] = {"", "ps5_saves", "all_games", "roms", "apps"};
-const char* const rule_names[rule_count] = {N_("Jeux choisis"), N_("Toutes mes sauvegardes PS5"), N_("Tous mes jeux"), N_("Toutes mes ROM"), N_("Toutes mes applications")};
+constexpr int rule_count = 6;
+const char* const rule_keys[rule_count] = {"", "ps5_saves", "all_games", "roms", "apps", "full"};
+const char* const rule_names[rule_count] = {N_("Jeux choisis"), N_("Toutes mes sauvegardes PS5"), N_("Tous mes jeux"), N_("Toutes mes ROM"), N_("Toutes mes applications"), N_("Sauvegarde complète de cette PS5")};
 bool has_item(const Json& plan, const std::string& key) {
     for (const auto& k : plan["items"].items()) if (k.as_string() == key) return true;
     return false;
@@ -5782,7 +6455,7 @@ void Ui::input_item_plans(std::uint32_t k) {
 }
 
 void Ui::draw_item_plans(Surface& s) {
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 170));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int n = static_cast<int>(plans_.size()) + 1, w = 1000, h = std::min(800, 190 + n * 70), x = (1920 - w) / 2, y = (1080 - h - 64) / 2;
     window_frame(s, x, y, w, h + 64, 112);
     help_in(x, y, w, h + 64);  // l'aide de la fenêtre, en bas dans le cadre
@@ -5804,8 +6477,7 @@ void Ui::draw_item_plans(Surface& s) {
         } else s.text(font_, x + 60, yy + 14, tr("+ Nouveau plan avec ce jeu"), body, color::accent);
         yy += 66;
     }
-    s.rect(0, 996, 1920, 84, color::bg, 0);
-    draw_footer(s, {{0, tr("Cocher / créer")}, {-1, tr("Haut / bas")}, {1, tr("Fermer")}});
+    draw_footer(s, {{0, tr("Cocher / créer")}, {1, tr("Fermer")}});
 }
 
 void Ui::open_plan_editor(Json plan) {
@@ -5815,8 +6487,9 @@ void Ui::open_plan_editor(Json plan) {
 }
 
 void Ui::input_plan_editor(std::uint32_t k) {
-    // Lignes : 0 nom, 1 quand, 2 jours, 3 heure, 4 contenu, 5 quoi, 6 destination, 7 versions, 8 actif, 9 actions
-    constexpr int rows = 10;
+    // Lignes : 0 nom, 1 quand, 2 jours, 3 heure, 4 contenu, 5 quoi, 6 destination, 7 versions, 8 actif,
+    // 9 après chaque partie (B25), 10 actions
+    constexpr int rows = 11;
     if (k & key::up) pe_row_ = std::max(0, pe_row_ - 1);
     if (k & key::down) pe_row_ = std::min(rows - 1, pe_row_ + 1);
     if (k & key::circle) { pe_open_ = false; return; }
@@ -5882,6 +6555,9 @@ void Ui::input_plan_editor(std::uint32_t k) {
         case 8:
             if (dir || (k & key::cross)) pe_.set("enabled", !pe_["enabled"].as_bool(true));
             break;
+        case 9:  // B25 : aussi la partie d'un jeu, 1 min après sa fermeture
+            if ((dir || (k & key::cross)) && pe_["rule"].as_string() != "full") pe_.set("after_game", !pe_["after_game"].as_bool(false));
+            break;
         default: {
             const int actions = pe_["id"].as_string().empty() ? 1 : 3;
             if (dir) pe_action_ = std::max(0, std::min(actions - 1, pe_action_ + dir));
@@ -5904,7 +6580,7 @@ void Ui::input_plan_editor(std::uint32_t k) {
 }
 
 void Ui::draw_plan_editor(Surface& s) {
-    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    app::win::veil(s, color::bg, rgb(2, 8, 20, 170));  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1160, h = 860, x = (1920 - w) / 2, y = 110;
     window_frame(s, x, y, w, h + 64);
     help_in(x, y, w, h + 64);  // l'aide de la fenêtre, en bas dans le cadre
@@ -5921,13 +6597,15 @@ void Ui::draw_plan_editor(Surface& s) {
     std::string dest = tr("Par défaut");
     for (const auto& p : snap_->places) if (p.id == pe_["place"].as_string()) dest = p.label;
     const int keep = static_cast<int>(pe_["keep"].as_int(5));
-    const std::string vals[9] = {pe_["name"].as_string(), timing == "daily" ? tr("Chaque jour") : timing == "weekly" ? tr("Chaque semaine") : tr("À la demande"), "", hour, rule, what, dest,
-                                 keep ? trf("%d versions gardées", keep) : std::string(tr("Toutes")), pe_["enabled"].as_bool(true) ? tr("Oui") : tr("En pause")};
-    const char* labels[9] = {tr("Nom"), tr("Quand"), tr("Jours"), tr("Heure"), tr("Contenu"), tr("Sauvegarder"), tr("Destination"), tr("Versions"), tr("Actif")};
+    const bool full_plan = pe_["rule"].as_string() == "full";
+    const std::string vals[10] = {pe_["name"].as_string(), timing == "daily" ? tr("Chaque jour") : timing == "weekly" ? tr("Chaque semaine") : tr("À la demande"), "", hour, rule, what, dest,
+                                 keep ? trf("%d versions gardées", keep) : std::string(tr("Toutes")), pe_["enabled"].as_bool(true) ? tr("Oui") : tr("En pause"),
+                                  full_plan ? tr("Non (sauvegarde complète)") : pe_["after_game"].as_bool(false) ? tr("Oui : la partie, 1 min après la fermeture du jeu") : tr("Non")};
+    const char* labels[10] = {tr("Nom"), tr("Quand"), tr("Jours"), tr("Heure"), tr("Contenu"), tr("Sauvegarder"), tr("Destination"), tr("Versions"), tr("Actif"), tr("Après chaque partie")};
     int yy = y + 82;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
         const bool on = pe_row_ == i;
-        const bool dim = (i == 2 && timing != "weekly") || ((i == 2 || i == 3) && timing == "manual");
+        const bool dim = (i == 2 && timing != "weekly") || ((i == 2 || i == 3) && timing == "manual") || (i == 9 && full_plan);
         s.rect(x + 36, yy, w - 72, 58, on ? color::panel2 : rgb(255, 255, 255, 10), 14);
         if (on) s.outline(x + 36, yy, w - 72, 58, color::accent, 14, 3);
         s.text(font_, x + 60, yy + 14, labels[i], body, dim ? rgb(90, 108, 130) : color::muted);
@@ -5951,13 +6629,12 @@ void Ui::draw_plan_editor(Surface& s) {
     const int actions = pe_["id"].as_string().empty() ? 1 : 3;
     int ax = x + 36;
     for (int a = 0; a < actions; ++a) {
-        const bool on = pe_row_ == 9 && pe_action_ == a;
+        const bool on = pe_row_ == 10 && pe_action_ == a;
         const int aw = Surface::measure(acts[a], body) + 44;
         s.rect(ax, yy + 14, aw, 56, on ? color::text : a == 0 ? rgb(61, 139, 255, 140) : a == 2 ? rgb(255, 123, 123, 60) : rgb(255, 255, 255, 22), 28);
         s.text(font_, ax + 22, yy + 27, acts[a], body, on ? color::bg : color::text);
         ax += aw + 14;
     }
-    s.rect(0, 996, 1920, 84, color::bg, 0);
     if (pe_row_ == 2) draw_footer(s, {{-1, tr("Gauche / droite : jour")}, {0, tr("Cocher le jour")}, {1, tr("Fermer sans enregistrer")}});
     else draw_footer(s, {{-1, tr("Gauche / droite : changer")}, {0, tr("Valider")}, {1, tr("Fermer sans enregistrer")}});
 }
@@ -5999,7 +6676,7 @@ std::vector<std::size_t> Ui::pt_rows() const {
         const Json& e = ents[i];
         if (e["account"].as_string() != acc) continue;
         const std::string st = e["status"].as_string();
-        const bool keep = pt_view_ == 0 || (pt_view_ == 1 && (st == "console_newer" || st == "not_backed_up")) || (pt_view_ == 2 && st == "backup_newer") ||
+        const bool keep = pt_view_ == 0 || (pt_view_ == 1 && to_save(e)) || (pt_view_ == 2 && st == "backup_newer") ||
                           (pt_view_ == 3 && st == "not_backed_up");
         if (keep) rows.push_back(i);
     }
@@ -6035,9 +6712,9 @@ void Ui::draw_parties(Surface& s) {
             name = a["name"].as_string();
             sub = a["platform"].as_string() + " · " + (a["on_console"].as_bool() ? tr("cette console") : tr("autre console"));
             dev = a["on_console"].as_bool() || a["platform"].as_string() == "PS5" ? dev_internal : dev_consoles;  // un compte PS5, ici ou ailleurs : la PS5
-            int todo = 0;
-            for (const auto& e : overview_["entries"].items())
-                if (e["account"].as_string() == a["key"].as_string() && (e["status"].as_string() == "console_newer" || e["status"].as_string() == "not_backed_up")) ++todo;
+            int todo = 0;  // 3.2.64 : le nombre du moteur, le même que la liste « À sauvegarder »
+            if (a.has("to_save")) todo = static_cast<int>(a["to_save"].as_int());
+            else for (const auto& e : overview_["entries"].items()) if (e["account"].as_string() == a["key"].as_string() && to_save(e)) ++todo;
             state = todo ? trf("%d jeu(x) à sauvegarder", todo) : std::string(tr("À jour"));
             tone = todo ? color::warn : color::ok;
         } else if (i < accounts + switches) {
@@ -6178,7 +6855,7 @@ void Ui::input_parties(std::uint32_t k) {
         std::vector<std::pair<std::string, std::function<void()>>> acts;
         acts.push_back({targets.size() > 1 ? trf("Sauvegarder maintenant (%d)", static_cast<int>(targets.size())) : std::string(tr("Sauvegarder maintenant")), [this, targets] { save_entries(targets); }});
         if (targets.size() == 1) acts.push_back({tr("Détails"), [this, idx] { const Json& x = overview_["entries"][idx]; open_versions(x["account"].as_string(), x["title_id"].as_string(), x["title"].as_string(), x["item"].as_string()); }});
-        if (targets.size() == 1 && e["console"].is_object() && e["account"].as_string().rfind("ps5:", 0) == 0) {
+        if (targets.size() == 1 && e["console"].is_object() && (e["account"].as_string().rfind("ps5:", 0) == 0 || e["account"].as_string().rfind("ps4:", 0) == 0)) {  // parties PS5 et PS4
             const std::string item = e["item"].as_string(), title = e["title"].as_string(), uid = e["account"].as_string().substr(4);
             acts.push_back({tr("Envoyer la sauvegarde à une PS5…"), [this, item, title, uid] { send_save_to_peer(item, title, uid); }});
         }
@@ -6205,7 +6882,7 @@ void Ui::input_parties(std::uint32_t k) {
         if (e["console"].is_object()) opts.push_back(tr("Sauvegarder maintenant"));
         int versions = 0;
         for (const auto& v : e["backups"].items()) if (v["complete"].as_bool()) ++versions;
-        if (versions && e["account"].as_string().rfind("ps5:", 0) == 0) opts.push_back(trf("Restaurer une version… (%d)", versions));
+        if (versions && (e["account"].as_string().rfind("ps5:", 0) == 0 || e["account"].as_string().rfind("ps4:", 0) == 0)) opts.push_back(trf("Restaurer une version… (%d)", versions));
         opts.push_back(tr("Détails"));  // l'avancée de chaque copie, où elle est, quand
         rs_title_ = e["title"].as_string();
         open_popup(6, rs_title_, opts, 0);
@@ -6302,7 +6979,7 @@ void Ui::open_hold_confirm(std::string title, std::string note, std::function<vo
 }
 
 void Ui::draw_hold_confirm(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     const int w = 1200, x = (1920 - w) / 2;
     std::vector<std::string> lines;  // titre et explication, coupés aux mots
     auto wrap = [&](const std::string& text, FontSize font_size, int width) {
@@ -6341,7 +7018,6 @@ void Ui::draw_hold_confirm(Surface& s) {
     s.rect(x + 24, y + h - 64, w - 48, 2, color::line, 1);
     icon(s, 1, x + 40, y + h - 46, color::muted);
     s.text(font_, x + 76, y + h - 48, tr("Annuler"), small, color::muted);
-    s.rect(0, 990, 1920, 90, color::bg);
 }
 
 const Item* Ui::find_or_stand_in(const std::string& key, const std::string& title, const std::string& title_id, Item& stand_in, const std::string& kind) const {
@@ -6728,7 +7404,7 @@ void Ui::draw_plans(Surface& s) {
     };
     auto rule = [](const Json& p) -> std::string {
         const std::string r = p["rule"].as_string();
-        return r == "ps5_saves" ? tr("Sauvegardes PS5") : r == "roms" ? "ROM" + (p["rule_arg"].as_string().empty() ? std::string() : " " + p["rule_arg"].as_string()) : r == "apps" ? tr("Applications") : r == "all_games" ? tr("Tous les jeux") : tr("Éléments choisis");
+        return r == "ps5_saves" ? tr("Sauvegardes PS5") : r == "roms" ? "ROM" + (p["rule_arg"].as_string().empty() ? std::string() : " " + p["rule_arg"].as_string()) : r == "apps" ? tr("Applications") : r == "all_games" ? tr("Tous les jeux") : r == "full" ? tr("Sauvegarde complète") : tr("Éléments choisis");
     };
     int y = 290;
     const int w = 1920 - 2 * margin;
@@ -6753,7 +7429,8 @@ void Ui::draw_plans(Surface& s) {
         s.text(font_, margin + 104, y + 14, p["name"].as_string(), body, color::text, 900);
         if (!on) s.text(font_, margin + 104 + Surface::measure(p["name"].as_string(), body) + 18, y + 20, tr("en pause"), small, color::warn);
         std::string line = when(p) + "   ·   " + rule(p) + " (" + std::to_string(p["item_count"].as_int()) + ")   ·   " +
-                           (p["keep"].as_int() ? trf("%d versions gardées", static_cast<int>(p["keep"].as_int())) : std::string(tr("toutes les versions")));
+                           (p["keep"].as_int() ? trf("%d versions gardées", static_cast<int>(p["keep"].as_int())) : std::string(tr("toutes les versions")))
+                           + (p["after_game"].as_bool() && p["rule"].as_string() != "full" ? std::string(" · ") + tr("après chaque partie") : std::string());  // B25
         s.text(font_, margin + 104, y + 58, line, small, color::muted, w - 140);
         if (!p["last_result"].as_string().empty()) s.text(font_, margin + 104, y + 84, trf("Dernière fois : %s", p["last_result"].as_string().c_str()), small, color::muted, w - 140);
         y += 128;
@@ -6836,6 +7513,7 @@ void Ui::draw_tasks(Surface& s) {
         else if (ph) detail += " · " + t.phase_text();
         else if (t.state == "running" && t.speed > 0) detail += " · " + size_text(static_cast<std::uint64_t>(t.speed)) + "/s · " + tr("reste") + " " + duration_text(static_cast<double>(t.total - t.done) / t.speed);
         if (!t.error.empty()) detail += " · " + t.error;
+        if (t.state == "running" && t.report["waiting"].as_string() == "folder") detail = tr("en attente : une autre écriture dans ce dossier");  // 3.2.66
         if (t.state == "done" && t.report["mount_deferred"].is_string()) detail += " · " + std::string(tr("apparaît sur l'accueil une fois l'application fermée"));
         if (t.state == "done" && t.report["bytes_per_second"].is_number() && t.report["seconds"].is_number())
             detail += " · " + trf("lecture %s/s", size_text(static_cast<std::uint64_t>(t.report["bytes_per_second"].as_number())).c_str()) +
@@ -6945,6 +7623,15 @@ void Ui::task_details(const Task& t) {
     if (!t.error.empty()) line(std::string(tr("Erreur :")) + " " + t.error);
     const std::string id = t.id;
     std::vector<std::pair<std::string, std::function<void()>>> acts;
+    if (t.type == "backup" && t.state == "done" && t.full_backup) {  // sauvegarde complète : son bilan et son plan de restauration
+        acts.push_back({tr("Voir le bilan"), [this, id] {
+            model_.command("POST", "/api/v2/tasks/" + id + "/backup", "{}", [this](const std::string& e, const std::string& body) {
+                pbc::Json j;
+                if (!e.empty() || !pbc::Json::parse(body, j)) { post_toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+                post_ui([this, j] { fr_show(j["place"].as_string(), j["bundle"].as_string()); });
+            });
+        }});
+    }
     if (t.type == "backup" && t.state == "done") {  // la sauvegarde faite par cette tâche : la voir, la mettre à la corbeille
         acts.push_back({tr("Voir la sauvegarde (Toutes les versions)"), [this, id] {
             model_.command("POST", "/api/v2/tasks/" + id + "/backup", "{}", [this](const std::string& e, const std::string& body) {
@@ -7011,20 +7698,49 @@ void Ui::clear_tasks(int group) {
 
 void Ui::draw_settings(Surface& s) {
     draw_page_head(s, tr("Paramètres"), tr("Langue, thème, mises à jour et le reste."));
-    for (int i = 0; i < section_count; ++i) {
-        const int y = 210 + i * 54;  // quatorze sections : serrées pour tenir au-dessus de l'aide du bas
-        if (i == set_section_) s.rect(margin, y, 420, 50, color::panel2, 25);
-        if (i == set_section_ && set_zone_ == 0) s.outline(margin - 4, y - 4, 428, 58, color::accent, 29, 3);
-        s.text(font_, margin + 24, y + 11, tr(section_names[i]), body, i == set_section_ ? color::text : color::muted, 380);
-    }
+    const int cur_rub = rubric_of(set_section_);
+    const win::Palette& P = window_palette();
+    for (int i = 0; i < static_cast<int>(rubrics().size()); ++i)  // 2/12 : les pastilles de PS5 Center (le même code)
+        win::rubric(s, font_, margin, 206 + i * 64, 420, tr(rubrics()[static_cast<std::size_t>(i)].name), i == cur_rub, i == cur_rub && set_zone_ == 0, P);
     const int x = margin + 480, w = 1920 - margin - x;
-    int y = 210;
+    {   // les sections de la rubrique : pastilles en verre en haut à droite (charte C35), □ pour changer
+        const auto& ss = rubrics()[static_cast<std::size_t>(cur_rub)].secs;
+        if (ss.size() > 1) {
+            int px = 1920 - margin;  // charte C35 : comme Téléchargements, sur la ligne du titre (le □ est rappelé en bas)
+            for (std::size_t i = ss.size(); i-- > 0;) {
+                const std::string t = tr(section_names[ss[i]]);
+                const int pw = Surface::measure(t, body) + 40;
+                px -= pw;
+                pill(s, px, 120, pw, 44, t, ss[i] == set_section_);
+                px -= 12;
+            }
+        }
+    }
+    // 2/12 (propriétaire : « avoir une belle mise en page et se rapprocher de PS5 Center ») : le titre de la rubrique en
+    // petites capitales à la couleur de l'appli, son aide entière dessous ; chaque réglage dans sa carte ; la page défile
+    // pour garder la carte choisie au-dessus de l'aide du bas (rien n'est dessiné dessous).
+    if (set_zone_ == 0) set_scroll_ = 0;
+    int focus_top = 0, focus_bot = 0;
+    s.push_clip(x - 24, 196, w + 48, win::page_bottom - 196);
+    int y = 210 - set_scroll_, top = 210;
+    // 3.2.57 : le premier titre de la section (et son aide) reste en place ; seules les cartes défilent, en dessous.
+    bool headed = false;
     auto heading = [&](const char* h, const char* sub) {
-        s.text(font_, x, y, h, large, color::text);
-        y += 48;
-        if (sub) { y += 4; s.text(font_, x, y, sub, small, color::muted, w); y += 40; }
+        const std::string up = win::upper(h, i18n::current().code == "tr"), help = sub ? std::string(sub) : std::string();
+        if (headed) { y += win::heading(s, font_, x, y, w, up, help, P) + 8; return; }
+        headed = true;
+        s.pop_clip();
+        top = 210 + win::heading(s, font_, x, 210, w, up, help, P) + 8;
+        s.push_clip(x - 24, top - 12, w + 48, win::page_bottom - (top - 12));
+        y = top - set_scroll_;
     };
-    auto card = [&](int height) { s.rect(x, y, w, height, color::panel, 18); s.outline(x, y, w, height, color::line, 18, 2); };
+    auto card = [&](int height) { win::card(s, x, y, w, height, false, P); };
+    auto setting = [&](int r, const std::string& title, const std::string& help, const std::string& value, std::uint32_t vc) {
+        const bool f = set_zone_ == 1 && set_row_ == r;
+        if (f) focus_top = y;
+        win::setting(s, font_, x, y, w, f, P, title, help, value, vc);
+        if (f) focus_bot = y - 14;
+    };
     auto kv = [&](const std::string& k, const std::string& v, int yy) {
         s.text(font_, x + 24, yy, k, body, color::muted);
         s.text(font_, x + w - 24 - std::min(Surface::measure(v, body), w / 2), yy, v, body, color::text, w / 2);
@@ -7033,7 +7749,7 @@ void Ui::draw_settings(Surface& s) {
         case sec_news: {
             if (!news_requested_) {
                 news_requested_ = true;
-                model_.command("GET", "/api/v2/changelog", "", [this](const std::string& e, const std::string& body) {
+                model_.command("GET", "/api/v2/changelog?limit=60", "", [this](const std::string& e, const std::string& body) {  // 3.2.64 : les 60 dernières
                     Json j;
                     if (!e.empty() || !Json::parse(body, j)) { news_requested_ = false; return; }
                     std::vector<ChangelogEntry> list;
@@ -7068,14 +7784,16 @@ void Ui::draw_settings(Surface& s) {
             const std::int64_t pf = n["bt_port_from"].as_int(6891), pt = n["bt_port_to"].as_int(6899);
             std::string where = tr("Interne");
             for (const auto& p : snap_->places) if (p.id == n["dl_place"].as_string()) where = p.type == "internal" ? std::string(tr("Interne")) : p.label;
-            struct Row { const char* k; std::string v; const char* why; bool change; };
+            // 3.2.64 (Appareils › Réseau, propriétaire) : d'abord l'essentiel en bref, puis ce qui reste sur le réseau local (rien
+            // à ouvrir) et ce qui sert depuis Internet (à ouvrir sur la box). Chaque ligne a son numéro (celui des commandes).
+            struct Row { const char* k; std::string v; const char* why; bool change; int id = -1; };
+            const std::vector<Row> local = {
+                {N_("Ports fixes"), "TCP 52370 · 52372 · UDP 52371", N_("page web et liaison entre PS5, PS5 Center, découverte des autres PS5"), false, 0}};
             const std::vector<Row> ports = {
-                {N_("Page web et liaison entre PS5"), "TCP 52370", N_("réseau local · fixe"), false},
-                {N_("Découverte des autres PS5"), "UDP 52371", N_("réseau local · fixe"), false},
-                {N_("PS5 à distance (par Internet)"), trf("TCP %lld", static_cast<long long>(n["wan_port"].as_int(52373))) + (n["wan_enabled"].as_bool() ? "" : std::string(" · ") + tr("désactivée")),
-                 N_("à ouvrir sur la box pour être joint de l'extérieur"), true},
-                {N_("BitTorrent : protocole"), proto, N_("TCP, UDP (uTP) ou les deux"), true},
-                {N_("BitTorrent : ports"), pf == pt ? std::to_string(pf) : std::to_string(pf) + " – " + std::to_string(pt), N_("un port ou une plage : le premier libre est pris ; jamais 52370 à 52373 (ceux de Backup Center)"), true},
+                {N_("PS5 à distance (par Internet)"), trf("TCP %lld", static_cast<long long>(n["wan_port"].as_int(52373))) + " · " + (n["wan_enabled"].as_bool() ? tr("activée") : tr("désactivée")),
+                 N_("à ouvrir sur la box pour être joint de l'extérieur"), true, 2},
+                {N_("BitTorrent : protocole"), proto, N_("TCP, UDP (uTP) ou les deux"), true, 3},
+                {N_("BitTorrent : ports"), pf == pt ? std::to_string(pf) : std::to_string(pf) + " – " + std::to_string(pt), N_("un port ou une plage : le premier libre est pris ; jamais 52370 à 52373 (ceux de Backup Center)"), true, 4},
             };
             const std::vector<Row> bt = {
                 {N_("Accepter les connexions entrantes"), n["bt_accept_in"].as_bool(true) ? std::string(tr("Oui")) : std::string(tr("Non (sortant seulement)")), N_("depuis Internet : ouvrir aussi le port sur la box, ou UPnP ci-dessous"), true},
@@ -7095,9 +7813,8 @@ void Ui::draw_settings(Surface& s) {
                 int row = first_row;
                 for (const Row& r : rows) {
                     const int rh = r.why ? 78 : 52;
-                    const bool on = set_zone_ == 1 && set_row_ == row;
-                    s.rect(bx, by, cw2, rh, on ? color::panel2 : color::panel, 16);
-                    s.outline(bx, by, cw2, rh, on ? color::accent : color::line, 16, on ? 3 : 1);
+                    const bool on = set_zone_ == 1 && set_row_ == (r.id >= 0 ? r.id : row);
+                    win::card(s, bx, by, cw2, rh, on, P);
                     const std::string v = r.change ? r.v + " ›" : r.v;  // « › » : Croix ouvre les choix
                     const int vw = Surface::measure(v, small);
                     s.text(font_, bx + 20, by + 10, tr(r.k), small, color::text, cw2 - vw - 56);
@@ -7108,12 +7825,32 @@ void Ui::draw_settings(Surface& s) {
                 }
             };
             int ly = top, ry = top;
-            block(x, ly, tr("PORTS DE CETTE CONSOLE"), ports, 0);
+            {   // En bref : l'adresse de la page web, l'accès par Internet, le dernier test des ports (rien à choisir ici)
+                s.text(font_, x, ly, tr("EN BREF"), small, color::accent);
+                ly += 32;
+                win::card(s, x, ly, cw2, 120, false, P);
+                int closed = 0, tested = 0;
+                for (const auto& r : net_test_["ports"].items()) { ++tested; closed += r["state"].as_string() == "closed" ? 1 : 0; }
+                const std::pair<std::string, std::string> lines3[3] = {
+                    {tr("Page web de cette PS5"), snap_->address.empty() ? std::string("—") : "http://" + snap_->address + ":52370"},
+                    {tr("Accès par Internet"), n["wan_enabled"].as_bool() ? trf("activé · TCP %d", static_cast<int>(n["wan_port"].as_int(52373))) : std::string(tr("désactivé"))},
+                    {tr("Dernier test des ports"), !tested ? std::string(tr("pas encore fait")) : closed ? trf("%d ne répond(ent) pas", closed) : std::string(tr("tout répond"))}};
+                for (int i = 0; i < 3; ++i) {
+                    const int vw = Surface::measure(lines3[i].second, small);
+                    const std::uint32_t tone = i == 2 && tested ? (closed ? color::bad : color::ok) : i == 1 && n["wan_enabled"].as_bool() ? color::ok : color::text;
+                    s.text(font_, x + 20, ly + 10 + i * 36, lines3[i].first, small, color::muted, cw2 - vw - 56);
+                    s.text(font_, x + cw2 - 20 - vw, ly + 10 + i * 36, lines3[i].second, small, tone);
+                }
+                ly += 120 + 12;
+            }
+            block(x, ly, tr("SUR LE RÉSEAU LOCAL · RIEN À OUVRIR"), local, 0);
+            ly += 8;
+            block(x, ly, tr("DEPUIS INTERNET · À OUVRIR SUR LA BOX"), ports, 2);
             block(x + cw2 + 24, ry, tr("BITTORRENT (TÉLÉCHARGEMENTS, SYNCHRO)"), bt, 6);
             {  // Options BitTorrent (ligne 15) : sous les ports, une fenêtre de choix
                 // Sans sous-titre : la colonne doit tenir avec « Tester les ports » au-dessus de l'aide du bas.
-                const std::vector<Row> opt = {{N_("Options BitTorrent"), bt_options_summary(n), nullptr, true},
-                                              {N_("Adresse publique"), pub_addr_.empty() ? std::string(tr("inconnue")) : pub_addr_ + "  ·  " + tr("Actualiser"), nullptr, true}};
+                const std::vector<Row> opt = {{N_("Options BitTorrent"), bt_options_summary(n), nullptr, true, 15},
+                                              {N_("Adresse publique"), pub_addr_.empty() ? std::string(tr("inconnue")) : pub_addr_ + "  ·  " + tr("Actualiser"), nullptr, true, 16}};
                 ly += 8;
                 block(x, ly, tr("OPTIONS"), opt, 15);
             }
@@ -7129,7 +7866,7 @@ void Ui::draw_settings(Surface& s) {
                 for (const auto& r : net_test_["ports"].items()) {
                     const std::string st = r["state"].as_string();
                     const std::uint32_t c = st == "open" ? color::ok : st == "closed" ? color::bad : color::muted;
-                    const std::string what = r["what"].as_string() == "web" ? tr("Page web et liaison") : r["what"].as_string() == "discovery" ? tr("Découverte")
+                    const std::string what = r["what"].as_string() == "web" ? tr("Page web et liaison") : r["what"].as_string() == "center" ? std::string("PS5 Center") : r["what"].as_string() == "discovery" ? tr("Découverte")
                                            : r["what"].as_string() == "wan" ? tr("PS5 à distance") : std::string("BitTorrent");
                     const std::string state = st == "open" ? tr("répond") : st == "closed" ? tr("ne répond pas") : st == "off" ? tr("désactivée") : tr("pas encore dans le moteur");
                     s.rect(x, ly + 10, 12, 12, c, 6);
@@ -7142,56 +7879,39 @@ void Ui::draw_settings(Surface& s) {
         }
         case sec_general:
         {
-            heading(tr("Général"), tr("Langue, apparence et son."));
+            heading(tr("Général"), tr("Langue et apparence."));
             const i18n::Language* sys = i18n::find(i18n::system_code());
             const i18n::Language* chosen = i18n::find(i18n::setting());
             auto shown_name = [](const i18n::Language* l) { return !l ? std::string("English") : l->tv_ok ? i18n::label(*l) : l->english; };
-            card(80);
-            if (set_zone_ == 1 && set_row_ == 0) s.outline(x - 4, y - 4, w + 8, 88, color::accent, 22, 3);
-            kv(tr("Langue"), i18n::setting() == "auto" || !chosen ? trf("Automatique (%s)", shown_name(sys).c_str()) : shown_name(chosen), y + 24);
-            y += 100;
+            setting(0, tr("Langue"), "", i18n::setting() == "auto" || !chosen ? trf("Automatique (%s)", shown_name(sys).c_str()) : shown_name(chosen), color::text);
             if (i18n::fallback()) {
                 s.text(font_, x, y, tr("Cette langue arrive bientôt sur la télé : l'anglais s'affiche en attendant. Le web l'affiche déjà."), small, color::warn, w);
                 y += 34;
             }
             // Thème : gauche / droite pour changer, appliqué tout de suite ; aperçu de chaque palette.
-            const int th_h = 236;
-            card(th_h);
-            if (set_zone_ == 1 && set_row_ == 1) s.outline(x - 4, y - 4, w + 8, th_h + 8, color::accent, 22, 3);
-            s.text(font_, x + 24, y + 22, tr("Thème"), body, color::muted);
+            const int th_h = 264;  // 3.2.60 : les noms des thèmes sur deux lignes au plus
+            if (set_zone_ == 1 && set_row_ == 1) { focus_top = y; focus_bot = y + th_h; }
+            win::card(s, x, y, w, th_h, set_zone_ == 1 && set_row_ == 1, P);
+            s.text(font_, x + 30, y + 22, tr("Thème"), body, color::text);
             const std::string name = std::string("←  ") + tr(theme::current().name) + "  →";
-            s.text(font_, x + w - 24 - Surface::measure(name, body), y + 22, name, body, color::text);
-            const int n = theme::count(), gap = 16, sw = std::min(150, (w - 48 - gap * (n - 1)) / n), sh = 112;
-            for (int i = 0; i < n; ++i) {
-                const Theme& t = theme::at(i);
-                const int sx = x + 24 + i * (sw + gap), sy = y + 72;
-                s.exact_colors(true);
-                if (i == theme::index()) s.outline(sx - 5, sy - 5, sw + 10, sh + 10, t.accent, 18, 3);
-                s.rect(sx, sy, sw, sh, t.bg, 14);
-                s.rect(sx, sy, sw, sh / 2, t.top, 14);
-                s.rect(sx + 12, sy + 16, sw - 24, 34, t.panel, 8);
-                s.rect(sx + 20, sy + 27, sw / 3, 12, t.text, 6);
-                s.rect(sx + 12, sy + 62, sw / 2, 34, t.accent, 17);
-                s.rect(sx + 12 + sw / 2 + 10, sy + 70, 18, 18, t.accent2, 9);
-                s.outline(sx, sy, sw, sh, t.line, 14, 1);
-                s.exact_colors(false);
-                s.text(font_, sx, sy + sh + 10, tr(t.name), small, i == theme::index() ? color::text : color::muted, sw + gap + 24);
-            }
+            s.text(font_, x + w - 30 - Surface::measure(name, body), y + 22, name, body, color::text);
+            win::themes(s, font_, x, y + 72, w, theme::index(), false, window_palette());  // 2/12 : le même dessin dans PS5 Center (accent violet)
             y += th_h + 20;
+            break;
+        }
+        case sec_sounds: {  // 29/11 : une rubrique à part, comme PS5 Center
+            heading(tr("Sons"), tr("Sons de l'interface, musique d'ambiance et volume."));
             // Son : trois lignes (effets, musique, volume), gauche / droite ou Croix pour changer.
             const char* labels[3] = {tr("Sons de l'interface"), tr("Musique d'ambiance"), tr("Volume")};
             const std::string values[3] = {sound_ui_ ? tr("Activés") : tr("Coupés"), music_ ? tr("Activée") : tr("Coupée"), "←  " + std::to_string(volume_) + " %  →"};
-            card(3 * 64 + 16);
-            for (int i = 0; i < 3; ++i) {
-                const int ry = y + 8 + i * 64;
-                if (set_zone_ == 1 && set_row_ == i + 2) s.outline(x - 4, ry - 4, w + 8, 64 + 8, color::accent, 22, 3);
-                s.text(font_, x + 24, ry + 14, labels[i], body, color::muted);
-                const int vw = Surface::measure(values[i], body);
-                s.text(font_, x + w - 24 - vw, ry + 14, values[i], body, (i < 2 && !(i ? music_ : sound_ui_)) ? color::muted : color::text);
+            for (int i = 0; i < 3; ++i) {  // 2/12 : une carte par réglage, la valeur en couleur quand c'est allumé
+                const bool on = i == 2 || (i ? music_ : sound_ui_);
+                const int vy = y;
+                setting(i, labels[i], "", values[i], on ? (i == 2 ? color::text : color::ok) : color::muted);
                 if (i == 2) {  // jauge du volume
-                    const int bw = 240, bx = x + w - 24 - vw - 24 - bw;
-                    s.rect(bx, ry + 28, bw, 8, color::line, 4);
-                    if (volume_ > 0) s.rect(bx, ry + 28, bw * volume_ / 100, 8, color::accent, 4);
+                    const int vw = Surface::measure(values[i], body), bw = 240, bx = x + w - 30 - vw - 24 - bw;
+                    s.rect(bx, vy + 36, bw, 8, color::line, 4);
+                    if (volume_ > 0) s.rect(bx, vy + 36, bw * volume_ / 100, 8, color::accent, 4);
                 }
             }
             break;
@@ -7250,8 +7970,7 @@ void Ui::draw_settings(Surface& s) {
                 for (int i = first; i < n && i < first + vis; ++i) {
                     const Json& g = games[static_cast<std::size_t>(i)];
                     const bool f = set_zone_ == 1 && i == tk_row_, on = tk_sel_.count(g["title_id"].as_string()) != 0;
-                    s.rect(x, y, w, 76, f ? color::panel2 : color::panel, 14);
-                    if (f) s.outline(x - 4, y - 4, w + 8, 84, color::accent, 18, 3);
+                    win::card(s, x, y, w, 76, f, P);
                     draw_checkbox(s, x + 18, y + 38, on, g["running"].as_bool());
                     s.text(font_, c1, y + 10, g["title"].as_string(), body, color::text, c2 - c1 - 16);
                     if (g["running"].as_bool()) s.text(font_, c1, y + 44, tr("jeu en cours : laissé de côté"), small, color::warn, c2 - c1 - 16);
@@ -7277,7 +7996,8 @@ void Ui::draw_settings(Surface& s) {
                 });
             }
             const auto rows = account_rows(players_);
-            if (rows.empty()) { s.text(font_, x, y + 10, players_.is_object() ? tr("Aucun identifiant connu") : tr("Lecture…"), large, color::muted); break; }
+            if (rows.empty()) { s.text(font_, x, y + 10, players_.is_object() && !players_["pending"].as_bool() ? tr("Aucun identifiant connu") : tr("Lecture…"), large, color::muted); break; }
+            if (players_["pending"].as_bool()) { s.text(font_, x, y, tr("Lecture des copies…"), small, color::muted); y += 40; }  // 3.2.64 : les comptes d'abord
             const int n = static_cast<int>(rows.size()), vis = 6;
             set_row_ = std::min(set_row_, n - 1);
             const int first = std::max(0, set_row_ - vis + 1);
@@ -7291,8 +8011,7 @@ void Ui::draw_settings(Surface& s) {
                     y += 46;
                 }
                 const bool f = set_zone_ == 1 && i == set_row_;
-                s.rect(x, y, w, 96, f ? color::panel2 : color::panel, 16);
-                if (f) s.outline(x - 4, y - 4, w + 8, 104, color::accent, 20, 3);
+                win::card(s, x, y, w, 96, f, P);
                 const std::string id = a["account_id"].as_string();
                 const std::string nm = a["name"].as_string().empty() ? std::string(tr("Sans nom")) : a["name"].as_string();
                 s.text(font_, x + 24, y + 10, nm, body, color::text, w - 460);
@@ -7336,8 +8055,7 @@ void Ui::draw_settings(Surface& s) {
                 int row = first_row;
                 for (const Row& r : rows) {
                     const bool on = set_zone_ == 1 && set_row_ == row;
-                    s.rect(bx, by, cw2, 78, on ? color::panel2 : color::panel, 16);
-                    s.outline(bx, by, cw2, 78, on ? color::accent : color::line, 16, on ? 3 : 1);
+                    win::card(s, bx, by, cw2, 78, on, P);
                     const std::string v = r.v + " ›";
                     const int vw = std::min(cw2 / 2, Surface::measure(v, small));
                     s.text(font_, bx + 20, by + 10, tr(r.k), small, color::text, cw2 - vw - 56);
@@ -7376,6 +8094,73 @@ void Ui::draw_settings(Surface& s) {
             }
             break;
         }
+        case sec_notices: {  // B12 / C23 : le journal des notifications (comme PS5 Center) et quand la console se tait
+            if (!notices_at_ || now_ - notices_at_ > 10000) load_notices();
+            const Json& n = notices_;
+            const Json& r = n["rules"];
+            heading(tr("Notifications"), n.is_object() ? trf("%d non lue(s)", static_cast<int>(n["unread"].as_int())).c_str() : tr("Lecture…"));
+            const std::string rules = std::string(r["silent"].as_bool() ? tr("Silencieux") : tr("Avec le son"))
+                + " · " + (r["quiet"].as_bool() ? trf("heures calmes %d h – %d h", static_cast<int>(r["from"].as_int(22)), static_cast<int>(r["to"].as_int(8))) : std::string(tr("pas d'heures calmes")))
+                + " · " + (r["in_game"].as_bool(true) ? tr("aussi pendant une partie") : tr("rien pendant une partie"))
+                + " · " + tr("les alertes graves passent toujours");
+            const int nitems = std::min<int>(8, static_cast<int>(n["items"].size()));
+            card(24 + 56 + nitems * 70 + 56);
+            int yy = y + 18;
+            s.text(font_, x + 24, yy, rules, small, color::muted, w - 48);
+            yy += 56;
+            int shown = 0;
+            notice_ids_.clear();
+            const auto items = n["items"].items();
+            for (auto it = items.begin(); it != items.end() && shown < nitems; ++it) {  // le moteur range les plus récentes en premier
+                const Json& e = *it;
+                notice_ids_.push_back(e["id"].as_int(-1));
+                if (set_zone_ == 1 && set_row_ == shown) { s.rect(x + 12, yy - 8, w - 24, 66, color::panel2, 14); s.outline(x + 12, yy - 8, w - 24, 66, color::accent, 14, 3); }
+                const std::time_t tt = static_cast<std::time_t>(e["at"].as_int());
+                char b[32];
+                std::strftime(b, sizeof b, "%d/%m %H:%M", std::localtime(&tt));
+                const std::string why = e["why"].as_string();
+                const std::uint32_t tone = e["grave"].as_bool() ? color::warn : e["read"].as_bool() ? color::muted : color::accent;
+                s.text(font_, x + 24, yy, e["read"].as_bool() ? "·" : "•", body, tone);
+                s.text(font_, x + 56, yy, e["title"].as_string(), body, color::text, w / 2);
+                s.text(font_, x + w / 2 + 80, yy + 4, std::string(b) + (why.empty() ? "" : " · " + std::string(why == "silent" ? tr("tue : silencieux") : why == "quiet" ? tr("tue : heures calmes") : tr("tue : pendant une partie"))), small, color::muted, w / 2 - 120);
+                s.text(font_, x + 56, yy + 34, e["detail"].as_string(), small, color::muted, w - 80);
+                yy += 70; ++shown;
+            }
+            if (!shown) { s.text(font_, x + 24, yy, tr("Aucune notification pour l'instant."), body, color::muted); yy += 56; }
+            s.text(font_, x + 24, yy + 8, shown ? tr("✕ Vue ou effacer · ≡ Réglages et actions") : tr("✕ Réglages et actions"), body, color::accent, w - 48);
+            break;
+        }
+        case sec_start: {  // 2/12 : une carte par étape (✓ • !, titre, état, pourquoi, Voir), comme PS5 Center
+            if (!start_at_ || now_ - start_at_ > 10000) load_start();
+            const Json& st = start_;
+            heading(tr("Commencer"), st["total"].as_int() ? trf("%d étape(s) sur %d", static_cast<int>(st["done"].as_int()), static_cast<int>(st["total"].as_int())).c_str() : tr("Lecture…"));
+            int i = 0;
+            for (const Json* step : start_steps()) {
+                const std::string state = (*step)["state"].as_string();
+                const auto [title, line] = start_text(*step);
+                const std::uint32_t tone = state == "done" || state == "skip" ? color::ok : state == "warn" ? color::warn : state == "tip" ? color::muted : color::accent;
+                const bool f = set_zone_ == 1 && set_row_ == i;
+                if (f) focus_top = y;
+                win::step(s, font_, x, y, w, f, P, state == "done" || state == "skip" ? "✓" : state == "warn" ? "!" : "•", tone, title, line, state == "warn" ? color::warn : color::muted,
+                          start_why((*step)["id"].as_string()), (*step)["id"].as_string() == "restore" && state == "skip" ? std::string() : std::string(tr("Voir")));
+                if (f) focus_bot = y - 14;
+                ++i;
+            }
+            setting(i, start_["hidden"].as_bool() ? tr("Remettre la carte sur l'Accueil") : tr("Ne plus afficher sur l'Accueil"), "", "", 0);
+            setting(i + 1, tr("Revoir l'écran de départ"), tr("Les quatre écrans du premier lancement : langue, l'essentiel, l'appli sœur, le téléphone."), "\xE2\x80\xBA", 0);
+            s.text(font_, x, y + 4, tr("✕ Ouvrir une étape"), small, color::muted, w);  // ≡ : la liste en fenêtre, comme avant
+            break;
+        }
+        case sec_vault:
+            heading(tr("Coffre"), tr("Un mot de passe, et vos connexions reviennent après une réinitialisation."));
+            card(300);
+            for (const char* t : {tr("Un fichier chiffré, sur une clé USB, un NAS ou une autre de vos PS5."), tr("Dedans : NAS, Switch, nuages, PS5 jumelées, appareils associés, plans et réglages."),
+                                  tr("Il suit vos changements de lui-même ; la sauvegarde complète l'emporte avec elle."), tr("Le mot de passe se tape ici, à la télé : il ne passe jamais par le réseau.")}) {
+                s.text(font_, x + 24, y + 24, t, body, color::muted, w - 48);
+                y += 50;
+            }
+            s.text(font_, x + 24, y + 44, tr("✕ Ouvrir le coffre"), body, color::accent, w - 48);
+            break;
         case sec_devices:
             heading(tr("Appareils"), tr("Disques, NAS, Switch et consoles se règlent dans l'onglet Appareils."));
             heading(tr("Associer un téléphone ou un ordinateur"), tr("Parcourez et lancez vos sauvegardes depuis un appareil du même réseau."));
@@ -7403,8 +8188,7 @@ void Ui::draw_settings(Surface& s) {
                 const Item* found = r.item;
                 const std::string& tid = r.value;
                 const bool f = set_zone_ == 1 && i == set_row_;
-                s.rect(x, y, w, 76, f ? color::panel2 : color::panel, 16);
-                if (f) s.outline(x - 4, y - 4, w + 8, 84, color::accent, 20, 3);
+                win::card(s, x, y, w, 76, f, P);
                 Item stand_in;
                 if (!found) { stand_in.key = "tid:ps5:" + tid; stand_in.title = tid; stand_in.kind = "game_ps5"; stand_in.has_cover = r.field == "title_id"; }
                 cover(s, found ? *found : stand_in, x + 10, y + 8, 60, false);
@@ -7463,8 +8247,7 @@ void Ui::draw_settings(Surface& s) {
                 if (y + 60 > 990) { s.text(font_, x + w - 40, y - 8, "▼", small, color::accent); break; }
                 const int act = acts[i];
                 const bool focus = set_zone_ == 1 && set_row_ == static_cast<int>(i);
-                s.rect(x, y, w, 60, focus ? color::panel2 : color::panel, 16);
-                if (focus) s.outline(x - 4, y - 4, w + 8, 68, color::accent, 20, 3);
+                win::card(s, x, y, w, 60, focus, P);
                 std::string label, detail;
                 switch (act) {
                     case 0: label = tr("Rechercher des mises à jour"); detail = u.source.empty() ? tr("source à régler depuis le web") : ""; break;
@@ -7475,6 +8258,7 @@ void Ui::draw_settings(Surface& s) {
                     case 11: label = tr("Montage des jeux"); detail = tr("ShadowMountPlus, Kraken Mount"); break;
                     case 12: label = tr("Outils de la console"); detail = tr("lancer, arrêter"); break;
                     case 13: label = tr("Bibliothèques de jeux"); detail = tr("jeux à installer : NAS, nuage, USB"); break;
+                    case 14: label = "PS5 Center"; detail = snap_->center_version.empty() ? tr("pas installée") : snap_->center_version; break;
                     case 8: label = trf("Revenir à la version %s", u.previous.c_str()); detail = tr("si la version actuelle pose problème"); break;
                     case 9: label = tr("Versions disponibles"); detail = tr("choisir une version à installer"); break;
                     case 7: label = tr("Alimentation de la console"); detail = tr("redémarrer, éteindre"); break;
@@ -7536,8 +8320,7 @@ void Ui::draw_settings(Surface& s) {
             for (int i = 0; i < 3; ++i) {
                 const int cx = x + i * (cw + gap);
                 const bool f = set_zone_ == 1 && set_row_ == i;
-                s.rect(cx, y, cw, ch, f ? color::panel2 : color::panel, 22);
-                s.outline(cx, y, cw, ch, f ? color::accent : color::line, 22, f ? 3 : 1);
+                win::card(s, cx, y, cw, ch, f, P);
                 draw_qr(cq[cards[i].qr], cx + (cw - qs) / 2, y + 24, qs);
                 s.text(font_, cx + 24, y + qs + 44, tr(cards[i].title), body, color::text, cw - 48);
                 para(s, font_, cx + 24, y + qs + 92, tr(cards[i].text), small, color::muted, cw - 48, 3, 28);
@@ -7620,8 +8403,7 @@ void Ui::draw_settings(Surface& s) {
                 const Json& it = *all[static_cast<std::size_t>(i)];
                 const int cx = x + i * (cw + gap);
                 const bool f = set_zone_ == 1 && set_row_ == i, link = it.has("name");
-                s.rect(cx, y, cw, ch, f ? color::panel2 : color::panel, 18);
-                s.outline(cx, y, cw, ch, f ? color::accent : color::line, 18, f ? 3 : 1);
+                win::card(s, cx, y, cw, ch, f, P);
                 if (!it["qr"].items().empty()) draw_qr(it["qr"], cx + 16, y + 16, qs);
                 else { s.rect(cx + 16, y + 16, qs, qs, color::line, 10); const std::string b = tr("bientôt"); s.text(font_, cx + 16 + (qs - Surface::measure(b, small)) / 2, y + 16 + qs / 2 - 14, b, small, color::warn); }
                 const std::string name = link ? std::string(tr(it["name"].as_string().c_str())) : it["coin"].as_string();
@@ -7667,8 +8449,7 @@ void Ui::draw_settings(Surface& s) {
                     const std::string name = f["name"].as_string(), sub = on ? f["handle"].as_string() : std::string(tr("bientôt"));
                     const int pw = 52 + std::max(Surface::measure(name, small), Surface::measure(sub, small)) + 16;
                     if (fx + pw > x + w - mq - 20) break;
-                    s.rect(fx, fy, pw, 56, focus ? color::panel2 : color::panel, 28);
-                    s.outline(fx, fy, pw, 56, focus ? color::accent : color::line, 28, focus ? 3 : 1);
+                    win::card(s, fx, fy, pw, 56, focus, P);
                     const Image& ic = devices_[icons[i]];
                     if (ic.valid()) s.image(ic, fx + 9, fy + 10, 36, 36);
                     s.text(font_, fx + 52, fy + 2, name, small, on ? color::text : color::muted);
@@ -7743,13 +8524,41 @@ void Ui::draw_settings(Surface& s) {
             kv(tr("Adresse web"), address_, y + 108);
         }
     }
-    if (set_zone_ == 0 && set_back_tab_ >= 0)  // venu par R3 : Rond ramène à l'écran d'avant
-        draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("Haut / bas : rubriques")}, {1, trf("Retour : %s", tr(tab_names[set_back_tab_])).c_str()}});
-    else if (set_zone_ == 0) draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("Haut / bas : rubriques")}, {-1, tr("L1 / R1 : onglets")}});  // ○ ne fait rien dans le menu
+    const int content_end = y;  // 3.2.63 : le bas de ce qui est dessiné (la page défile jusque-là)
+    s.pop_clip();
+    if (set_zone_ == 1 && set_tail_ && focus_bot > focus_top && content_end > focus_bot)  // 3.2.63 : jusqu'à la fin de la page
+        focus_bot = std::min(content_end + 16, focus_top + (win::page_bottom - 8 - top));
+    if (set_zone_ == 1 && focus_bot > focus_top) {  // 2/12 : la carte choisie toujours entière, au-dessus de l'aide du bas
+        int to = set_scroll_;
+        if (focus_bot > win::page_bottom - 8) to += focus_bot - (win::page_bottom - 8);
+        if (focus_top < top) to -= top - focus_top;
+        to = std::max(0, to);
+        if (to != set_scroll_) { set_scroll_ = to; animating_ = true; }  // redessinée tout de suite à la bonne place
+    }
+    // 3.2.63 : une flèche quand la page a une suite (▼) ou un début caché (▲), à droite des cartes.
+    if (set_scroll_ > 0) s.text(font_, x + w + 4, top, "\xE2\x96\xB2", small, color::muted);
+    if (content_end > win::page_bottom) s.text(font_, x + w + 4, win::page_bottom - 40, "\xE2\x96\xBC", small, color::muted);
+    const bool multi = rubrics()[static_cast<std::size_t>(rubric_of(set_section_))].secs.size() > 1;  // □ : section suivante
+    // 3.2.60 (vu à la télé) : □ dit où il mène (« Vue : Notifications »), comme PS5 Center ; « L1 / R1 : onglets » n'est plus
+    // annoncé dans une rubrique à plusieurs vues : L1 / R1 quittent les Paramètres.
+    std::string next_view;
+    if (multi) {
+        const auto& ss = rubrics()[static_cast<std::size_t>(rubric_of(set_section_))].secs;
+        for (std::size_t i = 0; i < ss.size(); ++i) if (ss[i] == set_section_) next_view = trf("Vue : %s", tr(section_names[ss[(i + 1) % ss.size()]]));
+    }
+    if (set_zone_ == 0 && set_back_tab_ >= 0 && multi)
+        draw_footer(s, {{0, tr("Ouvrir")}, {2, next_view.c_str()}, {1, trf("Retour : %s", tr(tab_names[set_back_tab_])).c_str()}});
+    else if (set_zone_ == 0 && set_back_tab_ >= 0)  // venu par R3 : Rond ramène à l'écran d'avant
+        draw_footer(s, {{0, tr("Ouvrir")}, {1, trf("Retour : %s", tr(tab_names[set_back_tab_])).c_str()}});
+    else if (set_zone_ == 0 && multi) draw_footer(s, {{0, tr("Ouvrir")}, {2, next_view.c_str()}});
+    else if (set_zone_ == 0) draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L1 / R1 : onglets")}});  // ○ ne fait rien dans le menu
     else if (set_section_ == sec_accounts && tk_open_) draw_footer(s, {{0, tr("Reprendre")}, {-1, tr("L2 : cocher")}, {1, tr("Annuler")}});  // Tout reprendre sur ce compte
-    else if (set_section_ == sec_storage && set_zone_ == 1) draw_footer(s, {{0, tr("Choisir")}, {-1, tr("Haut / bas")}, {-1, tr("Gauche / droite : colonne")}, {1, tr("Retour au menu")}});
-    else if (set_section_ == sec_network && set_zone_ == 1) draw_footer(s, {{0, set_row_ == 5 ? tr("Tester") : tr("Choisir")}, {-1, tr("Haut / bas")}, {-1, tr("Gauche / droite : colonne")}, {1, tr("Retour au menu")}});
-    else if (set_section_ == sec_general && set_row_ >= 1) draw_footer(s, {{-1, tr("Gauche / droite : changer")}, {0, tr("Valeur suivante")}, {1, tr("Retour au menu")}});
+    else if (set_section_ == sec_storage && set_zone_ == 1) draw_footer(s, {{0, tr("Choisir")}, {-1, tr("Gauche / droite : colonne")}, {1, tr("Retour au menu")}});
+    else if (set_section_ == sec_network && set_zone_ == 1) draw_footer(s, {{0, set_row_ == 5 ? tr("Tester") : tr("Choisir")}, {-1, tr("Gauche / droite : colonne")}, {1, tr("Retour au menu")}});
+    else if (set_section_ == sec_start) draw_footer(s, {{0, tr("Voir")}, {-1, tr("Options : actions")}, {1, tr("Retour au menu")}});  // 2/12 : une carte par étape
+    else if (((set_section_ == sec_general && set_row_ >= 1) || set_section_ == sec_sounds) && multi) draw_footer(s, {{-1, tr("Gauche / droite : changer")}, {0, tr("Valeur suivante")}, {2, next_view.c_str()}, {1, tr("Retour au menu")}});
+    else if ((set_section_ == sec_general && set_row_ >= 1) || set_section_ == sec_sounds) draw_footer(s, {{-1, tr("Gauche / droite : changer")}, {0, tr("Valeur suivante")}, {1, tr("Retour au menu")}});
+    else if (multi) draw_footer(s, {{0, tr("Valider")}, {2, next_view.c_str()}, {1, tr("Retour au menu")}});
     else draw_footer(s, {{0, tr("Valider")}, {1, tr("Retour au menu")}, {-1, tr("L1 / R1 : onglets")}});
 }
 
@@ -7778,54 +8587,11 @@ void Ui::draw_engine_overlay(Surface& s) {
 
 // Nouveautés à la façon d'Orbit : version et titre, puis Nouveautés / Améliorations / Corrections.
 void Ui::draw_changelog(Surface& s, const std::vector<ChangelogEntry>& list, int x, int& y, int w, int bottom) {
-    auto part = [&](const char* label, std::uint32_t tone, const std::vector<std::string>& items) {
-        if (items.empty() || y > bottom - 40) return;
-        s.text(font_, x, y, label, small, tone);
-        y += 34;
-        for (const auto& it : items) {
-            // Retour à la ligne au mot près : jamais de phrase coupée par « … ».
-            std::vector<std::string> lines;
-            std::string line, word;
-            const int max = w - 60;
-            auto push_word = [&] {
-                if (word.empty()) return;
-                const std::string tryl = line.empty() ? word : line + " " + word;
-                if (!line.empty() && Surface::measure(tryl, small) > max) { lines.push_back(line); line = word; }
-                else line = tryl;
-                word.clear();
-            };
-            for (const char* c = tr(it.c_str()); *c; ++c) { if (*c == ' ') push_word(); else word += *c; }  // traduit à l'affichage
-            push_word();
-            if (!line.empty()) lines.push_back(line);
-            for (std::size_t i = 0; i < lines.size(); ++i) {
-                if (y > bottom - 30) return;
-                s.text(font_, x + 18, y, i == 0 ? "•" : "", small, color::muted);
-                s.text(font_, x + 44, y, lines[i], small, color::muted, max);
-                y += 30;
-            }
-            y += 4;
-        }
-        y += 6;
-    };
-    for (const auto& v : list) {
-        if (y > bottom - 60) break;
-        // « Version 2.1.0 · 7 novembre 2026 », puis le titre de la version.
-        std::string date;
-        int yy = 0, mm = 0, dd = 0;
-        static const char* const months[] = {N_("janvier"), N_("février"), N_("mars"), N_("avril"), N_("mai"), N_("juin"), N_("juillet"), N_("août"), N_("septembre"), N_("octobre"), N_("novembre"), N_("décembre")};
-        if (std::sscanf(v.date.c_str(), "%d-%d-%d", &yy, &mm, &dd) == 3 && mm >= 1 && mm <= 12) date = "  ·  " + trf("%d %s %d", dd, tr(months[mm - 1]), yy);
-        s.text(font_, x, y, trf("Version %s", v.version.c_str()) + date, body, color::accent, w);
-        y += 42;
-        if (!v.title.empty()) { s.text(font_, x, y, tr(v.title.c_str()), body, color::text, w); y += 44; }
-        part(tr("Nouveautés"), color::ok, v.added);
-        part(tr("Améliorations"), color::accent, v.improved);
-        part(tr("Corrections"), color::warn, v.fixed);
-        y += 8;
-    }
+    win::changelog(s, font_, list, x, y, w, bottom, window_palette());  // le même dessin que « Quoi de neuf » de PS5 Center
 }
 
 void Ui::draw_whats_new(Surface& s) {
-    s.rect(0, 0, 1920, 1080, color::shadow);
+    app::win::veil(s, color::bg, color::shadow);  // 2/12 : tout l'écran, bande de l'aide du bas comprise
     // Même modèle que les autres fenêtres (charte §4.6) : bandeau du titre, contenu, une ligne de soutien, puis l'aide
     // dans la fenêtre sous un trait (pas de bouton à part ni de touche isolée).
     const int x = 300, w = 1320, top = 110, h = 860;
@@ -7838,16 +8604,34 @@ void Ui::draw_whats_new(Surface& s) {
     s.rect(x + 24, sy - 14, w - 48, 2, color::line, 1);
     s.text(font_, x + 48, sy, "\xE2\x99\xA5", small, rgb(255, 94, 91));
     para(s, font_, x + 82, sy, tr("PS5 Backup Center reste gratuit. Si l'appli vous aide, vous pouvez soutenir son développement : Paramètres › Soutenir le projet."), small, color::muted, w - 130, 2, 30);
-    s.rect(0, 990, 1920, 90, color::bg);  // l'aide de l'écran du dessous s'efface : celle de la fenêtre suffit
     help_in(x, top, w, h);
     draw_footer(s, {{0, tr("Compris")}, {1, tr("Fermer")}});
+}
+
+std::uint64_t Ui::base_key(int kind, const Image& img, unsigned alpha, const std::string& cover) const {
+    std::uint64_t k = 1469598103934665603ull;  // FNV-1a
+    auto mix = [&k](std::uint64_t v) { for (int i = 0; i < 8; ++i) { k ^= (v >> (i * 8)) & 255; k *= 1099511628211ull; } };
+    mix(static_cast<std::uint64_t>(kind)); mix(static_cast<std::uint64_t>(theme::index())); mix(reinterpret_cast<std::uintptr_t>(img.px));
+    mix(static_cast<std::uint64_t>(img.w)); mix(static_cast<std::uint64_t>(img.h)); mix(alpha);
+    for (unsigned char c : cover) mix(c);
+    return k;
+}
+
+void Ui::base_frame(Surface& s, std::uint64_t key, const std::function<void()>& paint) {
+    const std::size_t n = static_cast<std::size_t>(screen_w) * screen_h;
+    if (base_ok_ && base_key_ == key) { std::memcpy(s.pixels(), base_px_, n * 4); return; }
+    paint();
+    if (!base_px_) base_px_ = static_cast<std::uint32_t*>(std::malloc(n * 4));  // refusée : on redessine à chaque fois
+    if (base_px_) { std::memcpy(base_px_, s.pixels(), n * 4); base_key_ = key; base_ok_ = true; }
 }
 
 void Ui::draw(Surface& s) {
     footer_box_ = {};  // une aide « dans la fenêtre » ne vaut que pour la fenêtre qui l'a demandée
     animating_ = false;  // remis à vrai par ce qui bouge encore (défilement, roue de chargement)
-    s.backdrop();
-    if (tab_ != home && tab_ != library) draw_header(s);  // ces deux-là posent d'abord leur fond
+    if (tab_ != home && tab_ != library) {  // ces deux-là posent d'abord leur fond (jaquette floutée)
+        base_frame(s, base_key(0, Image{}, 0, std::string()), [&] { s.backdrop(); });
+        draw_header(s);
+    }
     switch (tab_) {
         case home: draw_home(s); break;
         case library: draw_library(s); break;
@@ -7872,7 +8656,9 @@ void Ui::draw(Surface& s) {
     if (mag_open_) draw_magnet(s);
     if (sh_open_) draw_share(s);
     if (wh_open_) draw_where(s);
+    if (first_shown()) draw_first(s);  // 2/12 : l'écran de départ, sous les fenêtres qu'il ouvre
     if (popup_) draw_popup(s);
+    if (chk_open_) draw_checklist(s);
     if (mg_preview_) draw_mg_preview(s);
     if (mg_ign_open_) draw_mg_ignore(s);
     if (mg_tidy_open_) draw_mg_tidy(s);
@@ -8021,10 +8807,10 @@ void Ui::open_remote_sheet(const std::string& inst, const std::string& name, con
             });
         };
         if (has_save) rs_acts_.push_back({tr("Sauvegarder sa partie là-bas"), [remote_backup] { remote_backup("backup_saves"); }});
-        if (!save_only && !item["components"].items().empty()) rs_acts_.push_back({tr("Faire un backup complet là-bas"), [remote_backup] { remote_backup("backup"); }});
-        if ((kind == "game_ps5" || kind == "game_ps4" || kind == "app") && !save_only && tid.size() == 9 && tid != "PPSA99950" &&
+        if (!save_only && !item["components"].items().empty()) rs_acts_.push_back({tr("Faire une copie complète là-bas"), [remote_backup] { remote_backup("backup"); }});
+        if ((kind == "game_ps5" || kind == "game_ps4" || kind == "app") && !save_only && tid.size() == 9 && !pbc::is_ours(tid) &&
             (tid.rfind("PPSA", 0) == 0 || tid.rfind("CUSA", 0) == 0)) {
-            const std::string detail = item["image_type"].as_string();
+            const std::string detail = tr(item["image_type"].as_string().c_str());
             rs_acts_.push_back({trf("Désinstaller de %s…", name.c_str()), [this, inst, name, tid, title, detail] { uninstall_flow(inst, name, tid, title, detail); }});
         }
     }
@@ -8062,7 +8848,7 @@ void Ui::draw_remote_sheet(Surface& s) {
     std::int64_t bytes = it["bytes"].as_int();
     if (!it["bytes"].is_number()) for (const auto& c : it["components"].items()) bytes += c["bytes"].as_int();
     std::vector<std::string> chips;
-    if (!it["image_type"].as_string().empty()) chips.push_back(it["image_type"].as_string());
+    if (!it["image_type"].as_string().empty()) chips.push_back(tr(it["image_type"].as_string().c_str()));
     if (bytes > 0) chips.push_back(size_text(static_cast<std::uint64_t>(bytes)));
     const std::string here = it["here"].as_string(), save = it["save"].as_string();
     chips.push_back(here == "both" ? std::string(tr("Aussi ici")) : here == "missing" ? std::string(tr("Absent d'ici")) : std::string(tr("Sauvegarde seule")));

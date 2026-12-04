@@ -191,6 +191,11 @@ std::uint32_t mirrored(std::uint32_t c) {
     case '<': return '>'; case '>': return '<';
     case 0xAB: return 0xBB; case 0xBB: return 0xAB;
     case 0x2039: return 0x203A; case 0x203A: return 0x2039;
+    // Flèches (pas « miroir » pour Unicode, mais chez nous elles disent un sens : « 3.2.15 → 3.2.20 ») : retournées
+    // dans un passage de droite à gauche, sinon l'arabe montrerait la mise à jour à l'envers.
+    case 0x2192: return 0x2190; case 0x2190: return 0x2192;
+    case 0x21D2: return 0x21D0; case 0x21D0: return 0x21D2;
+    case 0x27F6: return 0x27F5; case 0x27F5: return 0x27F6;
     default: return c;
     }
 }
@@ -234,6 +239,9 @@ bool add(Slot s, const unsigned char* data, std::size_t size) {
     return f.ok;
 }
 bool available(Slot s) { return s < slot_count && faces[s].ok; }
+bool expected_[slot_count] = {};
+void expect(Slot s) { if (s < slot_count) expected_[s] = true; }
+bool expected(Slot s) { return s < slot_count && expected_[s]; }
 
 void set_cache(unsigned char* mem, std::size_t bytes) {
     const std::size_t fixed = scratch_bytes + table_size * sizeof(Entry) + resolve_size * sizeof(Resolved);

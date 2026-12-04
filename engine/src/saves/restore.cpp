@@ -55,32 +55,38 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     // 1. Le backup : images principales de chaque jeu.
     std::string text;
     Json m;
-    struct Image { std::string title_id, path, name; std::uint64_t size = 0; };
+    // Une image PS4 a sa clé scellée à côté (sdimg_<dossier> → <dossier>.bin) : c'est elle qui la désigne PS4.
+    struct Image { std::string title_id, path, name; std::uint64_t size = 0; std::string key; bool ps4 = false; };
     std::vector<Image> images;
+    auto add_dir = [&](const std::string& dir, const std::string& tid) {
+        std::vector<fs::Entry> es;
+        if (!fs::list(fs::host(dir), es)) return false;
+        for (const auto& e : es) {
+            if (e.dir || e.name.rfind("sdimg_", 0) != 0 || e.name.rfind("sdimg_sce_bu_", 0) == 0) continue;
+            Image i{tid, fs::join(dir, e.name), e.name, e.size, std::string(), false};
+            const std::string key = fs::join(dir, e.name.substr(6) + ".bin");
+            if (fs::exists(fs::host(key))) { i.key = key; i.ps4 = true; }
+            images.push_back(std::move(i));
+        }
+        return true;
+    };
     if (!req.images_dir.empty()) {  // images seules (ancienne sauvegarde) : le jeu est donné par la demande
         if (req.title_id.empty()) return fail("bad_bundle", "jeu inconnu pour cette sauvegarde");
-        std::vector<fs::Entry> es;
-        if (!fs::list(fs::host(req.images_dir), es)) return fail("bad_bundle", "dossier d'images illisible");
-        for (const auto& e : es)
-            if (!e.dir && e.name.rfind("sdimg_", 0) == 0 && e.name.rfind("sdimg_sce_bu_", 0) != 0) images.push_back({req.title_id, fs::join(req.images_dir, e.name), e.name, e.size});
+        if (!add_dir(req.images_dir, req.title_id)) return fail("bad_bundle", "dossier d'images illisible");
     } else {
     if (!fs::read(fs::host(fs::join(req.bundle, "manifest.json")), text) || !Json::parse(text, m)) return fail("bad_bundle", "manifeste illisible");
     if (!fs::exists(fs::host(fs::join(req.bundle, "complete")))) return fail("bad_bundle", "sauvegarde incomplète");
     for (const auto& c : m["components"].items()) {
         const Json& meta = c["meta"];
-        if (meta["format"].as_string() == "ps4-savedata") return fail("ps4", "la restauration des sauvegardes PS4 arrive bientôt");
-        if (meta["format"].as_string() != "ps5-savedata") continue;
+        const std::string fmt = meta["format"].as_string();
+        if (fmt != "ps5-savedata" && fmt != "ps4-savedata") continue;
         const std::string src_uid = meta["user_id"].as_string();
         const std::string tid = m["item"]["title_id"].as_string();
         if (!req.title_id.empty() && req.title_id != tid) continue;
-        const std::string dir = fs::join(req.bundle, "data/save/ps5/" + src_uid + "/" + tid + "/images");
-        std::vector<fs::Entry> es;
-        if (!fs::list(fs::host(dir), es)) continue;
-        for (const auto& e : es)
-            if (!e.dir && e.name.rfind("sdimg_", 0) == 0 && e.name.rfind("sdimg_sce_bu_", 0) != 0) images.push_back({tid, fs::join(dir, e.name), e.name, e.size});
+        add_dir(fs::join(req.bundle, std::string("data/save/") + (fmt == "ps4-savedata" ? "ps4/" : "ps5/") + src_uid + "/" + tid + "/images"), tid);
     }
     }
-    if (images.empty()) return fail("bad_bundle", "aucune image de sauvegarde PS5 dans ce backup");
+    if (images.empty()) return fail("bad_bundle", "aucune image de sauvegarde dans ce backup");
 
     // 2. Le compte cible doit exister et avoir un identifiant non nul.
     std::string target_aid;
@@ -102,7 +108,9 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         if (req.check_only) break;
         const std::string home = fs::join("/user/home", req.user_id);
         if (!copy_dir(fs::join(home, "savedata_prospero/" + tid), fs::join(safety, tid + "/images")) ||
-            !copy_dir(fs::join(home, "savedata_prospero_meta/user/" + tid), fs::join(safety, tid + "/meta")))
+            !copy_dir(fs::join(home, "savedata_prospero_meta/user/" + tid), fs::join(safety, tid + "/meta")) ||
+            !copy_dir(fs::join(home, "savedata/" + tid), fs::join(safety, tid + "/ps4-images")) ||  // PS4 : images et clés .bin
+            !copy_dir(fs::join(home, "savedata_meta/user/" + tid), fs::join(safety, tid + "/ps4-meta")))
             return fail("safety", "copie de sécurité impossible : rien n'a été modifié");
     }
     res.report.set("safety_copy", safety);
@@ -118,7 +126,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         pr.current = i.title_id + "/" + i.name;
         if (progress) progress(pr);
         gc_import_info pre{};
-        if (gc_import_encrypted(fs::host(i.path).c_str(), nullptr, 0, req.user_id.c_str(), &pre, err, sizeof err) != 0) {
+        if (gc_import_encrypted(fs::host(i.path).c_str(), i.ps4 ? fs::host(i.key).c_str() : nullptr, i.ps4 ? 1 : 0, req.user_id.c_str(), &pre, err, sizeof err) != 0) {
             gc_unmount();
             return fail("import", i.name + " : lecture de l'image impossible (" + err + ")");
         }
@@ -181,7 +189,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     std::set<std::uint64_t> ids;
     unsigned verified = 0;
     for (const auto& i : images) {
-        const std::string installed = fs::join(fs::join("/user/home", req.user_id), "savedata_prospero/" + i.title_id + "/" + i.name);
+        const std::string installed = fs::join(fs::join("/user/home", req.user_id), std::string(i.ps4 ? "savedata/" : "savedata_prospero/") + i.title_id + "/" + i.name);
         gc_mount_info mnt{};
         const bool ok = gc_mount_save(fs::host(installed).c_str(), &mnt, err, sizeof err) == 0;
         gc_unmount();

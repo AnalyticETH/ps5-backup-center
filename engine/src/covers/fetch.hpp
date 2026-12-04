@@ -50,6 +50,7 @@ private:
     std::map<std::string, std::string> found_;        // clé ROM → chemin console
     std::map<std::string, std::int64_t> missed_;      // clé ROM → date du dernier échec
     std::map<std::string, std::vector<std::string>> lists_;
+    std::map<std::string, std::int64_t> list_failed_;  // liste injoignable → heure (ce fil seulement)
     std::thread thread_;
     std::atomic<bool> quit_{false}, enabled_{true};
     bool loaded_ = false;

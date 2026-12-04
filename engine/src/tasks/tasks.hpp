@@ -3,6 +3,7 @@
 // redevient « en attente » et reprend là où elle s'était arrêtée.
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,7 @@ struct Task {
     std::string title;            // pour l'affichage (titre de l'élément)
     std::string error;            // raison lisible si échec
     std::int64_t created = 0, started = 0, finished = 0;
+    std::int64_t first = 0;       // « Passer en premier » (gestionnaire des transferts) : la plus grande passe avant les autres en attente
     backup::Progress progress;
     double bytes_per_second = 0;
     Json request;                 // demande complète (élément, composants, destination…)
@@ -66,6 +68,8 @@ public:
     bool resume(const std::string& id);
     bool cancel(const std::string& id);
     bool remove(const std::string& id);   // seulement une tâche terminée/échouée/annulée
+    // « Passer en premier » : une tâche en attente part juste après celle qui tourne (celle-ci n'est pas interrompue).
+    bool first_in_line(const std::string& id);
     // « Vider la liste » : retire toutes les tâches de cet état (done, failed ou cancelled). Une copie « Fichiers »
     // dont les fichiers copiés peuvent encore être retirés reste (sinon on perdrait « Retirer les fichiers copiés »).
     bool clear(const std::string& state, int& removed, int& kept);
@@ -79,6 +83,7 @@ public:
     bool has_work() const;
     bool get(const std::string& id, Task& out) const;
     std::uint64_t revision() const { return revision_.load(); }
+    std::uint64_t progress() const { return progress_.load(); }  // part de revision() due au seul avancement (octets, débit)
 
     // Appelé après chaque sauvegarde réussie (mise à jour de l'index, notification…).
     std::function<void(const Task&)> on_finished;
@@ -88,6 +93,10 @@ public:
     std::function<std::unique_ptr<store::Store>(const std::string& remote_id, std::string& err)> open_remote;
     // Ouvre n'importe quel endroit pour « Fichiers » (disque d'ici, NAS / Switch, autre PS5) ; fourni par le moteur.
     std::function<std::unique_ptr<store::Store>(const std::string& place_id, std::string& err)> open_place;
+    // 3.2.66 : le verrou d'écriture du dossier d'un endroit (le même pour tous les accès à un même NAS) ; une sauvegarde
+    // l'attend (« en attente : une autre écriture dans ce dossier ») au lieu d'écrire en même temps qu'une remise ou une
+    // suppression. nullptr : pas de verrou.
+    std::function<std::recursive_timed_mutex*(const std::string& place_id)> folder_mu;
 
 private:
     std::string add_typed(Type type, const Json& request, const std::string& title);
@@ -107,6 +116,7 @@ private:
     std::atomic<bool> interrupt_{false};   // arrête la tâche en cours (pause, annulation, arrêt)
     std::string running_id_;
     std::atomic<std::uint64_t> revision_{1};
+    std::atomic<std::uint64_t> progress_{0};
 };
 
 }  // namespace pbc::tasks

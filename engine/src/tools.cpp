@@ -5,6 +5,7 @@
 // (sceKernelGetAppInfo : app_id 0), sauf mini-syscore.elf ; arrêt = SIGTERM, 1,5 s d'attente, puis SIGKILL. Le lancement,
 // lui, passe par notre elfldr intégré (spawn_elf), pas par un port. La liste des processus n'est lue qu'à la demande.
 #include "engine.hpp"
+#include "core/ours.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -154,8 +155,18 @@ Json Engine::tools_json() {
             p.set("pid", pid);
             for (const auto& pr : procs.items()) if (pid > 0 && pr["pid"].as_int() == pid) p.set("proc", pr["name"].as_string());  // son nom de processus
             p.set("protected", protected_process(file) || d.name == "pbc-backup-center");
+            p.set("origin", "pldmgr");
+            if (!meta["version"].as_string().empty()) p.set("version", meta["version"]);
             payloads.push(p);
         }
+    }
+    const Json ours = payloads_ours();
+    for (auto p : ours.items()) {
+        const std::int64_t pid = running(p["file"].as_string());
+        p.set("pid", pid);
+        for (const auto& pr : procs.items()) if (pid > 0 && pr["pid"].as_int() == pid) p.set("proc", pr["name"].as_string());
+        p.set("protected", protected_process(p["file"].as_string()));
+        payloads.push(p);
     }
     // Applis outils : Payload Manager (PLDM00001) et celles qu'on reconnaît à leur nom.
     Json apps = Json::array();
@@ -181,21 +192,29 @@ Json Engine::tools_json() {
     return out;
 }
 
-Json Engine::tool_start(const std::string& key, std::string& error) {
-    const std::string run = images::running_title();
-    if (!run.empty() && run != "PPSA99950") { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
+bool Engine::tool_protected(const std::string& file) { return protected_process(file); }
+
+Json Engine::tool_start(const std::string& key, std::string& error, const std::string& sha) {
+    const std::string run = images::running_title_soon();
+    if (!run.empty() && !pbc::is_ours(run)) { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
     const Json t = tools_json();
     Json p;
     for (const auto& x : t["payloads"].items()) if (x["key"].as_string() == key) p = x;
-    if (!p.is_object()) { error = "outil introuvable : " + key; return Json(); }
+    if (!p.is_object()) { error = msgf("outil introuvable : %s", key); return Json(); }
     if (p["protected"].as_bool()) { error = "cet outil ne se lance pas d'ici"; return Json(); }
     if (p["pid"].as_int() > 0) { error = p["file"].as_string() + " tourne déjà"; return Json(); }
     const std::string file = p["file"].as_string();
     // Jamais deux outils de montage : le nôtre s'arrête d'abord (il démonte proprement).
     if (file == "shadowmountplus.elf") smp_shutdown();
     std::string elf;
-    const std::string path = std::string(pm_payloads) + "/" + key + "/" + file;
-    if (!fs::read(fs::host(path), elf, 64u << 20) || elf.empty()) { error = "lecture impossible : " + path; return Json(); }
+    const bool mine = key.rfind("ours/", 0) == 0;
+    const std::string path = mine ? fs::join(fs::join(payloads_dir(), p["name"].as_string()), file) : std::string(pm_payloads) + "/" + key + "/" + file;
+    if (!fs::read(fs::host(path), elf, 64u << 20) || elf.empty()) { error = msgf("lecture impossible : %s", path); return Json(); }
+    if (const std::string want = sha.empty() && mine ? p["sha256"].as_string() : sha; !want.empty()) {  // le fichier vu dans la liste, pas un autre
+        Sha256 h;
+        h.add(elf.data(), elf.size());
+        if (h.hex() != want) { error = "ce fichier a changé depuis : actualisez la liste"; return Json(); }
+    }
     std::string err;
     const int pid = spawn_elf(elf, file.c_str(), err);
     if (pid < 0) { error = err.empty() ? std::string("lancement impossible") : err; return Json(); }
@@ -211,9 +230,9 @@ Json Engine::tool_stop(std::int64_t pid, const std::string& name, std::string& e
     for (const auto& p : procs.items()) if (p["pid"].as_int() == pid) found = p;
     if (!found.is_object() || found["name"].as_string() != name) { error = "ce processus n'est plus là"; return Json(); }
     if (found["protected"].as_bool()) { error = name + " est protégé : il ne s'arrête pas d'ici"; return Json(); }
-    const std::string run = images::running_title();
+    const std::string run = images::running_title_soon();
     const bool mount_tool = name == "shadowmountplus.elf" || name == "kraken-mount.elf";
-    if (mount_tool && !run.empty() && run != "PPSA99950") { error = "un jeu est ouvert : ses montages ne sont pas touchés pendant une partie"; return Json(); }
+    if (mount_tool && !run.empty() && !pbc::is_ours(run)) { error = "un jeu est ouvert : ses montages ne sont pas touchés pendant une partie"; return Json(); }
     Json out = Json::object();
     if (name == "shadowmountplus.elf") {  // sa propre façon de s'arrêter : il démonte proprement avant
         fs::write_atomic(fs::host("/data/shadowmount/STOP"), "");
@@ -236,13 +255,27 @@ Json Engine::tool_stop(std::int64_t pid, const std::string& name, std::string& e
     return out;
 }
 
+std::string foreground_user_hex() {
+#if defined(PBCK_PS5)
+    static bool init = false;
+    if (!init) { (void)sceUserServiceInitialize(nullptr); init = true; }
+    int user = -1;
+    if (sceUserServiceGetForegroundUser(&user) != 0 || user < 0) return {};
+    char b[16];
+    std::snprintf(b, sizeof b, "%08x", static_cast<unsigned>(user));
+    return b;
+#else
+    return {};
+#endif
+}
+
 Json Engine::tool_open_app(const std::string& title_id, std::string& error) {
     bool ok = false;
     const Json tools = tools_json();
     for (const auto& a : tools["apps"].items()) if (a["title_id"].as_string() == title_id) ok = true;
-    if (!ok) { error = "appli inconnue : " + title_id; return Json(); }
-    const std::string run = images::running_title();
-    if (!run.empty() && run != "PPSA99950") { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
+    if (!ok) { error = msgf("appli inconnue : %s", title_id); return Json(); }
+    const std::string run = images::running_title_soon();
+    if (!run.empty() && !pbc::is_ours(run)) { error = "un jeu est ouvert : fermez-le d'abord"; return Json(); }
 #if defined(PBCK_PS5)
     (void)sceUserServiceInitialize(nullptr);
     int user = -1;

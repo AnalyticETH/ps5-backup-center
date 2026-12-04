@@ -1,4 +1,5 @@
 #include "saves/progress.hpp"
+#include "core/ours.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -163,20 +164,54 @@ Json summary(const std::vector<SaveText>& saves) {
     return j;
 }
 
+namespace {
+constexpr std::size_t kMaxSessions = 3000;
+std::string sessions_path(const std::string& p) {
+    const auto dot = p.rfind(".json");
+    return (dot == std::string::npos ? p : p.substr(0, dot)) + "-sessions.json";
+}
+}  // namespace
+
 Tracker::Tracker(std::string path) : path_(std::move(path)) {
     std::string text;
     Json j;
     if (fs::read(path_, text) && Json::parse(text, j) && j.is_object())
         for (const auto& [k, v] : j.members()) if (v.as_int() > 0) total_[k] = v.as_int();
+    if (fs::read(sessions_path(path_), text) && Json::parse(text, j) && j.is_object()) {
+        first_seen_ = j["since"].as_int();
+        for (const auto& s : j["sessions"].items()) {
+            Session x{s["title"].as_string(), s["user"].as_string(), s["start"].as_int(), s["end"].as_int()};
+            if (!x.title.empty() && x.end > x.start) sessions_.push_back(std::move(x));
+        }
+    }
 }
 
-void Tracker::tick(const std::string& running, std::int64_t now) {
-    // Notre app (PPSA99950), les écrans système (NPXS…) et un titre inconnu ne comptent pas.
-    const bool counts = !running.empty() && running != "?" && running != "PPSA99950" && running.rfind("NPXS", 0) != 0;
+void Tracker::close_session() {
+    if (!current_.empty() && start_ > 0 && seen_ - start_ >= 60) {
+        sessions_.push_back({current_, user_, start_, seen_});
+        if (sessions_.size() > kMaxSessions) sessions_.erase(sessions_.begin(), sessions_.begin() + static_cast<std::ptrdiff_t>(sessions_.size() - kMaxSessions));
+        dirty_ = true;
+    }
+    start_ = seen_ = 0;
+}
+
+void Tracker::tick(const std::string& running, std::int64_t now, const std::string& user) {
+    if (!first_seen_) { first_seen_ = now; dirty_ = true; }
+    // Nos applis (Backup Center, PS5 Center), les écrans système (NPXS…) et un titre inconnu ne comptent pas.
+    const bool counts = !running.empty() && running != "?" && !pbc::is_ours(running) && running.rfind("NPXS", 0) != 0;
     const std::string cur = counts ? running : std::string();
+    bool gap = false;
     if (!current_.empty() && since_ > 0 && now > since_) {
         const std::int64_t d = now - since_;
-        if (d < 600) { total_[current_] += d; dirty_ = true; }  // un trou (console en veille) ne compte pas
+        if (d < 600) { total_[current_] += d; seen_ = now; dirty_ = true; }  // un trou (console en veille) ne compte pas
+        else gap = true;
+    }
+    // Une session : même jeu, sans trou ; elle se ferme quand le jeu change, s'arrête ou après une veille.
+    if (cur != current_ || gap) {
+        close_session();
+        if (!cur.empty()) { start_ = seen_ = now; user_ = user; }
+    } else if (!cur.empty() && user_.empty()) {
+        user_ = user;
     }
     current_ = cur;
     since_ = cur.empty() ? 0 : now;
@@ -187,7 +222,31 @@ void Tracker::tick(const std::string& running, std::int64_t now) {
 void Tracker::save() {
     Json j = Json::object();
     for (const auto& [k, v] : total_) j.set(k, v);
-    if (fs::write_atomic(path_, j.dump() + "\n")) { dirty_ = false; last_save_ = now_unix(); }
+    Json s = Json::object();
+    s.set("since", first_seen_);
+    Json list = Json::array();
+    for (const auto& x : sessions_) {
+        Json y = Json::object();
+        y.set("title", x.title); y.set("user", x.user); y.set("start", x.start); y.set("end", x.end);
+        list.push(std::move(y));
+    }
+    s.set("sessions", std::move(list));
+    if (fs::write_atomic(path_, j.dump() + "\n") && fs::write_atomic(sessions_path(path_), s.dump() + "\n")) { dirty_ = false; last_save_ = now_unix(); }
+}
+
+Json Tracker::sessions(const std::string& title, std::size_t limit) const {
+    Json out = Json::array();
+    auto add = [&](const Session& x, bool open) {
+        Json y = Json::object();
+        y.set("title", x.title); y.set("user", x.user); y.set("start", x.start); y.set("end", x.end);
+        y.set("minutes", (x.end - x.start + 30) / 60);
+        if (open) y.set("open", true);
+        out.push(std::move(y));
+    };
+    if (!current_.empty() && start_ > 0 && seen_ - start_ >= 60 && (title.empty() || title == current_)) add({current_, user_, start_, seen_}, true);
+    for (auto it = sessions_.rbegin(); it != sessions_.rend() && out.size() < limit; ++it)
+        if (title.empty() || it->title == title) add(*it, false);
+    return out;
 }
 
 std::int64_t Tracker::seconds(const std::string& t) const { const auto it = total_.find(t); return it == total_.end() ? 0 : it->second; }

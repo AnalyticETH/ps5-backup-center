@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "core/fs.hpp"
 #include "core/util.hpp"
@@ -10,7 +11,6 @@
 extern "C" {
 int sceUserServiceInitialize(const void*);
 int sceUserServiceGetNpAccountId(int, std::uint64_t*);
-int sceUserServiceGetNpOfflineAccountId(int, std::uint64_t*);
 int sceRegMgrGetStr(int, char*, std::size_t);
 int sceRegMgrGetBin(int, void*, std::size_t);
 int sceRegMgrGetInt(int, int*);
@@ -58,15 +58,19 @@ std::vector<Account> list() {
         if (fs::read(fs::host(fs::join(dir, "username.dat")), name, 256)) a.name = std::string(name.c_str());  // terminé par des zéros
 #if defined(PBCK_PS5)
         const int uid = static_cast<int>(std::strtoul(u.name.c_str(), nullptr, 16));
+        // Compte pas activé (console neuve ou réinitialisée) : pas d'identifiant, rien d'autre n'est demandé.
+        // sceUserServiceGetNpOfflineAccountId n'est plus appelée : avec un compte sans identifiant, le moteur plantait au retour
+        // d'ici, pile remplie de zéros (3.2.0, console réinitialisée, 2026-11-25). Large tampon pour l'autre, par prudence.
+        alignas(8) unsigned char buf[512] = {0};
+        const int rc = sceUserServiceGetNpAccountId(uid, reinterpret_cast<std::uint64_t*>(buf));
         std::uint64_t id = 0;
-        int rc = sceUserServiceGetNpAccountId(uid, &id);
+        std::memcpy(&id, buf, sizeof id);
         if (rc == 0 && id) { a.account_id = hex64(id); a.account_source = "np"; }
-        else {
-            id = 0;
-            const int rc2 = sceUserServiceGetNpOfflineAccountId(uid, &id);
-            if (rc2 == 0 && id) { a.account_id = hex64(id); a.account_source = "offline"; }
-            log("accounts user=%s np_rc=0x%08x offline_rc=0x%08x found=%d", u.name.c_str(), static_cast<unsigned>(rc), static_cast<unsigned>(rc2), id ? 1 : 0);
-        }
+        else log("accounts user=%s np_rc=0x%08x : compte pas activé", u.name.c_str(), static_cast<unsigned>(rc));
+#else
+        // Mac (essais) : un compte activé hors ligne, si ce fichier existe (« 0x… »).
+        std::string tid;
+        if (fs::read(fs::host(fs::join(dir, "pbc-test-account-id")), tid, 32) && tid.rfind("0x", 0) == 0) { a.account_id = tid.substr(0, 18); a.account_source = "offline"; }
 #endif
         count_saves(fs::join(dir, "savedata_prospero"), false, a.ps5_saves, a.saves_bytes);
         count_saves(fs::join(dir, "savedata"), true, a.ps4_saves, a.saves_bytes);

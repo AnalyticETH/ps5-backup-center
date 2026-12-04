@@ -32,9 +32,11 @@ Json Plan::to_json() const {
     j.set("parts", ps);
     j.set("place", place);
     j.set("keep", static_cast<std::int64_t>(keep));
+    j.set("after_game", after_game);
     j.set("last_run", last_run);
     j.set("next_run", next_run);
     j.set("last_result", last_result);
+    if (!kind.empty()) { j.set("kind", kind); j.set("action", action); j.set("tries", static_cast<std::int64_t>(tries)); j.set("stage", static_cast<std::int64_t>(stage)); }
     return j;
 }
 
@@ -54,9 +56,16 @@ Plan Plan::from_json(const Json& j) {
     for (const auto& x : j["parts"].items()) p.parts.push_back(x.as_string());
     p.place = j["place"].as_string();
     p.keep = static_cast<int>(std::clamp<std::int64_t>(j["keep"].as_int(5), 0, 100));
+    p.after_game = j["after_game"].as_bool(false);
     p.last_run = j["last_run"].as_int();
     p.next_run = j["next_run"].as_int();
     p.last_result = j["last_result"].as_string();
+    if (j["kind"].as_string() == "maintenance") {
+        const std::string a = j["action"].as_string();
+        if (a == "reboot" || a == "update_self" || a == "update_peers") { p.kind = "maintenance"; p.action = a; }
+        p.tries = static_cast<int>(std::clamp<std::int64_t>(j["tries"].as_int(0), 0, 3));
+        p.stage = static_cast<int>(std::clamp<std::int64_t>(j["stage"].as_int(0), 0, 1));
+    }
     return p;
 }
 
@@ -114,6 +123,12 @@ bool Store::remove(const std::string& id) {
     return list_.size() != n && save();
 }
 
+bool Store::set_all(const std::vector<Plan>& all) {
+    std::lock_guard<std::mutex> l(mu_);
+    list_ = all;
+    return save();
+}
+
 void Store::postpone(const std::string& id, std::int64_t when) {
     std::lock_guard<std::mutex> l(mu_);
     for (auto& p : list_) if (p.id == id) p.retry_at = when;  // next_run n'est pas touché : le plan reste dû
@@ -123,7 +138,13 @@ void Store::postpone(const std::string& id, std::int64_t when) {
 void Store::mark_run(const std::string& id, std::int64_t when, const std::string& result, std::int64_t off) {
     std::lock_guard<std::mutex> l(mu_);
     for (auto& p : list_)
-        if (p.id == id) { p.last_run = when; p.last_result = result; p.next_run = next_run(p, when, off); p.retry_at = 0; }
+        if (p.id == id) { p.last_run = when; p.last_result = result; p.next_run = next_run(p, when, off); p.retry_at = 0; p.tries = 0; p.stage = 0; }
+    save();
+}
+
+void Store::progress(const std::string& id, int tries, int stage, std::int64_t when, const std::string& result) {
+    std::lock_guard<std::mutex> l(mu_);
+    for (auto& p : list_) if (p.id == id) { p.tries = tries; p.stage = stage; p.retry_at = when; p.last_result = result; }
     save();
 }
 

@@ -27,10 +27,15 @@ public:
     ~Updater();
 
     std::string auto_source() const;
+    // Appli gérée : vide = Backup Center (propriétaire du moteur : relance, copie « Démarrer avec la console ») ;
+    // « center » = PS5 Center (sa source est le sous-dossier center/ de celle de Backup Center ; jamais le moteur qui tourne).
+    void set_product(const std::string& p) { std::lock_guard<std::mutex> l(mu_); product_ = p; }
+    bool owns_engine() const { return product_.empty(); }
     void set_source(const std::string& url);
     void set_channel(bool beta);  // canal bêta : beta.json au lieu de latest.json, versions bêta listées
     Json status() const;
     std::uint64_t revision() const { return revision_.load(); }
+    std::uint64_t progress() const { return progress_.load(); }  // part de revision() due au seul téléchargement
 
     bool check(std::string& error);    // lance la recherche en arrière-plan
     // Recherche automatique (démarrage du moteur, ouverture de l'appli télé ou web, Paramètres, toutes les heures) :
@@ -44,6 +49,7 @@ public:
     // Cette console comme source pour une autre : manifeste de l'app installée (empreintes en cache) et ses fichiers.
     Json self_manifest();
     bool self_file(const std::string& rel, std::string& out);
+    bool self_file_path(const std::string& rel, std::string& host_path);  // 3.2.63 : envoyé par morceaux, jamais lu en entier
     void note_received_from(const std::string& name);  // « reçue de PS5-Salon » (mise à jour poussée par une autre PS5)
     bool install(std::string& error);  // télécharge puis installe en arrière-plan
     // Revenir à la version d'avant la dernière installation (gardée dans <état>/update-previous : ses fichiers remplacés
@@ -62,7 +68,8 @@ public:
     // Recharge le moteur installé : le nouveau prend la place de celui-ci (ses tâches reprennent).
     bool restart_engine(std::string& error);
     // Relance l'app télé après `delay_s` secondes (le temps qu'elle se ferme).
-    bool relaunch_app(int delay_s, std::string& error);
+    // Relance de notre appli qui vient de se fermer pour la mise à jour : Backup Center, ou PS5 Center si c'est elle.
+    bool relaunch_app(int delay_s, std::string& error, const std::string& title_id = "PPSA99950");
     // Version installée sur la console (version.json de l'app).
     std::string installed_version() const;
     // Historique des versions installé avec l'app (changelog.json).
@@ -77,6 +84,8 @@ private:
     void join();
 
     std::string dir_, app_dir_, running_;
+    std::string product_;  // voir set_product
+    std::string for_product(const std::string& src) const;  // …/latest.json → …/center/latest.json
     mutable std::mutex mu_;
     bool beta_ = false;
     std::string channel_source(const std::string& src) const;  // latest.json → beta.json sur le canal bêta
@@ -106,6 +115,7 @@ private:
     std::string skipped_;
     std::string previous_;            // version gardée pour « Revenir » (lue au départ, mise à jour à chaque installation)             // version quittée par « Revenir » (<état>/update-skip)  // dernière version annoncée par notification (une seule fois par version)
     std::atomic<std::uint64_t> revision_{1};
+    std::atomic<std::uint64_t> progress_{0};
 };
 
 }  // namespace pbc

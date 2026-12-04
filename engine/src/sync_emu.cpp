@@ -378,7 +378,7 @@ Json Engine::emu_start(const Json& body, std::string& error) {
         for (const auto& t : plan["titles"].items()) {
             const std::string k = t["key"].as_string(), st = t["state"].as_string();
             if (only.empty() ? !t["followed"].as_bool() : !only.count(k)) continue;
-            if (t["running"].as_bool()) { error = "un émulateur est ouvert (" + t["title"].as_string() + ") : fermez-le d'abord"; return Json(); }
+            if (t["running"].as_bool()) { error = msgf("un émulateur est ouvert (%s) : fermez-le d'abord", t["title"].as_string()); return Json(); }
             titles[k] = t["title"].as_string();
             if (st == "there_newer" || st == "only_there") pulls.push_back(k);
             else if (st == "here_newer" || st == "only_here") pushes.push_back(k);

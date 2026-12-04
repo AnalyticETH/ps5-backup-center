@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <memory>
@@ -61,9 +62,12 @@ unsigned next_rune(std::string_view s, std::size_t& i) {
 // afficher reste proposée, mais la télé montre l'anglais à la place (le web, lui, affiche tout).
 // À lever quand le moteur de texte TrueType (gfx.*) arrive : il suffira de renvoyer vrai ici.
 bool tv_renderable(const Catalog& c) {
-    // Les polices de secours (Inter étendu, arabe, chinois / japonais / coréen) sont chargées : la télé sait tout
-    // afficher. Sinon (mémoire refusée au démarrage), on garde le test sur l'atlas latin.
-    if (fonts::available(fonts::inter_medium) && fonts::available(fonts::arabic) && fonts::available(fonts::cjk_sc)) return true;
+    // La police de cette langue (Inter étendu, arabe, ou celle de ses idéogrammes) est là, ou sera lue juste après le
+    // premier écran (PS5 Center) : la télé sait l'afficher. Seule celle-là compte (Backup Center les lit toutes avant ;
+    // PS5 Center ne lit avant le premier écran que celle de la langue choisie). Sinon (mémoire refusée au démarrage),
+    // on garde le test sur l'atlas latin.
+    const fonts::Slot need = fonts::language_slot(c.code);
+    if (fonts::available(need) || fonts::expected(need)) return true;
     static const std::set<unsigned> have = [] {
         std::set<unsigned> s;
         for (const auto& g : pbck::assets::glyphs) if (g.font == 1) s.insert(g.code);
@@ -138,7 +142,17 @@ std::string trf(const char* fmt, ...) {
 #pragma clang diagnostic pop
     va_end(ap);
     if (n < 0) return tr(fmt);
-    return std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof buf) - 1)));
+    std::string out(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof buf) - 1)));
+    // 4/12 : « 1 PS5s » (anglais) ou « 1 PS5's » (néerlandais) : une seule console, pas de pluriel. Jamais « 11 PS5s ».
+    for (const char* pl : {"1 PS5's", "1 PS5s"}) {
+        const std::size_t len = std::strlen(pl);
+        for (std::size_t at = out.find(pl); at != std::string::npos; at = out.find(pl, at + 1)) {
+            const bool alone = (at == 0 || !(std::isdigit(static_cast<unsigned char>(out[at - 1])) || out[at - 1] == '.' || out[at - 1] == ','))
+                && (at + len == out.size() || !std::isalnum(static_cast<unsigned char>(out[at + len])));
+            if (alone) out.erase(at + 5, len - 5);
+        }
+    }
+    return out;
 }
 
 namespace i18n {

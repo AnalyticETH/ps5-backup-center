@@ -1,6 +1,7 @@
 // Appareils réseau enregistrés (FTP, SMB, WebDAV, Switch) : nom, réglages, mot de passe gardé
 // uniquement sur la console (<état>/remotes.json). Les backups vont dans <racine>/PBC Backup.
 #pragma once
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -53,9 +54,22 @@ public:
     // sauvegardes sont alors les mêmes fichiers : comptées une seule fois (copies, résumé, synchro).
     // purpose « backups » ou « sync » : seuls les appareils qui servent à cela comptent (vide : tous).
     std::string same_as(const std::string& id, const std::string& purpose = "") const;
+    // 3.2.65 : le repère écrit dans « PBC Backup » (.pbc-folder-id) lu par cet appareil. Deux appareils qui lisent le même
+    // repère mènent au même dossier, quels que soient l'hôte et le chemin (FTP, WebDAV, NFS d'un même NAS) : same_as les
+    // reconnaît. Gardé à part (<état>/remotes-folders.json), oublié si l'adresse ou le dossier de l'appareil change.
+    // Renvoie les autres accès qui lisent ce même repère (pour le journal).
+    std::vector<std::string> set_folder_id(const std::string& id, const std::string& folder_id);
+    std::string folder_id(const std::string& id) const;
+    std::vector<std::string> same_folder_ids(const std::string& id) const;  // tous les accès à ce dossier (lui compris), dans l'ordre
     // Un autre appareil fait déjà la synchro dans ce même dossier du même NAS : son nom (« NAS (WebDAV) »), sinon vide.
     std::string sync_taken(const Remote& r) const;
+    // Un appareil d'ici qui sert aux sauvegardes et pointe sur ce dossier de ce NAS (ou nuage) : son id, sinon vide.
+    std::string find_folder(const std::string& type, const std::string& host, const std::string& bucket, const std::string& root) const;
     std::unique_ptr<Store> open(const std::string& id, std::string& err) const;
+    // Coffre : appareils remis sans connexion (vérifiés après). Déjà là (même service, adresse, compte, dossier) : gardé, ou
+    // réglé d'après le coffre si `replace`. ids : identifiant du coffre → identifiant d'ici. Tout ou rien.
+    bool restore(const std::vector<Remote>& in, bool replace, std::vector<std::pair<std::string, std::string>>& ids, int& added, int& replaced, int& kept);
+    bool set_all(const std::vector<Remote>& all);  // retour à l'état d'avant
     // Google Drive, OneDrive : le service a renouvelé le jeton de connexion d'un compte, on garde le nouveau.
     void rotate_secret(const std::string& old_secret, const std::string& new_secret);
     // Connexion + écriture/lecture/suppression d'un témoin dans le dossier des backups.
@@ -66,6 +80,8 @@ private:
     std::string path_;
     mutable std::mutex mu_;
     std::vector<Remote> list_;
+    std::map<std::string, std::pair<std::string, std::string>> folders_;  // id → {signature de l'adresse, repère}
+    bool same_marker(const Remote& a, const Remote& b) const;
 };
 
 }  // namespace pbc::store

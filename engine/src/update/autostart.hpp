@@ -24,6 +24,10 @@ Json status(const std::string& app_dir, const std::vector<std::string>& order);
 // une copie de sa liste d'avant est gardée dans <état>. Retirer : notre ligne et notre dossier seulement.
 bool set_pldmgr(bool on, const std::string& app_dir, const std::string& state_dir, std::string& error);
 
+// Au premier relevé réussi puis de temps en temps (fil à part) : Payload Manager présent et notre entrée absente → ajoutée, sauf
+// si le joueur l'a retirée chez nous (<état>/pldmgr-autostart-off.txt). Vrai si elle vient d'être ajoutée.
+bool ensure_pldmgr(const std::string& app_dir, const std::string& state_dir);
+
 // Après une mise à jour (et au démarrage) : si l'option est active, la copie chez Payload Manager suit le moteur installé.
 void refresh_pldmgr_copy(const std::string& app_dir);
 

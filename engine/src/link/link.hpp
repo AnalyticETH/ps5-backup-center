@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/json.hpp"
+#include "link/portmap.hpp"
 
 namespace pbc::link {
 namespace wan { class Service; }
@@ -58,6 +59,11 @@ struct Peer {
     std::int64_t lan_seen = 0;    // dernière annonce sur le réseau local (le chemin local est préféré)
     int rtt_ms = -1;              // temps de réponse de son état (GET /api/v2/status), -1 : pas encore mesuré
     std::int64_t rtt_at = 0;
+    // Jumelée avec un code d'AMI de l'autre : elle nous a donné un accès limité (scope « friend », ses droits, sa fin) ;
+    // nous ne lui avons rien donné en retour. Vide : famille (accès complet dans les deux sens).
+    std::string scope;
+    Json rights = Json::array();
+    std::int64_t expires = 0;
 };
 
 class Link {
@@ -96,7 +102,8 @@ public:
     // --- Liaison par Internet (link/wan.hpp) ---
     void set_serve_http(std::function<void(int fd)> fn);       // le serveur HTTP de l'application (requêtes du canal)
     // public_host : notre adresse publique si on est joignable (redirection de port) ; donnée à l'autre en se présentant.
-    void wan_configure(bool enabled, std::uint16_t port, const std::string& public_host = std::string());
+    void wan_configure(bool enabled, std::uint16_t port, const std::string& public_host = std::string(), bool upnp = true);
+    void wan_box_retry() { portmap_.retry(); }                  // C29a : rouvrir le port sur la box maintenant
     Json wan_status() const;                                     // activée, port, écoute, adresse vue, invitations
     Json wan_invite(const std::string& public_host, std::string& error);
     void wan_cancel_invites();
@@ -109,6 +116,7 @@ public:
     bool wan_set_peer(const std::string& instance, const std::string& dir, const std::string& host, std::uint16_t port, bool from_peer, std::string& error);
 
 private:
+    void drop_replaced_locked(const std::string& keep);  // anciennes fiches de la même console (nouvelle identité)
     std::string announce_payload() const;
     std::string base_url(const Peer& p) const;  // http://hôte:port (local) ou http://wan-<console> (Internet)
     bool use_wan(const Peer& p) const;
@@ -129,9 +137,12 @@ private:
     std::map<std::string, Peer> peers_;
     std::atomic<bool> running_{false};
     std::thread thread_;
+    void open_socket();
+    std::string ip_;  // dernière adresse vue (fil de la boucle)
     int sock_ = -1;
     std::function<void(int)> serve_http_;
     std::unique_ptr<wan::Service> wan_;
+    portmap::Keeper portmap_;   // C29a : le port de la liaison ouvert sur la box, gardé ouvert (fil de fond)
 };
 
 }  // namespace pbc::link

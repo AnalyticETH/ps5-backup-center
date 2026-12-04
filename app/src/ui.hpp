@@ -13,9 +13,11 @@
 #include <string>
 
 #include "gfx.hpp"
+#include "window_kit.hpp"
 #include "i18n.hpp"
 #include "model.hpp"
 
+namespace vaultui { class Flow; }
 namespace app {
 bool copy_suspect(const pbc::Json& c);
 void draw_checkbox(Surface& s, int x, int cy, bool on, bool dim);  // case à cocher commune (ui_manage.cpp)
@@ -138,6 +140,8 @@ private:
     void open_hold_confirm(std::string title, std::string note, std::function<void()> fn, std::string how = {});  // how : la consigne (« … pour confirmer »)
     std::string hold_how_;
     void draw_hold_confirm(Surface& s);
+    void open_center_menu();  // Paramètres › Mises à jour › PS5 Center
+    void open_discover();     // Ajouter un service › Trouvés sur le réseau
     bool hold_open_ = false;
     std::string hold_title_, hold_note_;
     std::function<void()> hold_fn_;
@@ -158,6 +162,7 @@ private:
     void input_tasks(std::uint32_t k);
     void input_settings(std::uint32_t k);
     void toast(std::string msg);
+    void toast_sound(std::string msg, bool result);  // E14 : result = résultat d'une action (son doux)
     // Mises à jour : actions proposées selon l'état (0 rechercher, 1 installer, 2 redémarrer le moteur,
     // 3 redémarrer l'app, 4 rechercher au démarrage).
     std::vector<int> update_actions() const;
@@ -172,6 +177,10 @@ private:
     void open_power_menu();
     void open_versions_menu();  // démarrage du moteur : chargeurs (ordre) et « Démarrer avec la console »
     void post_toast(std::string msg) { std::lock_guard<std::mutex> l(async_mu_); pending_toast_ = std::move(msg); }  // depuis le fil de synchronisation
+    // Coffre (vault_flow.cpp) : le parcours commun aux deux applis.
+    std::shared_ptr<vaultui::Flow> vault_;
+    std::string vault_title_;
+    void vault_setup();
     void post_ui(std::function<void()> fn) { std::lock_guard<std::mutex> l(async_mu_); pending_ui_.push_back(std::move(fn)); }  // idem, exécuté sur l'interface
     // Vérifie le système demandé par le jeu (send-check / install-check) ; s'il est trop récent pour la console, avertit avant.
     void system_check_then(const std::string& path, const pbc::Json& body, const std::string& title, std::function<void()> then);
@@ -205,9 +214,15 @@ private:
     // Accueil › « À faire » : cartes qui mènent où il faut agir.
     struct HomeCard { std::string eyebrow, title, sub; std::uint32_t tone; int action; std::vector<std::pair<std::string, std::string>> games; std::vector<int> progress = {}; std::vector<std::string> eta = {}; };  // games (clé, titre) : défilent dans la bulle ; progress : ‰ de chaque tâche (-1 : en attente)  // 0..3 vues de Backups, 4 Tâches, 5 Parties, -1 rien
     std::vector<HomeCard> home_cards() const;
+    static std::string home_card_sig(const HomeCard& c);  // 29/11 : ce que montre la tuile ; masquée tant qu'elle ne change pas
+    void home_card_hide(const HomeCard& c, std::int64_t until = 0);  // until : « Me le rappeler demain »
+    static bool home_card_hidden(const std::vector<std::string>& acked, const std::string& sig);
+    std::vector<std::string> home_ack_local_;  // masquées à l'instant (le temps que les réglages relus le disent)
+    std::uint64_t home_ack_at_ = 0;
     void run_home_card(int action);
     // Cadre commun de toutes les fenêtres (charte §4.6) : ombre douce, panneau, bandeau du titre, contour (rouge si danger).
     void window_frame(Surface& s, int x, int y, int w, int h, int band = 96, bool danger = false);
+    static const win::Palette& window_palette();
     // Carte d'appareil commune (charte : un seul dessin) — celle de l'onglet Appareils, à toutes les tailles :
     // ombre, panneau et reflet à gauche, l'image, le nom, une étiquette en haut à droite (type, « 2 › »), une ligne,
     // et en grande taille une pastille (« expire dans 7 j »). « Ajouter… » : fond léger ; « N de plus » : mini-images.
@@ -224,6 +239,14 @@ private:
     int device_card(Surface& s, const DevCard& c, int x, int y, int w, int h, bool focus, bool chosen = false);
     // Le cadre seul de cette carte (ombre douce, panneau, reflet arrondi, contour) : pour toutes les bulles de l'appli.
     void card_frame(Surface& s, int x, int y, int w, int h, bool focus, bool chosen = false, bool light = false);
+    // Lot 71 : le fond de l'écran (dégradé du thème, et sur l'Accueil et la Bibliothèque la jaquette floutée avec ses
+    // voiles) ne dépend que du thème et de la jaquette : gardé dans une image (8 Mo, malloc ; refusée : dessin comme
+    // avant) et recopié tant que sa clé ne change pas. `paint` dessine le fond quand il faut le refaire.
+    void base_frame(Surface& s, std::uint64_t key, const std::function<void()>& paint);
+    std::uint64_t base_key(int kind, const Image& img, unsigned alpha, const std::string& cover) const;
+    std::uint32_t* base_px_ = nullptr;
+    std::uint64_t base_key_ = 0;
+    bool base_ok_ = false;
     // Haut de page commun (charte §4.2) : le nom de l'onglet en grand, une phrase courte à sa droite, toujours au même endroit.
     void draw_page_head(Surface& s, const std::string& name, const std::string& sub);
     // Carte Synchro de l'Accueil : ce qu'elle montre (« appareil|jeu|sens|date », « appareil|idle », « appareil|same ») ;
@@ -248,7 +271,7 @@ private:
     bool loupe_ = false;   // focus sur la loupe du haut (L1 / R1), Croix = recherche
     std::string kb_title_, kb_text_, search_;
     bool kb_shift_ = false;  // majuscules (L1)
-    bool kb_sym_ = false;    // caractères spéciaux (R1)
+    int kb_step_ = 0;        // la page du clavier (R1 : suivante ; kb_layout.hpp, selon la langue)
     bool kb_secret_ = false; // mot de passe : points à l'écran
     // Destinations : sélection, et fiche de réglages d'un appareil réseau (Switch, FTP…).
     int dest_zone_ = 0, dest_sel_ = 0, dest_add_ = 0;
@@ -458,6 +481,7 @@ private:
     void draw_synchro_versions(Surface& s, int x, int w);
     int sn_target_ = 0;
     bool sn_games_ = false;  // carte « Jeux entiers » choisie (mène à Transferts)
+    bool sn_full_ = false;   // B22 : ligne « Sauvegarde complète » choisie (mène à Sauvegardes)
     std::set<std::string> sy_pick_versions_;  // anciennes versions cochées (noms de copies)  // page Synchro : 0 = « Mettre à niveau », 1 = Sauvegardes, 2-5 = sections à venir
     void sy_run(const SyDev& d, int action);
     void input_synchro(std::uint32_t k);
@@ -517,6 +541,7 @@ private:
     std::set<std::string> mg_trash_loading_;
     // Aperçu avant la corbeille, puis mise à la corbeille une copie après l'autre.
     struct MgPvGame { std::string title; int keep = 0, remove = 0; std::uint64_t bytes = 0; };
+    std::vector<std::string> mg_pv_lone_;  // 3.2.64 : jeux qui n'auraient plus qu'une copie hors console (seconde confirmation)
     struct MgPvPlace { std::string label; int count = 0; std::uint64_t bytes = 0; };
     bool mg_preview_ = false, mg_deleting_ = false;
     int mg_pv_btn_ = 0;
@@ -622,6 +647,21 @@ private:
     // Sauvegardes › Comparer et trier : toutes les copies d'un jeu côte à côte, jugées par leur contenu.
     std::string hero_btn_;  // texte du bouton du bandeau de l'Accueil (repris par l'aide du bas)
     bool mg_compare_ = false;
+    // B22 (maquette validée le 29/11) : la vue « Sauvegarde complète » de Sauvegardes (carte-outil à droite, la Corbeille
+    // rejoint les endroits) ; l'écran à cocher de Transferts s'y ouvre aussi (fil d'Ariane « SAUVEGARDES · », ○ y ramène).
+    bool mg_full_ = false, mg_full_open_ = false;
+    int mg_full_btn_ = 0, mg_full_row_ = -1;           // -1 : la rangée de boutons ; sinon l'archive choisie
+    int mg_full_prev_screen_ = 0, mg_full_prev_zone_ = 0;  // Transferts tel qu'on l'a laissé
+    std::string mg_full_rep_key_;                      // le bilan lu : celui de la dernière archive de cette PS5
+    pbc::Json mg_full_rep_;
+    void draw_mg_full(Surface& s, int x, int w, int y0);
+    void input_mg_full(std::uint32_t k);
+    void mg_go_trash();
+    void mg_go_full();
+    void mg_open_full(int mode, bool pick = false);   // 0 Sauvegarder, 1 Restaurer ; pick : « Choisir les éléments… »
+    void mg_full_close(bool back);
+    void mg_full_plan();                               // « Régler le plan… » : le plan « full » de cette PS5, ou un neuf
+    const pbc::Json* mg_full_mine() const;             // la plus récente archive de cette PS5
     int mg_cfilter_ = 0, mg_cmp_row_ = 0;
     std::vector<std::size_t> mg_cmp_rows() const;
     void draw_mg_compare(Surface& s, int x, int w);
@@ -684,6 +724,7 @@ private:
     struct TrDevice { std::string id, name, sub, kind; int image = 0; std::uint64_t free = 0; bool has_free = false; };
     std::vector<TrDevice> tr_devices() const;
     int tr_screen_ = 0, tr_zone_ = 0, tr_from_ = 0, tr_to_ = 1, tr_action_ = 0;
+    bool tr_from_set_ = false;  // B13 : en mode simple, une origine choisie à la main (≡ › Choisir d'où ça part…)
     int tr_first_[2] = {0, 0};  // première carte visible des rangées DEPUIS / VERS (elles défilent)
     // Bulles groupées : une par appareil ou famille (cette PS5, autre PS5, NAS, nuage, Switch) ; Croix ouvre ses éléments.
     struct TrGroup { std::string key, name; int image = 0; std::vector<int> members; };
@@ -702,7 +743,15 @@ private:
     void fl_open(int side, int place, const std::string& path);
     std::string fl_pending_place_;  // endroit à ouvrir dès que la liste des endroits est relue (lien reçu tout juste ajouté)
     // Téléchargements (ui_downloads.cpp) : liens reçus, en cours, terminés ; notifications à lui.
-    int dl_zone_ = 0, dl_card_ = 0, dl_row_ = 0, dl_drow_ = 0, dl_bt_ = 0;  // zones : 0 partage, 5 BitTorrent, 6 pour les deux, 7 Orbit et BlackBox, 1 en cours, 2 terminés
+    int dl_zone_ = 0, dl_card_ = 0, dl_row_ = 0, dl_drow_ = 0, dl_bt_ = 0;
+    // B14 : gestionnaire des téléchargements (□ depuis Téléchargements) : tout ce qui télécharge, en quatre onglets.
+    bool dl_mgr_ = false;
+    int dl_mtab_ = -1, dl_mrow_ = 0;
+    struct DlEntry { const pbc::Json* tor = nullptr; const Task* task = nullptr; const pbc::Json* job = nullptr; };
+    std::vector<DlEntry> dl_mgr_list(int tab) const;
+    int dl_mgr_tab() const;
+    void draw_dl_mgr(Surface& s);
+    void input_dl_mgr(std::uint32_t k);  // zones : 0 partage, 5 BitTorrent, 6 pour les deux, 7 Orbit et BlackBox, 1 en cours, 2 terminés
     std::set<std::string> dl_seen_done_, dl_warned_;
     bool dl_seen_init_ = false;
     std::vector<const pbc::Json*> dl_shares() const;
@@ -769,11 +818,52 @@ private:
     pbc::Json arrivals_ = pbc::Json::object();
     std::uint64_t arrivals_at_ = 0;
     void load_arrivals();
+    // Menu « Commencer » (maquette docs/maquettes/commencer.html) : sept étapes, leur état vient du moteur (/start).
+    pbc::Json start_ = pbc::Json::object();
+    std::uint64_t start_at_ = 0;
+    void load_start();
+    void open_start();
+    void run_start_step(const std::string& id);
+    void sony_flow();                    // reprise guidée, lot 0 : sauvegarde Sony sur clé USB (ui_transfers.cpp)
+    void sony_guide();
+    void sony_menu(const pbc::Json& j);
+    void recovery_cards();               // fiches de récupération des applis (ui_transfers.cpp)
+    std::pair<std::string, std::string> start_text(const pbc::Json& step) const;  // titre, état en clair
+    const char* start_why(const std::string& id) const;  // B4 : pourquoi, et ce qu'on en fait
+    std::vector<const pbc::Json*> start_steps() const;  // 2/12 : les étapes montrées, dans l'ordre
+    void start_hide(bool hide);
+    // 2/12 : l'écran de départ commun aux deux applis (app/src/window_kit.hpp), première installation seulement ; son état
+    // (ouvert, écrans passés) est dans le moteur commun : PS5 Center ne repose pas ce qui est passé ici.
+    pbc::Json first_ = pbc::Json::object();
+    bool first_asked_ = false, first_on_ = false, first_auto_ = true, first_review_ = false;
+    std::vector<std::string> first_list_;  // les écrans de cette fois : welcome, essentials, sister, phone
+    int first_i_ = 0, first_row_ = 0;
+    bool first_shown() const;
+    void first_tick();
+    void open_first(bool review);
+    void first_next();
+    void first_close();  // 3.2.60 : ○ « Plus tard » ferme (le reste se revoit dans Paramètres › Commencer)
+    std::vector<win::FirstRow> first_rows(std::vector<std::function<void()>>& acts);
+    void draw_first(Surface& s);
+    void input_first(std::uint32_t k);
+    void open_language();  // Paramètres › Général › Langue (aussi depuis l'écran de départ)
+    int set_scroll_ = 0;  // 2/12 : Paramètres, la page défile jusqu'à la carte choisie
+    bool set_tail_ = false;  // 3.2.63 : ↓ sur la dernière carte : la page descend jusqu'à la fin
+    pbc::Json notices_;                // B12 / C23 : journal des notifications (GET /notices)
+    std::uint32_t notices_at_ = 0;
+    void load_notices();
+    void open_notices_menu();
+    void open_notice_item(std::int64_t id);  // 1/12 : une notification vue ou effacée
+    std::vector<std::int64_t> notice_ids_;    // les notifications montrées, dans l'ordre de l'écran
     void open_arrivals();
     // Transferts › Paquets .pkg : les paquets des disques (GET /api/v2/images, format « pkg »), leurs outils.
     pbc::Json pk_list_ = pbc::Json::array();
     std::uint64_t pk_at_ = 0;
+    bool pk_loaded_ = false;
+    bool tr_preset_ = false;  // Transferts ouvert depuis la fiche : garder la catégorie et le jeu coché  // première liste reçue : avant, « Recherche des paquets… » et pas « aucun paquet »
     void load_packages();
+    void set_packages(const pbc::Json& list);  // pk_list_ + ses lignes pour Transferts › Copier (tr_pkgs_)
+    std::vector<Item> tr_pkgs_;                // paquets .pkg des disques, comme des éléments (clé « pkg:<chemin> »)
     std::string package_line(const pbc::Json& x) const;
     void open_packages();
     void open_package(const pbc::Json& x);
@@ -804,6 +894,8 @@ private:
     // Réglages « demander où ranger » et « Envoyer vers… par défaut » : ceux du moteur, ou la valeur que l'on vient
     // d'enregistrer tant que l'instantané ne l'a pas encore relue.
     int wh_ask_set_ = -1;
+    int tr_expert_set_ = -1;  // B13 : choix fait ici, avant la prochaine lecture des réglages
+    bool tr_expert() const { return tr_expert_set_ >= 0 ? tr_expert_set_ == 1 : snap_->transfers_expert; }
     std::string send_place_set_;
     bool send_place_pending_ = false;
     bool ask_where() const { return wh_ask_set_ >= 0 ? wh_ask_set_ == 1 : snap_->ask_where; }
@@ -865,6 +957,48 @@ private:
     std::set<std::string> tr_sel_;
     std::set<int> tr_full_off_{3, 7};            // catégories décochées dans la sauvegarde complète
     pbc::Json tr_full_info_, pending_full_info_;
+    // Sauvegarde complète › Restaurer : archives trouvées, puis bilan et plan (lecture seule) de celle choisie.
+    pbc::Json fr_archives_, fr_report_, fr_plan_, pending_fr_archives_, pending_fr_report_, pending_fr_plan_;
+    bool has_pending_fr_archives_ = false, has_pending_fr_report_ = false, has_pending_fr_plan_ = false, fr_loading_ = false;
+    std::uint64_t fr_loaded_ = 0;
+    int fr_stage_ = 0, fr_sel_ = 0, fr_row_ = 0;
+    std::set<std::string> fr_off_;
+    std::map<std::string, std::string> fr_map_;  // profil de l'archive → profil d'ici ("" : ne pas remettre ses parties)
+    bool fr_map_init_ = false;
+    std::map<std::string, std::uint64_t> tr_full_excl_;  // dossiers de /data écartés de la sauvegarde complète (→ taille)
+    std::set<std::string> fr_force_;  // « Remplacer quand même » : catégories où les plus récents ici sont aussi remis
+    // « Sur <autre PS5> » : c'est elle qui lit l'archive et restaure ; ici, son plan puis le suivi de ses tâches.
+    std::string fr_on_, fr_on_name_;
+    pbc::Json fr_peer_, pending_fr_peer_;
+    bool has_pending_fr_peer_ = false, fr_peer_loading_ = false, fr_peer_live_ = false;
+    std::uint64_t fr_peer_at_ = 0;
+    void fr_load(const std::string& on, const std::string& name);
+    void fr_todo();
+    void fr_captures_only(const std::string& place, const std::string& bundle, int n);  // B7
+    // 29/11 (propriétaire : « pas du tout ») : l'écran à cocher de la sauvegarde complète, qui reste ouvert ; ✕ coche,
+    // □ tout, ○ ferme ; le total suit à chaque coche.
+    struct ChkRow { std::string label, key; std::uint64_t size = 0; };
+    bool chk_open_ = false;
+    std::string chk_title_;
+    std::vector<ChkRow> chk_rows_;
+    int chk_row_ = 0;
+    void draw_checklist(Surface& s);
+    void input_checklist(std::uint32_t k);
+    void fr_trophies(const std::string& from = {}, const std::string& to = {});  // B8 : trophées, plan à blanc puis remise
+    pbc::Json fr_tro_;
+    std::set<std::string> fr_tro_sel_;
+    std::string fr_tro_journal_;  // « À faire toi-même » : étapes guidées, état vérifié sur la console qui restaure
+    void fr_system(const pbc::Json& step);  // Système (expert) : licences ajoutées ; bases et registre à la main
+    void fr_map_ask(std::size_t i);              // Options : associer les profils, un par un
+    void draw_tr_full_restore(Surface& s);
+    void fr_archives_load(bool verifying);              // B22 : la liste des archives, relue (partagée avec Sauvegardes)
+    void draw_fr_rows(Surface& s, int lx, int lw, int y0, int vis, int sel, bool focus);  // B22 : la même liste, ici ou là
+    void input_tr_full_restore(std::uint32_t k);
+    void fr_open_archive();
+    void fr_show(const std::string& place, const std::string& bundle);  // Tâches › Détails › « Voir le bilan »
+    void fr_copy_lost();
+    void fr_menu(const std::string& step);  // ≡ sur le plan : Détails, profils, À faire vous-même…
+    void fr_details(const std::string& cat, bool restore);  // ≡ › Détails : une ligne par jeu, appli, compte, dossier                                                // « Copier ces jeux… » (seulement sur l'interne)
     bool has_pending_full_info_ = false, tr_full_loading_ = false;
     std::uint64_t tr_full_loaded_ = 0;
     // Comment et où vit chaque jeu (GET /api/v2/images) : installation native, image ou dossier, et le
@@ -902,6 +1036,14 @@ private:
     void draw_tr_main(Surface& s);
     void draw_tr_choice(Surface& s);
     void draw_tr_progress(Surface& s);
+    void open_dl_add();  // B14 : Téléchargements › « + Ajouter »
+    void pill(Surface& s, int x, int y, int w, int h, const std::string& text, bool active, std::uint32_t text_col = 0);  // charte C35
+    void dl_view_pills(Surface& s, int active);  // les deux vues (Vue d'ensemble, Gestionnaire), □ pour changer
+    // Gestionnaire des transferts (B14) : onglets En cours (0), En attente (1), Terminés (2), Échecs (3) ; -1 = choisi tout seul.
+    int tr_tab_ = -1;
+    int tr_mgr_tab() const;
+    std::vector<const Task*> tr_mgr_list(int tab) const;
+    void tr_mgr_menu(const Task* cur);
     void draw_tr_full(Surface& s);
     // Transferts › Synchroniser : synchros habituelles (Switch ⇄ Eden), puis « Nouvelle synchro » (côté A, côté B).
     int sy_zone_ = 0, sy_card_ = 0, sy_a_ = 0, sy_b_ = 1;
@@ -917,7 +1059,7 @@ private:
     void tasks_selection_menu();
     void tasks_trash_next(std::vector<std::string> ids, std::size_t i, int done, int failed);
     // Paramètres
-    int set_section_ = 0, set_zone_ = 0, set_row_ = 0;
+    int set_section_ = 1, set_zone_ = 0, set_row_ = 0;  // 1 = Commencer, la première rubrique (29/11)
     void save_theme_copy();
     std::string theme_seen_;  // dernier thème reçu du moteur (appliqué quand il change, ex. choisi depuis le web)
     std::uint64_t theme_local_at_ = 0;

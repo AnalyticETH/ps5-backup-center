@@ -2,6 +2,7 @@
 // Lecture seule de leur fichier d'état : seuls les champs utiles sont repris (titre, état, tailles, fichier, disque) ;
 // leurs comptes et jetons ne sont jamais renvoyés ni écrits dans le journal. Rien n'est jamais écrit chez eux.
 #include "engine.hpp"
+#include "core/ours.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include "core/fs.hpp"
 #include "core/util.hpp"
 #include "images/images.hpp"
+#include "scan/recognizers/title_dir.hpp"
 #include "images/pkg_head.hpp"
 #include "images/pkg_install.hpp"
 #include "core/notify.hpp"
@@ -228,9 +230,9 @@ std::string Engine::apps_dl_move(const Json& b, std::string& error) {
     }
     if (mount.empty()) { error = "disque introuvable"; return ""; }
     const std::int64_t need = it["bytes"].as_int() + (512ll << 20);  // une marge de 512 Mo
-    if (free >= 0 && free < need) { error = "pas assez de place sur " + label; return ""; }
+    if (free >= 0 && free < need) { error = msgf("pas assez de place sur %s", label); return ""; }
     const std::string dst_dir = images::games_root(mount), name(fs::basename(path)), dst = fs::join(dst_dir, name);
-    if (fs::exists(fs::host(dst))) { error = "un fichier du même nom est déjà là : " + dst; return ""; }
+    if (fs::exists(fs::host(dst))) { error = msgf("un fichier du même nom est déjà là : %s", dst); return ""; }
     if (from.empty()) { error = "disque de départ inconnu"; return ""; }
     fs::mkdirs(fs::host(dst_dir));
     Json r = Json::object();
@@ -289,9 +291,9 @@ bool Engine::package_delete(const Json& b, std::string& error) {
     if (path.empty() || path[0] != '/' || path.find("/../") != std::string::npos || path.rfind("/user/", 0) == 0 || path.rfind("/system", 0) == 0) { error = "chemin invalide"; return false; }
     images::Info i;
     std::string e;
-    if (!images::inspect(path, i, e, false) || i.kind != images::Kind::fpkg) { error = "ce n'est pas un paquet .pkg : " + path; return false; }
+    if (!images::inspect(path, i, e, false) || i.kind != images::Kind::fpkg) { error = msgf("ce n'est pas un paquet .pkg : %s", path); return false; }
     if (!i.title_id.empty() && images::running_title() == i.title_id) { error = "le jeu de ce paquet est ouvert : fermez-le d'abord"; return false; }
-    if (::unlink(fs::host(path).c_str()) != 0) { error = "suppression impossible : " + path; return false; }
+    if (::unlink(fs::host(path).c_str()) != 0) { error = msgf("suppression impossible : %s", path); return false; }
     log("paquet supprimé : %s (%s)", path.c_str(), i.title_id.c_str());
     return true;
 }
@@ -300,12 +302,43 @@ bool Engine::package_delete(const Json& b, std::string& error) {
 // reste), comme la copie de fin d'un téléchargement BitTorrent. Une autre PS5 : dans son dossier de jeux (« homebrew » de
 // l'endroit choisi), là où Kraken Mount et la liste des paquets les trouvent ; un NAS ou un nuage : « <racine>/Paquets .pkg ».
 std::string Engine::package_send(const Json& b, std::string& error) {
-    const std::string path = b["path"].as_string();
+    // « installed » : le numéro d'un jeu installé par la console ; son app.pkg est cherché sur l'interne et le stockage étendu.
+    const std::string path = b["installed"].is_string() ? scan::installed_pkg(b["installed"].as_string()) : b["path"].as_string();
+    if (b["installed"].is_string() && path.empty()) { error = "jeu installé introuvable sur cette PS5"; return ""; }
     images::Info i;
     std::string e;
     // « game » (Installer… sur une autre PS5) : un jeu qui se monte (image, dossier) part aussi, dans son dossier de jeux.
     const bool game = b["game"].as_bool();
-    if (path.empty() || !images::inspect(path, i, e, false)) { error = "jeu introuvable : " + path; return ""; }
+    const bool native = !game && (path.rfind("/user/app/", 0) == 0 || path.rfind("/mnt/ext0/user/app/", 0) == 0 || path.rfind("/mnt/ext1/user/app/", 0) == 0) && fs::exists(fs::host(path));
+    if (path.empty() || (!images::inspect(path, i, e, false) && !native)) { error = msgf("jeu introuvable : %s", path); return ""; }
+    // « move » : déplacer un jeu installé par la console. Copie vérifiée, (autre PS5 : installation là-bas demandée et
+    // acceptée), puis désinstallation ici, ses parties sauvegardées d'abord. Confirmé comme une désinstallation.
+    const bool move = b["move"].as_bool();
+    if (move && !native) { error = "seul un jeu installé par la console se déplace ainsi"; return ""; }
+    if (move && b["confirm"].as_string() != "DESINSTALLER") { error = "confirmation manquante"; return ""; }
+    std::string native_tid;
+    // Jeu installé par la console : son paquet /user/app/<ID>/app.pkg part sous le nom « Titre [ID] [vVersion].pkg » (copie seulement).
+    std::string as;
+    if (native) {
+        const std::string id(fs::basename(fs::dirname(path)));
+        native_tid = id;
+        if (scan::installed_pkg(id) != path) { error = "seul le paquet d'un jeu installé (app.pkg) peut partir"; return ""; }
+        std::string tid, title;
+        int cat = 0;
+        const std::string meta = scan::installed_meta(id);
+        if (id.rfind("CUSA", 0) == 0) title = scan::sfo_title(meta + "/param.sfo");
+        else scan::read_param(meta + "/param.json", tid, title, cat);
+        std::string clean;
+        for (char c : title.empty() ? id : title) clean += (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || static_cast<unsigned char>(c) < 32) ? ' ' : c;
+        for (std::size_t k; (k = clean.find("  ")) != std::string::npos;) clean.erase(k, 1);  // « Titre: Sous-titre » → « Titre Sous-titre »
+        while (!clean.empty() && (clean.back() == ' ' || clean.back() == '.')) clean.pop_back();
+        if (clean.size() > 120) clean.resize(120);
+        // Même forme que les paquets rangés à la main sur les clés : « Titre [PPSA…] [v01.000.000].pkg ».
+        std::string ver;
+        for (char c : scan::installed_version(id)) if ((c >= '0' && c <= '9') || c == '.') ver += c;
+        as = (clean.empty() || clean == id ? id : clean + " [" + id + "]") + (ver.empty() || ver.size() > 16 ? "" : " [v" + ver + "]") + ".pkg";
+        i.kind = images::Kind::fpkg;
+    }
     if (game ? i.kind == images::Kind::unknown : i.kind != images::Kind::fpkg) { error = game ? "ce format ne s'installe pas : " + path : "ce n'est pas un paquet .pkg : " + path; return ""; }
     if (game && !i.title_id.empty() && images::running_title() == i.title_id) { error = "le jeu est ouvert : fermez-le d'abord"; return ""; }
     std::string src = "internal";
@@ -320,7 +353,11 @@ std::string Engine::package_send(const Json& b, std::string& error) {
         std::string inst, place;
         if (dst.rfind("peer:", 0) == 0 && store::parse_peer_id(dst, inst, place)) dst = "peerfiles:" + inst + ":" + place;
     }
-    if (dst.rfind("peerfiles:", 0) != 0 && dst.rfind("remote:", 0) != 0) { error = "seulement vers un NAS, le nuage ou une autre PS5 (pour un disque d'ici : Copier ou déplacer)"; return ""; }
+    const bool local = dst.rfind("peerfiles:", 0) != 0 && dst.rfind("remote:", 0) != 0;
+    if (local && as.empty()) { error = "seulement vers un NAS, le nuage ou une autre PS5 (pour un disque d'ici : Copier ou déplacer)"; return ""; }
+    if (move && local) { error = "pour changer de disque sur cette PS5 : Paramètres de la console › Stockage (elle déplace ses jeux elle-même)"; return ""; }
+    if (move && pbc::is_ours(native_tid)) { error = "Backup Center et PS5 Center ne se déplacent pas d'ici"; return ""; }
+    if (local && dst == src && path.rfind("/mnt/ext", 0) != 0) { error = "le jeu est déjà sur ce disque : choisissez un autre disque, le NAS ou le nuage"; return ""; }
     if (game && dst.rfind("peerfiles:", 0) != 0) { error = "un jeu s'installe sur un disque de cette console ou sur une autre PS5, pas sur un NAS"; return ""; }
     if (read_only_place(dst)) { error = "partage en lecture seule"; return ""; }
     std::string root;
@@ -330,7 +367,8 @@ std::string Engine::package_send(const Json& b, std::string& error) {
         if (f["id"].as_string() == dst) { root = f["root"].as_string(); found = true; }
     if (!found) { error = "appareil introuvable ou éteint"; return ""; }
     while (!root.empty() && root.back() == '/') root.pop_back();
-    const std::string dst_dir = dst.rfind("peerfiles:", 0) == 0 ? root + "/homebrew" : root + "/Paquets .pkg";
+    const std::string dst_dir = local ? (root == "/user" ? std::string("/data") : root) + "/homebrew"
+                              : dst.rfind("peerfiles:", 0) == 0 ? root + "/homebrew" : root + "/Paquets .pkg";
     Json r = Json::object();
     r.set("src_place", src);
     r.set("src_dir", std::string(fs::dirname(path)));
@@ -340,10 +378,36 @@ std::string Engine::package_send(const Json& b, std::string& error) {
     names.push(std::string(fs::basename(path)));
     r.set("names", names);
     r.set("move", false);
+    if (!as.empty()) r.set("as", as);
     const std::string id = files_copy(r, error);
     if (!id.empty()) log("paquet envoyé : %s → %s%s", path.c_str(), dst.c_str(), dst_dir.c_str());
     // « L'envoyer sur <PS5> et l'y installer » : une fois la copie vérifiée, l'autre PS5 l'installe par sa console.
-    if (!id.empty() && b["install"].as_bool() && dst.rfind("peerfiles:", 0) == 0 && link_) {
+    // Désinstallé ici seulement après la copie vérifiée (et, vers une autre PS5, l'installation acceptée là-bas).
+    auto uninstall_here = [this, tid = native_tid](const std::string& title) {
+        Json u = Json::object();
+        u.set("title_id", tid);
+        u.set("delete_source", false);
+        u.set("confirm", "DESINSTALLER");
+        std::string err;
+        const bool ok = uninstall_game(u, err);
+        log("déplacement : %s désinstallé ici — %s", tid.c_str(), ok ? "lancé" : err.c_str());
+        if (!ok) notify::send(ui_text("Déplacement : désinstallation refusée"), title + " : " + err);
+    };
+    if (!id.empty() && move && dst.rfind("peerfiles:", 0) != 0) {  // NAS, nuage : le .pkg y reste, à réinstaller plus tard
+        const std::string title = i.title.empty() ? as : i.title;
+        std::thread([this, id, title, uninstall_here] {
+            for (int k = 0; k < 7200 && !quit_; ++k) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                tasks::Task t;
+                if (!queue_->get(id, t)) continue;
+                if (t.state == tasks::State::failed || t.state == tasks::State::cancelled) { notify::send(ui_text("Déplacement arrêté : rien n'a été désinstallé"), title); return; }
+                if (t.state != tasks::State::done) continue;
+                uninstall_here(title);
+                return;
+            }
+        }).detach();
+    }
+    if (!id.empty() && (b["install"].as_bool() || move) && dst.rfind("peerfiles:", 0) == 0 && link_) {
         std::string inst, place;
         {
             const std::string rest = dst.substr(10);
@@ -351,13 +415,13 @@ std::string Engine::package_send(const Json& b, std::string& error) {
             inst = rest.substr(0, c);
             place = c == std::string::npos ? std::string() : rest.substr(c + 1);
         }
-        const std::string name(fs::basename(path)), title = i.title.empty() ? name : i.title;
-        std::thread([this, id, inst, place, name, title] {
+        const std::string name = as.empty() ? std::string(fs::basename(path)) : as, title = i.title.empty() ? name : i.title;
+        std::thread([this, id, inst, place, name, title, move, uninstall_here] {
             for (int k = 0; k < 7200 && !quit_; ++k) {  // la copie : jusqu'à 4 h
                 std::this_thread::sleep_for(std::chrono::seconds(2));
                 tasks::Task t;
                 if (!queue_->get(id, t)) continue;
-                if (t.state == tasks::State::failed || t.state == tasks::State::cancelled) return;
+                if (t.state == tasks::State::failed || t.state == tasks::State::cancelled) { if (move) notify::send(ui_text("Déplacement arrêté : rien n'a été désinstallé"), title); return; }
                 if (t.state != tasks::State::done) continue;
                 Json places, out;
                 std::string err, mount;
@@ -369,6 +433,7 @@ std::string Engine::package_send(const Json& b, std::string& error) {
                 const bool ok = err.empty() && link_->call(inst, "POST", "/api/v2/packages/install", req, out, err);
                 log("paquet installé sur l'autre PS5 : %s — %s", name.c_str(), ok ? "demandé" : err.c_str());
                 notify::send(ok ? "Installation demandée sur l'autre PS5" : "Installation refusée sur l'autre PS5", ok ? title : title + " : " + err);
+                if (move) { if (ok) uninstall_here(title); else notify::send(ui_text("Déplacement arrêté : rien n'a été désinstallé"), title); }
                 return;
             }
         }).detach();
@@ -476,13 +541,13 @@ Json Engine::install_here(const Json& b, std::string& error) {
     const std::string path = b["path"].as_string();
     images::Info i;
     std::string e;
-    if (path.empty() || !fs::exists(fs::host(path))) { error = "jeu introuvable : " + path; return Json(); }
+    if (path.empty() || !fs::exists(fs::host(path))) { error = msgf("jeu introuvable : %s", path); return Json(); }
     if (!images::inspect(path, i, e, false)) { i = images::Info{}; i.path = path; i.kind = images::kind_of(path); }  // illisible : d'après l'extension
     // .pkg Kraken : notre moteur l'inscrit et le lance depuis le paquet (kraken.cpp) ; avec Kraken Mount installé
     // (Paramètres › Montage des jeux), il est seulement rangé dans le dossier de jeux, comme une image pour ShadowMount.
     const bool theirs = i.kind == images::Kind::fpkg && pkg_uses() == "theirs";
     if (i.kind == images::Kind::fpkg && !theirs) return kraken_mount(path, i.title_id, error);
-    if (i.kind == images::Kind::unknown) { error = "ce format ne se monte pas : " + path; return Json(); }
+    if (i.kind == images::Kind::unknown) { error = msgf("ce format ne se monte pas : %s", path); return Json(); }
     std::string mount;
     {
         MuGuard l(mu_, __FILE__, __LINE__);
@@ -498,7 +563,7 @@ Json Engine::install_here(const Json& b, std::string& error) {
         return out;
     }
     if (!i.title_id.empty() && images::running_title() == i.title_id) { error = "le jeu est ouvert : fermez-le d'abord"; return Json(); }
-    if (fs::exists(fs::host(dst))) { error = "un jeu du même nom est déjà dans le dossier de jeux : " + dst; return Json(); }
+    if (fs::exists(fs::host(dst))) { error = msgf("un jeu du même nom est déjà dans le dossier de jeux : %s", dst); return Json(); }
     fs::mkdirs(fs::host(root));
     if (::rename(fs::host(path).c_str(), fs::host(dst).c_str()) != 0) { error = std::string("rangement impossible : ") + std::strerror(errno); return Json(); }
     // Un téléchargement d'Orbit / BlackBox : leur liste garde l'ancien chemin, on retient le nouveau (comme « Déplacer vers… »).
@@ -529,7 +594,7 @@ std::string Engine::install_from(const Json& b, std::string& error) {
     if (how != "mount" && how != "console") { error = "manière d'installer inconnue"; return ""; }
     auto ends = [&](const char* x) { const std::size_t n = std::strlen(x); return name.size() > n && strcasecmp(name.c_str() + name.size() - n, x) == 0; };
     const bool pkg = !dir && ends(".pkg");
-    if (!dir && !pkg && !ends(".exfat") && !ends(".ffpkg") && !ends(".ffpfsc") && !ends(".ffpfs")) { error = "ce format ne s'installe pas : " + name; return ""; }
+    if (!dir && !pkg && !ends(".exfat") && !ends(".ffpkg") && !ends(".ffpfsc") && !ends(".ffpfs")) { error = msgf("ce format ne s'installe pas : %s", name); return ""; }
     if (how == "console" && !pkg) { error = "seul un .pkg s'installe par la console"; return ""; }
     // Format : l'image telle quelle, le .pkg (monté ou par la console), ou l'image convertie en .pkg sur la PS5 cible.
     std::string as = b["as"].as_string();
@@ -561,7 +626,7 @@ std::string Engine::install_from(const Json& b, std::string& error) {
         std::string why;
         if (peer) { error = "conversion : seulement sur cette PS5 pour l'instant"; return ""; }
         if (b["platform"].as_string() == "ps4" || path.find("CUSA") != std::string::npos) { error = "jeu PS4 : la conversion fabrique un .pkg PS5"; return ""; }
-        if (!pkg_ok_at(dst, why)) { error = ".pkg impossible ici : " + why; return ""; }
+        if (!pkg_ok_at(dst, why)) { error = msgf(".pkg impossible ici : %s", msg_text(why)); return ""; }
     }
     const std::string dst_dir = peer ? std::string("/homebrew") : images::games_root(mount);
     Json r = Json::object();
@@ -572,8 +637,14 @@ std::string Engine::install_from(const Json& b, std::string& error) {
     Json names = Json::array();
     names.push(name);
     r.set("names", names);
-    // La source reste, sauf un fichier d'attente d'un envoi depuis le PC (retiré après la copie vérifiée).
-    r.set("move", b["move"].as_bool() && path.rfind("/data/pbc-upload/", 0) == 0);
+    // La source reste, sauf un fichier d'attente d'un envoi depuis le PC, ou un jeu d'un disque de cette PS5 quand on a
+    // choisi « Le retirer une fois la copie vérifiée » (Installer… › L'installer sur…) : retiré après la copie vérifiée.
+    bool local_src = false;
+    {
+        MuGuard l(mu_, __FILE__, __LINE__);
+        for (const auto& p : places_) if (p.id == sp && (p.type == Place::Type::internal || p.type == Place::Type::usb)) local_src = true;
+    }
+    r.set("move", b["move"].as_bool() && (path.rfind("/data/pbc-upload/", 0) == 0 || local_src));
     const std::string id = files_copy(r, error);
     if (id.empty()) return "";
     log("installer depuis %s : %s → %s%s (%s)", sp.c_str(), path.c_str(), dst.c_str(), dst_dir.c_str(), how.c_str());
@@ -604,7 +675,7 @@ bool game_file_name(const std::string& name) {
 // Où écrire un fichier envoyé depuis le PC : le dossier de jeux du disque choisi (cette PS5) ; pour une autre PS5, un
 // dossier d'attente sur l'interne d'ici, /data/pbc-upload (la copie vers elle suit, puis ce fichier est retiré).
 bool Engine::upload_path(const std::string& place, const std::string& name, std::string& path, std::string& error) {
-    if (name.empty() || !files::safe_name(name) || !game_file_name(name)) { error = "seulement une image de jeu ou un .pkg : " + name; return false; }
+    if (name.empty() || !files::safe_name(name) || !game_file_name(name)) { error = msgf("seulement une image de jeu ou un .pkg : %s", name); return false; }
     if (place.rfind("peerfiles:", 0) == 0 || place.rfind("peer:", 0) == 0) { path = "/data/pbc-upload/" + name; return true; }  // hors de notre dossier (Fichiers n'y copie pas)
     if (place.rfind("remote:", 0) == 0) { error = "un jeu s'installe sur une PS5 (un de ses disques), pas sur un NAS ni le nuage"; return false; }
     std::string mount;
@@ -625,7 +696,7 @@ Json Engine::upload_done(const Json& b, std::string& error) {
     if (!upload_path(place, name, path, error)) return Json();
     fs::Entry st;
     if (!fs::stat(fs::host(path + ".part"), st) || st.size != static_cast<std::uint64_t>(b["size"].as_int())) { error = "envoi incomplet : reprenez-le"; return Json(); }
-    if (fs::exists(fs::host(path))) { error = "un fichier du même nom est déjà là : " + path; return Json(); }
+    if (fs::exists(fs::host(path))) { error = msgf("un fichier du même nom est déjà là : %s", path); return Json(); }
     if (::rename(fs::host(path + ".part").c_str(), fs::host(path).c_str()) != 0) { error = std::string("rangement impossible : ") + std::strerror(errno); return Json(); }
     log("envoi depuis le PC : %s (%llu octets) → %s", name.c_str(), static_cast<unsigned long long>(st.size), path.c_str());
     Json out = Json::object();
@@ -657,9 +728,9 @@ Json Engine::package_install(const Json& b, std::string& error) {
     const std::string path = b["path"].as_string();
     images::Info i;
     std::string e;
-    if (path.empty() || !images::inspect(path, i, e, false) || i.kind != images::Kind::fpkg) { error = "ce n'est pas un paquet .pkg : " + path; return Json(); }
+    if (path.empty() || !images::inspect(path, i, e, false) || i.kind != images::Kind::fpkg) { error = msgf("ce n'est pas un paquet .pkg : %s", path); return Json(); }
     const std::string run = images::running_title();
-    if (!run.empty() && run != "PPSA99950") { error = "un jeu est ouvert : fermez-le avant d'installer"; return Json(); }
+    if (!run.empty() && !pbc::is_ours(run)) { error = "un jeu est ouvert : fermez-le avant d'installer"; return Json(); }
     const std::string cid = i.content_id;  // lu dans l'en-tête par inspect
     if (cid.empty()) { error = "paquet sans identifiant de contenu : la console ne peut pas l'installer"; return Json(); }
     if (!pkginst::install(path, cid, i.title, error)) { log("installer un paquet : %s — %s", path.c_str(), error.c_str()); return Json(); }

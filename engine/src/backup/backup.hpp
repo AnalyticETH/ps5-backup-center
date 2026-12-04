@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,9 @@ struct Request {
     std::string disk_id;          // témoin du disque de destination
     std::string bundle_name;      // fixé à la création ; réutilisé à la reprise
     store::Store* store = nullptr; // appareil de destination ; nul = disque de la console
+    // B23 (29/11) : d'autres connexions vers le même appareil réseau, pour envoyer les petits fichiers à plusieurs (vide :
+    // un seul envoi à la fois, comme avant). Chaque appel ouvre une connexion à part.
+    std::function<std::unique_ptr<store::Store>(std::string&)> open_extra;
     std::string remote_id;         // appareil réseau enregistré (ouvert par la tâche)
     int keep = 0;                  // rétention : versions gardées par élément (0 = toutes)
     // Rangement « par plateforme » : les images de sauvegarde vont directement dans le dossier
@@ -52,6 +56,8 @@ struct Request {
     bool flat = false;
     std::string origin;            // qui l'a lancée : vide = l'utilisateur, « plan:<nom> », « sync »
     std::string console_id, console_name;  // la PS5 qui fait la copie (notée au manifeste : « faite par … »)
+    std::string console_firmware;          // son système (Système expert : registre remis seulement sur le même)
+    std::string console_link;              // son identifiant stable (gardé sur disque) : « même PS5 » d'un démarrage à l'autre
 };
 
 // Rangement « par plateforme » (rangement classique d'un NAS).
@@ -67,6 +73,8 @@ struct Result {
     std::uint64_t bytes = 0;
     unsigned files = 0, skipped = 0;
     std::string error;
+    std::vector<std::string> changed;  // sauvegarde complète : fichiers qui bougeaient pendant la copie, laissés de côté
+    std::vector<std::string> unreadable;  // sauvegarde complète : fichiers que la console refuse de lire (droits), laissés de côté
 };
 
 // Nom de dossier lisible et unique : « <titre> - <composants> - <date> [<id>].pbck ».
@@ -96,6 +104,12 @@ struct RestoreRequest {
     std::vector<Part> parts;      // vide = tout
     std::string target;           // vide = emplacements d'origine (restore_to) ; sinon un dossier neuf
     bool overwrite = false;       // false : refuse d'écraser un fichier existant
+    // Sauvegarde complète de la PS5 (assistant « Restaurer ») : seulement ces catégories, dans l'ordre sûr ;
+    // un fichier plus récent sur la console est gardé ; ce qui va être remplacé est d'abord copié dans `safety_dir`.
+    std::vector<std::string> categories;
+    bool same_console = false;
+    std::string safety_dir;
+    std::vector<std::string> force_newer;  // « Remplacer quand même » : ces catégories remettent aussi les plus récents ici
 };
 Result restore(const RestoreRequest& req, const ProgressFn& progress, const std::atomic<bool>& stop);
 

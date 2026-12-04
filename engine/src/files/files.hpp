@@ -23,6 +23,7 @@ struct Request {
     store::Store* dst = nullptr;
     std::string dst_dir;              // dossier d'arrivée (créé s'il manque)
     bool move = false;
+    std::string as;                   // un seul élément coché : son nom à l'arrivée (ex. app.pkg → « Titre [ID].pkg »)
     // Journal de la copie (fichier hôte du moteur) : une ligne par fichier fait (« C » copié, « S » déjà là et
     // identique) et par dossier créé (« D »). Sert à reprendre sans tout relire, et à « Retirer les fichiers copiés ».
     std::string journal;

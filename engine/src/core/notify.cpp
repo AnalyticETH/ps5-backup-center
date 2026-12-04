@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "core/util.hpp"
 
@@ -30,14 +31,25 @@ namespace pbc::notify {
 // file://, cxml://). Le bandeau normal reste celui sans icône.
 static const char* const our_icon = "";
 
+namespace {
+std::mutex filter_mu;
+std::function<bool(const std::string&, const std::string&)> filter;
+}
+void set_filter(std::function<bool(const std::string&, const std::string&)> f) { std::lock_guard<std::mutex> l(filter_mu); filter = std::move(f); }
+
 void send_with_icon(const std::string& title, const std::string& detail, const std::string& icon_uri) {
-    log("notification: %s | %s%s%s", title.c_str(), detail.c_str(), icon_uri.empty() ? "" : " | icône ", icon_uri.c_str());
+    std::function<bool(const std::string&, const std::string&)> f;
+    { std::lock_guard<std::mutex> l(filter_mu); f = filter; }
+    if (f && !f(title, detail)) { log("notification tue : %s", title.c_str()); return; }
+    // 4/12 : le texte montré, sans le texte fixe ni les paramètres d'un message du moteur (après \x1f : gardés par le filtre).
+    const std::string title_s = msg_text(title), detail_s = msg_text(detail);
+    log("notification: %s | %s%s%s", title_s.c_str(), detail_s.c_str(), icon_uri.empty() ? "" : " | icône ", icon_uri.c_str());
 #if defined(PBCK_PS5)
     if (!sceKernelSendNotificationRequest) return;
     NotifyRequest r;
     std::memset(&r, 0, sizeof r);
-    if (detail.empty()) std::snprintf(r.message, sizeof r.message, "%s", title.c_str());
-    else std::snprintf(r.message, sizeof r.message, "%s\n%s", title.c_str(), detail.c_str());
+    if (detail_s.empty()) std::snprintf(r.message, sizeof r.message, "%s", title_s.c_str());
+    else std::snprintf(r.message, sizeof r.message, "%s\n%s", title_s.c_str(), detail_s.c_str());
     if (!icon_uri.empty()) {
         r.use_icon_uri = 1;
         std::snprintf(r.icon_uri, sizeof r.icon_uri, "%s", icon_uri.c_str());
@@ -47,5 +59,15 @@ void send_with_icon(const std::string& title, const std::string& detail, const s
 }
 
 void send(const std::string& title, const std::string& detail) { send_with_icon(title, detail, our_icon); }
+
+namespace {
+thread_local bool g_urgent = false;
+}
+bool urgent() { return g_urgent; }
+void send_urgent(const std::string& title, const std::string& detail) {
+    g_urgent = true;
+    send_with_icon(title, detail, our_icon);
+    g_urgent = false;
+}
 
 }  // namespace pbc::notify

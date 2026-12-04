@@ -123,18 +123,25 @@ Copied pump(store::Reader& r, store::Writer& w, const std::function<void(std::ui
     return c;
 }
 
+// Fichiers techniques des NAS et des ordinateurs, jamais recopiés quand on copie un dossier : vignettes et index de
+// Synology (@eaDir), corbeilles de partage (#recycle, #snapshot), fichiers du Finder et de Windows. Un élément coché
+// lui-même est toujours copié.
+bool device_junk(const std::string& n) {
+    return n == "@eaDir" || n == "#recycle" || n == "#snapshot" || n == ".DS_Store" || n == "Thumbs.db" || n == "desktop.ini" || n.rfind("._", 0) == 0;
+}
+
 // Tout ce qu'il y a sous les éléments cochés : fichiers (taille) et dossiers (pour les recréer, et pour le déplacement).
 bool collect(store::Store& st, const std::string& root, const std::string& rel, std::vector<Item>& files,
              std::vector<std::string>& dirs, std::string& error, int depth = 0) {
-    if (depth > 64) { error = "dossiers trop imbriqués : " + rel; return false; }
+    if (depth > 64) { error = msgf("dossiers trop imbriqués : %s", rel); return false; }
     fs::Entry e;
-    if (!st.stat(join(root, rel), e)) { error = "introuvable : " + rel; return false; }
+    if (!st.stat(join(root, rel), e)) { error = msgf("introuvable : %s", rel); return false; }
     if (!e.dir) { files.push_back({rel, e.size}); return true; }
     dirs.push_back(rel);
     std::vector<fs::Entry> es;
-    if (!st.list(join(root, rel), es)) { error = "dossier illisible : " + rel; return false; }
+    if (!st.list(join(root, rel), es)) { error = msgf("dossier illisible : %s", rel); return false; }
     for (const auto& c : es) {
-        if (!safe_name(c.name)) continue;
+        if (!safe_name(c.name) || device_junk(c.name)) continue;
         if (c.dir) { if (!collect(st, root, join(rel, c.name), files, dirs, error, depth + 1)) return false; }
         else files.push_back({join(rel, c.name), c.size});
     }
@@ -198,9 +205,10 @@ Result run(const Request& req, const backup::ProgressFn& progress, std::atomic<b
     std::vector<std::string> dirs;
     stage("liste");
     for (const auto& name : req.names) {
-        if (!safe_name(name)) { res.error = "nom invalide : " + name; return res; }
+        if (!safe_name(name)) { res.error = msgf("nom invalide : %s", name); return res; }
         if (!collect(*req.src, req.src_dir, name, files, dirs, res.error)) return res;
     }
+    if (!req.as.empty() && (!safe_name(req.as) || req.names.size() != 1)) { res.error = msgf("nom invalide : %s", req.as); return res; }
     backup::Progress p;
     p.files_total = static_cast<unsigned>(files.size());
     for (const auto& f : files) p.bytes_total += f.size;
@@ -229,7 +237,7 @@ Result run(const Request& req, const backup::ProgressFn& progress, std::atomic<b
     for (const auto& f : files) {
         if (interrupt) { res.error = "arrêt demandé"; return res; }
         const std::string src_path = join(req.src_dir, f.rel);
-        std::string dst_path = join(req.dst_dir, f.rel);
+        std::string dst_path = join(req.dst_dir, !req.as.empty() && f.rel == req.names[0] ? req.as : f.rel);
         p.current = f.rel;
         if (progress) progress(p);
         fs::Entry de;
@@ -426,48 +434,49 @@ bool cleanup(store::Store& dst, const std::string& journal, Json& report, std::s
     return true;
 }
 
+// 29/11 : effacer au fur et à mesure, dossier par dossier (le plus profond d'abord), au lieu de tout lister avant de
+// commencer. Sur un NAS, deux archives de milliers de fichiers demandaient des minutes de liste ; une pause (partie en
+// cours) faisait tout reprendre de zéro et rien n'était jamais effacé. Maintenant chaque reprise repart de ce qui reste.
 Result remove_items(store::Store& st, const std::string& dir, const std::vector<std::string>& names,
                     const backup::ProgressFn& progress, std::atomic<bool>& interrupt) {
     Result res;
-    std::vector<Item> files;
-    std::vector<std::string> dirs;
-    stage("liste (suppression)");
-    for (const auto& name : names) {
-        if (!safe_name(name)) { res.error = "nom invalide : " + name; return res; }
-        if (!collect(st, dir, name, files, dirs, res.error)) return res;
-    }
+    for (const auto& name : names)
+        if (!safe_name(name)) { res.error = msgf("nom invalide : %s", name); return res; }
     backup::Progress p;
-    p.files_total = static_cast<unsigned>(files.size());
-    for (const auto& f : files) p.bytes_total += f.size;
-    if (progress) progress(p);
+    p.files_total = 0;  // inconnu d'avance : l'avancement compte ce qui est déjà effacé
     Json errors = Json::array();
     int n_files = 0, n_dirs = 0;
     std::uint64_t bytes = 0;
-    for (const auto& f : files) {
-        if (interrupt) { res.error = "arrêt demandé"; return res; }
-        const std::string path = join(dir, f.rel);
-        stage("suppression", f.rel);
-        p.current = f.rel;
-        if (st.remove(path)) { ++n_files; bytes += f.size; }
-        else { Json x = Json::object(); x.set("file", f.rel); x.set("error", "suppression impossible"); errors.push(x); }
-        ++p.files_done;
-        p.bytes_done += f.size;
-        if (progress) progress(p);
-    }
-    // Dossiers : du plus profond au moins profond, puis les dossiers cochés eux-mêmes.
-    std::vector<std::string> all = dirs;
-    for (const auto& name : names) {
+    bool stopped = false;
+    std::function<void(const std::string&, int)> wipe = [&](const std::string& rel, int depth) {
+        if (stopped) return;
+        if (interrupt) { stopped = true; return; }
+        if (depth > 64) { Json x = Json::object(); x.set("file", rel); x.set("error", "dossiers trop imbriqués"); errors.push(x); return; }
         fs::Entry e;
-        if (st.stat(join(dir, name), e) && e.dir && std::find(all.begin(), all.end(), name) == all.end()) all.push_back(name);
-    }
-    std::sort(all.begin(), all.end(), [](const std::string& a, const std::string& b) {
-        return std::count(a.begin(), a.end(), '/') > std::count(b.begin(), b.end(), '/');
-    });
-    for (const auto& d : all) {
-        if (interrupt) { res.error = "arrêt demandé"; return res; }
-        if (st.remove(join(dir, d))) ++n_dirs;
-        else { Json x = Json::object(); x.set("file", d + "/"); x.set("error", "dossier non vide ou protégé"); errors.push(x); }
-    }
+        if (!st.stat(join(dir, rel), e)) return;  // déjà parti (reprise)
+        if (!e.dir) {
+            stage("suppression", rel);
+            p.current = rel;
+            if (st.remove(join(dir, rel))) { ++n_files; bytes += e.size; ++p.files_done; p.bytes_done += e.size; }
+            else { Json x = Json::object(); x.set("file", rel); x.set("error", "suppression impossible"); errors.push(x); }
+            if (progress && (p.files_done % 20 == 0)) progress(p);
+            return;
+        }
+        std::vector<fs::Entry> es;
+        if (!st.list(join(dir, rel), es)) { Json x = Json::object(); x.set("file", rel + "/"); x.set("error", "dossier illisible"); errors.push(x); return; }
+        for (const auto& c : es) {
+            if (stopped) return;
+            if (!safe_name(c.name)) continue;
+            wipe(join(rel, c.name), depth + 1);
+        }
+        if (stopped) return;
+        if (st.remove(join(dir, rel))) ++n_dirs;
+        else { Json x = Json::object(); x.set("file", rel + "/"); x.set("error", "dossier non vide ou protégé"); errors.push(x); }
+    };
+    stage("suppression");
+    for (const auto& name : names) wipe(name, 0);
+    if (progress) progress(p);
+    if (stopped) { res.error = "arrêt demandé"; return res; }
     stage("fin");
     res.report = Json::object();
     res.report.set("removed_files", n_files);

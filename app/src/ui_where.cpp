@@ -178,7 +178,7 @@ void Ui::draw_where(Surface& s) {
         device_card(s, c, p.x, py, cw, ch, on, p.id == def_id);
     }
     if (scroll > 0 || more) s.text(font_, x + w - 360, top - 34, tr("Haut / bas pour voir la suite"), small, color::muted);
-    if (!popup_) draw_footer(s, {{0, tr("Ranger ici")}, {-1, tr("Haut / bas")}, {-1, tr("Gauche / droite")}, {1, tr("Fermer")}});
+    if (!popup_) draw_footer(s, {{0, tr("Ranger ici")}, {1, tr("Fermer")}});
 }
 
 void Ui::input_where(std::uint32_t k) {

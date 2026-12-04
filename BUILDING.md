@@ -1,4 +1,4 @@
-# Build 3.2.0 on macOS
+# Build 3.3.0 on macOS
 
 The public source includes the frozen application and engine, vendored dependencies and pre-generated package assets. The source export adapts the internal compiler paths to environment variables. A clean build of this public wrapper is still to be validated.
 

@@ -12,6 +12,7 @@ bool Session::available() const { return false; }
 bool Session::start(const Config&, std::string& err) { err = "BitTorrent indisponible dans cette version"; return false; }
 void Session::stop() {}
 void Session::configure(const Config&) {}
+void Session::network_changed() {}
 std::string Session::add(const std::string&, const std::string&, std::string& err) { err = "BitTorrent indisponible dans cette version"; return {}; }
 bool Session::pause(const std::string&, std::string& err) { err = "BitTorrent indisponible"; return false; }
 bool Session::resume(const std::string&, std::string& err) { err = "BitTorrent indisponible"; return false; }
@@ -131,20 +132,20 @@ bool block_range(const std::string& in, lt::address& first, lt::address& last, s
     if (dash != std::string::npos) {
         first = lt::make_address(e.substr(0, dash), ec);
         if (!ec) last = lt::make_address(e.substr(dash + 1), ec);
-        if (ec || !first.is_v4() || !last.is_v4() || first.to_v4().to_uint() > last.to_v4().to_uint()) { err = "plage invalide : " + e; return false; }
+        if (ec || !first.is_v4() || !last.is_v4() || first.to_v4().to_uint() > last.to_v4().to_uint()) { err = msgf("plage invalide : %s", msg_text(e)); return false; }
         return true;
     }
     if (slash != std::string::npos) {
         const int bits = std::atoi(e.substr(slash + 1).c_str());
         const lt::address a = lt::make_address(e.substr(0, slash), ec);
-        if (ec || !a.is_v4() || bits < 8 || bits > 32) { err = "masque invalide (de /8 à /32) : " + e; return false; }
+        if (ec || !a.is_v4() || bits < 8 || bits > 32) { err = msgf("masque invalide (de /8 à /32) : %s", msg_text(e)); return false; }
         const std::uint32_t mask = bits == 32 ? 0xffffffffu : ~((1u << (32 - bits)) - 1u), base = a.to_v4().to_uint() & mask;
         first = lt::address_v4(base);
         last = lt::address_v4(base | ~mask);
         return true;
     }
     first = last = lt::make_address(e, ec);
-    if (ec || !first.is_v4()) { err = "adresse invalide : " + e; return false; }
+    if (ec || !first.is_v4()) { err = msgf("adresse invalide : %s", msg_text(e)); return false; }
     return true;
 }
 void apply_blocklist(lt::session& ses, const Config& c) {
@@ -353,7 +354,7 @@ bool Session::start(const Config& c, std::string& err) {
         fs::mkdirs(fs::host(c.state_dir));
         int port = 0;
         for (int p = c.port_from; p <= c.port_to && p > 0; ++p) if (port_free(p)) { port = p; break; }
-        if (!port) { err = "aucun port libre dans la plage " + std::to_string(c.port_from) + "–" + std::to_string(c.port_to); return false; }
+        if (!port) { err = msgf("aucun port libre dans la plage %d–%d", c.port_from, c.port_to); return false; }
         d_->port = port;
         // Lecture et écriture simples (pread / pwrite) : la projection en mémoire par défaut échoue sur la PS5 pour les gros
         // fichiers (image d'un jeu de 49 Gio partagée : « Cannot allocate memory »).
@@ -411,6 +412,12 @@ void Session::stop() {
     try { d_->ses.reset(); } catch (...) {}
 }
 
+void Session::network_changed() {
+    if (!d_->ses) return;
+    try { d_->ses->reopen_network_sockets(lt::reopen_network_flags_t{}); log("bt: réseau revenu, sockets rouvertes"); }
+    catch (const std::exception& e) { log("bt: réseau : %s", e.what()); }
+}
+
 void Session::configure(const Config& c) {
     if (!d_->ses) return;
     try {
@@ -430,10 +437,10 @@ std::string Session::add(const std::string& src, const std::string& save_dir, st
         lt::error_code ec;
         if (src.rfind("magnet:", 0) == 0) {
             atp = lt::parse_magnet_uri(src, ec);
-            if (ec) { err = "lien magnet illisible : " + ec.message(); return {}; }
+            if (ec) { err = msgf("lien magnet illisible : %s", ec.message()); return {}; }
         } else {
             atp.ti = std::make_shared<lt::torrent_info>(fs::host(src), ec);
-            if (ec) { err = "fichier .torrent illisible : " + ec.message(); return {}; }
+            if (ec) { err = msgf("fichier .torrent illisible : %s", ec.message()); return {}; }
         }
         atp.save_path = fs::host(save_dir.empty() ? d_->cfg.save_dir : save_dir);
         fs::mkdirs(atp.save_path);
@@ -772,7 +779,7 @@ std::string Session::create(const std::string& path, std::string& err) {
     while (p.size() > 1 && p.back() == '/') p.pop_back();
     const auto sl = p.rfind('/');
     if (p.empty() || p == "/" || sl == std::string::npos || sl + 1 >= p.size()) { err = "choisissez un fichier ou un dossier"; return {}; }
-    if (!fs::exists(fs::host(p))) { err = "introuvable : " + p; return {}; }
+    if (!fs::exists(fs::host(p))) { err = msgf("introuvable : %s", p); return {}; }
     auto j = std::make_shared<CreateJob>();
     j->path = p;
     j->name = p.substr(sl + 1);

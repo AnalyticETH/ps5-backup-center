@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- Unser eingebautes ShadowMount (ShadowMountPlus 1.7, von uns gebaut): läuft das installierte ShadowMountPlus nicht, werden Spiel-Images und -Ordner trotzdem eingebunden und angemeldet — ohne Eingriff ins System, ohne Port; das installierte hat Vorrang, sobald es läuft (Einstellungen › Einbinden der Spiele). Seine Einstellungen werden nie verändert.
-- „Installieren…“ für ein Spiel, das woanders liegt (NAS, Cloud, andere PS5), aus Dateien: Ziel-PS5 und Laufwerk wählen; geprüfte Kopie, dann Einbinden oder Installation über die Konsole. NAS und Cloud sind Quellen, nie Ziele.
-- Web: „Von diesem PC installieren…“ (Dateien) — eine Spieldatei vom PC (.pkg oder Image) wird in Teilen an die gewählte PS5 und das Laufwerk gesendet, setzt nach einem Abbruch fort und wird dann eingebunden oder über die Konsole installiert.
-- Einstellungen › Konsolen-Werkzeuge: die Payloads von Payload Manager und die laufenden — von hier starten oder beenden (kstuff und unsere Engine geschützt, ShadowMountPlus sauber beendet), und Payload Manager öffnen; kein Konsolen-Neustart mehr, um ein Werkzeug neu zu starten.
-- Spielebibliotheken: ein Ordner auf dem NAS, in einer Cloud, auf einem USB-Laufwerk oder der anderen PS5, in Dateien festgelegt; seine nicht installierten Spiele erscheinen in Start und Bibliothek („Zu installieren“), bereit zur Installation auf der gewählten PS5 und dem gewählten Laufwerk. Im Hintergrund gelesen, dort wird nichts verändert. Jedes .pkg wird an seinem Header erkannt: Spiel, Update oder DLC (nie für das Spiel gehalten: darunter einsortiert, über die Konsole installierbar, sobald das Spiel installiert ist), PS4 oder PS5, Fake-PKG oder offizielles Paket; Kraken wird nur für ein PS5-Spiel als Fake-PKG angeboten, sonst wird der Grund genannt.
-- „Installieren…“ von anderswo: Format wählen (das Image, das .pkg des Spiels, von Kraken gestartet oder von der Konsole installiert oder das in .pkg umgewandelte Image), mit geschätzter Zeit; dann eine einzige Aufgabe mit nummerierten Schritten (Kopie, Prüfung, Umwandlung, Installation), jeweils mit Balken, Geschwindigkeit und Restzeit. Sie lässt sich bei jedem Schritt abbrechen.
-- Unter Downloads nimmt „+ Link hinzufügen“ auch einen Magnet-Link oder eine .torrent-Datei: Du wählst den Datenträger (der aus Einstellungen › Netzwerk kommt zuerst), verfolgst den Fortschritt (Quellen, Geschwindigkeit, Restzeit) und pausierst, setzt fort oder entfernst (TV und Web).
-- Downloads › Meine Links: alle von der Konsole vergebenen Links (BitTorrent, Konsolen-.zip, MEGA, OneDrive), mit QR-Code, Adresse und zum Beenden. MEGA- und OneDrive-Links werden dort aufbewahrt.
-- Pläne: Ein Spielstand oder Spiel, das schon am Ziel liegt (gleicher Inhalt, von irgendeiner PS5 kopiert), wird nicht erneut kopiert; die Bilanz sagt „bereits aktuell“. Dafür wird nichts neu gelesen.
-- Downloads › „ORBIT UND BLACKBOX“: was Orbit und BlackBox auf die Konsole geladen haben (Status, Laufwerk, Größe, Datei nicht gefunden) und ihre temporären Dateien (behaltenes Archiv, laufender Download, Rest), bei ihnen gelesen, ohne etwas zu ändern.
-- „Installieren…“ in den Werkzeugen eines Spiels, bei .pkg-Paketen und unter Downloads › Orbit und BlackBox: dort einbinden, wo es ist (in den Spieleordner seines Laufwerks gelegt, ohne Kopie, von ShadowMount eingebunden), oder auf einem anderen Laufwerk bzw. einer anderen PS5 installieren (geprüfte Kopie, Original behalten oder entfernen).
-- „Installieren… › Dort einbinden, wo es ist“ für ein Kraken-.pkg: das Spiel wird bei der Konsole angemeldet und startet aus seinem Paket, nichts wird entpackt — durch Kraken Mount, wenn es installiert ist, sonst durch unsere eingebaute Version (die Arbeit von Kraken Mount in unserer Engine, mit von uns gebautem ampr-emu-ng, pgo_stub und dlc_emu; braucht kstuff). Ein Spiel, das ShadowMount schon hat oder die Konsole installiert hat, bleibt unberührt. Erste Version, zum Ausprobieren.
-
-Die Produktionsfreigabe von Dropbox steht noch aus. Automatische PS5-Synchronisierung und Installation auf einer anderen Konsole sind erste Versionen mit ausstehenden Konsolentests.
+- Sicherungen: eine Karte Komplettsicherung (letztes Archiv, Sichern, Zurückspielen, Plan, Archive je Konsole); der Papierkorb wandert nach ≡ Aktionen.
+- Komplettsicherung: Spiele ankreuzen nimmt alle Spiele (intern, externe Laufwerke, von der Konsole installiert, .pkg-Pakete), mit der echten Summe.
+- Übertragungen › Komplettsicherung › Wiederherstellen: eine Komplettsicherung wählen (Laufwerke, NAS), ihren Bericht sehen – „wenn Ihre SSD intakt ist“ und „wenn Ihre SSD verloren ist“ –, dann einen Plan, der jede Kategorie mit der Konsole vergleicht, ohne etwas zu ändern.
+- Wiederherstellung in sicherer Reihenfolge (Einstellungen, Spielstände, Apps, Spiele, Aufnahmen): Eine neuere Datei auf der Konsole bleibt, Ersetztes wird zuerst beiseitegelegt, nie während eines Spiels. Konten und System: später geführt.
+- Komplettsicherung › Wiederherstellen: Spielstände werden einzeln über den geprüften Import zurückgespielt (Spiel geschlossen, Sicherheitskopie, Schlussprüfung), auf das gewählte Profil; von einer anderen PS5 wird jedes Profil der Sicherung einem Profil hier zugeordnet (Options am TV, Menüs im Web), mit neuer Signatur.
+- Wiederherstellen: „Archiv prüfen“ liest jede Datei einer Komplettsicherung erneut (Prüfsummen des Manifests) und nennt fehlende oder beschädigte Dateien, bevor etwas wiederhergestellt wird.
+- Komplettsicherung: Die Backup-Center-Einstellungen (Pläne, Emulatoren, Sync-Einstellungen, Geräte ohne Passwörter) sind im Archiv; beim Wiederherstellen kommen fehlende Pläne zurück und neu zu verbindende Geräte werden genannt.
+- Komplettsicherung › Bericht › Selbst erledigen: die Wiederaufnahmeliste der Reihe nach (Konsolenname, Start, Konto-IDs, Apps, Spielstände, Verbindungen, Remote Play, Geräte, Sony-Sicherung), jeder Schritt auf der Konsole geprüft.
+- Pläne: „Nach jeder Partie“ sichert den Spielstand des gerade geschlossenen Spiels 1 Min. später am Ziel des Plans.
+- Sony-Sicherung: kopiert auf den internen Speicher, einen anderen Stick, ein NAS, eine Cloud oder die andere PS5, dann zum Wiederherstellen zurück auf einen USB-Stick.
+- Los geht's › Sony-Sicherung auf USB-Stick: Anleitung bis zum Sony-Bildschirm, neue Sicherung bei der Rückkehr erkannt, Bestätigung, dann geprüfte Kopie auf das NAS oder in eine Cloud.
+- Komplettsicherung › Bericht › Trophäen: geführte Rückgabe, Ursprungs- und Zielprofil wählbar, Kopie vorher und Rückgängig; von einer anderen PS5 nur mit demselben Konto.
+- Übertragungen: standardmäßig einfacher Modus (Kopieren oder Verschieben); ≡ Aktionen › Expertenmodus für Komprimieren, Synchronisieren, Komplettsicherung und Dateien.
+- Laufende Übertragungen wird zur Verwaltung: Läuft, Wartend, Fertig, Fehlgeschlagen; Pause, Fortsetzen, „Als Nächstes“, alle pausieren.
+- Übertragungen › .pkg-Pakete: von der Konsole installierte Spiele erscheinen, lassen sich kopieren, verschieben (eine Bestätigung) und deinstallieren; auch aus der Spielkarte (Dreieck › Senden an… / Deinstallieren).
+- Übertragungen: von einem NAS zum anderen, über Dateien (geprüfte Kopie).
+- Papierkorb: „Alles zurücklegen“ holt alles auf einmal zurück, was am selben Tag dort gelandet ist.
+- Zu einem NAS gehen kleine Dateien über drei Verbindungen gleichzeitig: eine Komplettsicherung läuft schneller.
+- PS5 aus der Ferne: Die PS5 öffnet ihren Port am Router selbst (UPnP, NAT-PMP) und sagt, was blockiert.
+- Neue Geräte: NAS per SFTP (Passwort oder Schlüssel; der Schlüssel des NAS wird bei jeder Verbindung geprüft) und per NFS (Freigabe wird automatisch gefunden), auf TV und Web.
+- Senden Sie einen Spielstand oder ein Spiel an einen Freund, immer erst nach „Annehmen“ auf seinem Fernseher: Sein Spielstand wird zuerst gesichert, und der gewährte Zugriff dient nur dieser Sendung.
+- PS4-Spielstände: Sie werden wie PS5-Spielstände auf die Konsole zurückgespielt (Abbild und Schlüssel des Spielstands), aus einer Kopie oder aus einer vollständigen Sicherung, mit derselben Sicherheitskopie und derselben Prüfung.
+- Bei der ersten Installation vier Bildschirme: Willkommen, Das Wichtigste, Die Schwester-App, Telefon. Nie nach einem Update.
+- Einstellungen: 11 Rubriken mit den Namen und der Reihenfolge von PS5 Center; jede Einstellung behält ihren Platz, □ (oder die Pillen im Web) wechselt zwischen den Teilen einer Rubrik.
+- Benachrichtigungen: jede lässt sich als gesehen markieren oder löschen; die neuesten oben; „Alle als gesehen markieren“.
+- PS5 Center, die Schwester-App zur Verwaltung all Ihrer Konsolen: Sie teilt die Engine von Backup Center, hat eine eigene Webseite (Port 52372) und wird aus Backup Center installiert.
 
 <p align="center">
   <img src="../assets/screenshots/en-oled-home.png" alt="PS5 Backup Center — Startbildschirm" width="88%">
@@ -31,7 +43,7 @@ Die Produktionsfreigabe von Dropbox steht noch aus. Automatische PS5-Synchronisi
 
 **Lade deine Spiele herunter, installiere und übertrage sie.** Empfange Spiele von einer gekoppelten PS5 im lokalen Netzwerk. Sichere, vergleiche, synchronisiere und stelle Spielstände auf PS5-Konsolen, USB-Laufwerken, NAS und Cloud-Speichern über den Fernseher oder Browser wieder her. Verwalte PS5-Apps, DLCs und Spielstände von Switch und kompatiblen Emulatoren.
 
-[Neuerungen 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Neuerungen 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 **Deine Sammlung. Dein Spielfortschritt. Deine Backups.**
 

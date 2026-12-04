@@ -263,15 +263,15 @@ public:
         done_ = true;
         if (ranged_) {
             if (failed_ || (!buf_.empty() && !send_seg(buf_.size())) || (off_ == 0 && !send_seg(0))) {
-                err = "envoi refusé : " + seg_err_; remove_part(); kept_drop(kept_); return false;
+                err = msgf("envoi refusé : %s", seg_err_); remove_part(); kept_drop(kept_); return false;
             }
             kept_drop(kept_);
             if (!d_.move(path_ + ".part", path_)) { err = "le NAS n'a pas pu renommer le fichier envoyé"; remove_part(); return false; }
             return true;
         }
-        if (failed_) { err = "envoi interrompu vers le NAS" + (up_.error().empty() ? std::string() : " (" + up_.error() + ")"); up_.abort(); remove_part(); return false; }
+        if (failed_) { err = (up_.error().empty() ? std::string("envoi interrompu vers le NAS") : msgf("envoi interrompu vers le NAS (%s)", msg_text(up_.error()))); up_.abort(); remove_part(); return false; }
         const http::Reply r = streaming_ ? up_.finish() : d_.send(d_.call("PUT", path_ + ".part"), buf_);
-        if (!r.ok()) { err = "envoi refusé : " + why(r); remove_part(); return false; }
+        if (!r.ok()) { err = msgf("envoi refusé : %s", why(r)); remove_part(); return false; }
         if (!d_.move(path_ + ".part", path_)) { err = "le NAS n'a pas pu renommer le fichier envoyé"; remove_part(); return false; }
         return true;
     }
@@ -360,7 +360,7 @@ public:
         http::Headers h;
         if (offset) h.push_back({"Range", "bytes=" + std::to_string(offset) + "-"});
         http::Reply head;
-        if (!r->dl.begin(d_.call("GET", path, h), head)) { err = "lecture refusée : " + why(head); return nullptr; }
+        if (!r->dl.begin(d_.call("GET", path, h), head)) { err = msgf("lecture refusée : %s", why(head)); return nullptr; }
         if (offset && head.status != 206) {  // le serveur ignore la reprise : on saute jusqu'au décalage
             char buf[65536];
             while (offset) {
@@ -430,7 +430,7 @@ bool reach(const FtpConfig& cfg, std::string& err) {
     const http::Reply r = d.propfind(cfg.root.empty() ? "/" : cfg.root, "0");
     if (r.status == 207) return true;
     err = why(r);
-    if (r.status == 404) err = "dossier « " + cfg.root + " » introuvable sur le NAS";
+    if (r.status == 404) err = msgf("dossier « %s » introuvable sur le NAS", cfg.root);
     return false;
 }
 

@@ -44,10 +44,13 @@ public:
         while (r && offset) { const long n = r->read(buf, offset < sizeof buf ? static_cast<std::size_t>(offset) : sizeof buf); if (n <= 0) return nullptr; offset -= static_cast<std::uint64_t>(n); }
         return r;
     }
-    virtual bool read_small(const std::string& path, std::string& out, std::uint64_t limit = 16u << 20) = 0;
+    // 64 Mio : le manifeste d'une sauvegarde complète (≈ 30 000 fichiers) dépasse 16 Mio.
+    virtual bool read_small(const std::string& path, std::string& out, std::uint64_t limit = 64u << 20) = 0;
     virtual bool write_small(const std::string& path, std::string_view data) = 0;  // atomique
     virtual bool stat(const std::string& path, fs::Entry& out) = 0;
     virtual bool list(const std::string& dir, std::vector<fs::Entry>& out) = 0;
+    // Raison précise du dernier list() raté, quand l'appareil la connaît (ex. FTP : canal de données bloqué) ; vide sinon.
+    virtual std::string list_error() const { return {}; }
     virtual bool space(const std::string& path, fs::Space& out) = 0;   // faux si l'appareil ne le dit pas
     virtual bool remove(const std::string& path) = 0;
     // Renommer / déplacer sur le même appareil (sans copie). Faux si l'appareil ne sait pas le faire.

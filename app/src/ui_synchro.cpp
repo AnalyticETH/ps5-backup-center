@@ -97,7 +97,7 @@ std::string Ui::sy_nas_name(const Place& pl) const {
         if (p.protocol == "dropbox") return std::string("Dropbox");
         if (p.protocol == "mega") return std::string("MEGA");
         if (p.protocol == "s3") return std::string("S3");
-        return p.protocol == "webdav" ? std::string("WebDAV") : p.protocol == "smb" ? std::string("SMB") : std::string("FTP");
+        return p.protocol == "webdav" ? std::string("WebDAV") : p.protocol == "sftp" ? std::string("SFTP") : p.protocol == "nfs" ? std::string("NFS") : p.protocol == "smb" ? std::string("SMB") : std::string("FTP");
     };
     auto folder = [](const Place& p) {  // « ftp://hôte:21/Jeux » → « /Jeux »
         const auto s = p.mount.find("://"), d = s == std::string::npos ? s : p.mount.find('/', s + 3);
@@ -421,18 +421,20 @@ void Ui::input_synchro(std::uint32_t k) {
     }
     if (sn_zone_ == 0) {  // appareils, puis la carte « Jeux entiers » (la liste boucle)
         const int nd = static_cast<int>(devs.size());
-        if (k & key::up) { if (sn_games_) { sn_games_ = false; sn_card_ = nd - 1; } else if (sn_card_ == 0) sn_games_ = true; else --sn_card_; }
-        if (k & key::down) { if (sn_games_) { sn_games_ = false; sn_card_ = 0; } else if (sn_card_ == nd - 1) sn_games_ = true; else ++sn_card_; }
+        // B22 : sous « Jeux entiers », la ligne « Sauvegarde complète » (elle mène à Sauvegardes) ; la liste boucle.
+        if (k & key::up) { if (sn_full_) { sn_full_ = false; sn_games_ = true; } else if (sn_games_) { sn_games_ = false; sn_card_ = nd - 1; } else if (sn_card_ == 0) sn_full_ = true; else --sn_card_; }
+        if (k & key::down) { if (sn_full_) { sn_full_ = false; sn_card_ = 0; } else if (sn_games_) { sn_games_ = false; sn_full_ = true; } else if (sn_card_ == nd - 1) sn_games_ = true; else ++sn_card_; }
         if (sn_games_ && (k & key::cross)) { tab_ = transfers; return; }
+        if (sn_full_ && (k & key::cross)) { tab_ = backups; mg_screen_ = 0; mg_go_full(); return; }
         if ((k & key::circle) && !sn_open_.empty()) { sn_open_.clear(); sn_card_ = 0; return; }  // refermer la famille
-        if (!sn_games_ && d.kind == "group" && (k & (key::right | key::cross))) {  // ouvrir la famille sur place
+        if (!sn_games_ && !sn_full_ && d.kind == "group" && (k & (key::right | key::cross))) {  // ouvrir la famille sur place
             const std::string f = d.id;
             sn_open_ = f;
             const auto after = sy_devices();
             for (std::size_t i = 0; i < after.size(); ++i) if (after[i].kind != "group" && sy_fam(after[i]) == f) { sn_card_ = static_cast<int>(i); break; }
             return;
         }
-        if (!sn_games_ && (k & (key::right | key::cross))) { sn_zone_ = 1; sn_target_ = 0; }
+        if (!sn_games_ && !sn_full_ && (k & (key::right | key::cross))) { sn_zone_ = 1; sn_target_ = 0; }
         if ((k & key::options) && !sync_acked().empty())  // carte de l'Accueil masquée (« Pas maintenant ») : la réafficher
             open_actions(tr("Synchro"), {{tr("Réafficher la carte Synchro sur l'Accueil"), [this] { sync_ack(false); }}});
         return;
@@ -483,7 +485,7 @@ void Ui::draw_synchro(Surface& s) {
     int y = top;
     if (dfirst > 0) s.text(font_, x + lw / 2 - 10, top - 34, "↑", small, color::muted);
     for (std::size_t i = static_cast<std::size_t>(dfirst); i < devs.size() && static_cast<int>(i) < dfirst + fit; ++i, y += ch + 16) {
-        const bool sel = static_cast<int>(i) == sn_card_, focus = sel && sn_zone_ == 0 && !sn_games_;
+        const bool sel = static_cast<int>(i) == sn_card_, focus = sel && sn_zone_ == 0 && !sn_games_ && !sn_full_;
         const auto& dv = devs[i];
         int dev = dv.kind == "switch" ? dev_switch : dv.kind == "nas" ? dev_nas : dev_internal;
         if (dv.kind == "group") dev = dv.id == "switch" ? dev_switch : dv.id == "cloud" ? dev_cloud : dev_nas;
@@ -516,6 +518,11 @@ void Ui::draw_synchro(Surface& s) {
         card_frame(s, x, gyy, lw, gh2, f, false, true);  // carte légère, comme « + Ajouter… » : elle mène ailleurs
         s.text(font_, x + 22, gyy + 16, tr("Jeux entiers ›"), body, color::text, lw - 44);
         para(s, font_, x + 22, gyy + 58, tr("Copier, compresser, envoyer un jeu : c'est l'onglet Transferts."), small, color::muted, lw - 44, 3, 28);
+        // B22 : la même ligne pour la sauvegarde complète : elle vit dans Sauvegardes (ni plan ni réglage ici)
+        const int fy = gyy + gh2 + 10, fh = 80;
+        card_frame(s, x, fy, lw, fh, sn_zone_ == 0 && sn_full_, false, true);
+        s.text(font_, x + 22, fy + 10, tr("Sauvegarde complète ›"), body, color::text, lw - 44);
+        s.text(font_, x + 22, fy + 46, tr("Toute la PS5 : c'est l'onglet Sauvegardes."), small, color::muted, lw - 44);
     }
     // ---- À droite : où on en est, et un bouton ----
     const int rx = x + lw + 34, rw = 1920 - margin - rx, hy = top, hh = 244;
@@ -527,7 +534,7 @@ void Ui::draw_synchro(Surface& s) {
         for (const auto& a : sy_devices_all()) if (sy_fam(a) == d.id) list += (list.empty() ? "" : " · ") + a.name;
         s.text(font_, rx + 40, hy + 110, list, body, color::muted, rw - 80);
         s.text(font_, rx + 40, hy + 160, d.id == "cloud" ? tr("Voir les services et choisir celui à synchroniser ›") : tr("Voir les appareils et choisir celui à synchroniser ›"), body, color::accent, rw - 80);
-        draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("Haut / bas")}, {-1, tr("L1 / R1  onglets")}});
+        draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("L1 / R1  onglets")}});
         return;
     }
     const bool zone = sn_zone_ == 1;
@@ -775,7 +782,7 @@ void Ui::draw_synchro(Surface& s) {
         s.text(font_, cx + 48, cy + 56, tr("Bientôt"), small, soon[i].c);                  // « Bientôt » dessous, à la couleur de la section
         para(s, font_, cx + 24, cy + 86, tr(soon[i].text), small, color::muted, smw - 48, 2, 25);
     }
-    if (sn_zone_ == 0) draw_footer(s, {{0, sn_games_ ? tr("Ouvrir Transferts") : tr("Choisir")}, {-1, tr("Haut / bas : appareils")}});
+    if (sn_zone_ == 0) draw_footer(s, {{0, sn_games_ ? tr("Ouvrir Transferts") : sn_full_ ? tr("Ouvrir Sauvegardes") : tr("Choisir")}, {-1, tr("Haut / bas : appareils")}});
     else if (sn_target_ == 0) draw_footer(s, {{0, btn.empty() ? tr("Valider") : btn.c_str()}, {-1, tr("Bas : les sections")}, {1, tr("Retour")}});
     else draw_footer(s, {{0, sn_target_ == 1 ? tr("Choisir les jeux") : tr("Valider")}, {-1, tr("Flèches : sections")}, {1, tr("Retour")}});
 }
@@ -1101,8 +1108,9 @@ void Ui::draw_synchro_dlc(Surface& s, int x, int w) {
         int cx = x;
         for (int i = 0; i < 5; ++i) {
             const int cw = Surface::measure(fl[i], small) + 32;
-            s.rect(cx, 292, cw, 44, i == sp_filter_ ? color::text : color::panel2, 22);
-            s.text(font_, cx + 16, 298, fl[i], small, i == sp_filter_ ? color::bg : color::muted);
+            s.rect(cx, 292, cw, 44, i == sp_filter_ ? rgb(255, 255, 255, 51) : rgb(255, 255, 255, 20), 22);  // charte C35 : verre, trait d'accent
+            s.text(font_, cx + 16, 298, fl[i], small, i == sp_filter_ ? color::text : rgb(185, 203, 224));
+            if (i == sp_filter_) s.rect(cx + 16, 330, cw - 32, 3, color::accent, 2);
             cx += cw + 8;
         }
     }
@@ -1225,8 +1233,9 @@ void Ui::draw_synchro_parties(Surface& s, int x, int w) {
         int cx = x;
         for (int i = 0; i < (apps ? 7 : 6); ++i) {
             const int cw = Surface::measure(fl[i], small) + 32;
-            s.rect(cx, 292, cw, 44, i == sp_filter_ ? color::text : color::panel2, 22);
-            s.text(font_, cx + 16, 298, fl[i], small, i == sp_filter_ ? color::bg : color::muted);
+            s.rect(cx, 292, cw, 44, i == sp_filter_ ? rgb(255, 255, 255, 51) : rgb(255, 255, 255, 20), 22);  // charte C35 : verre, trait d'accent
+            s.text(font_, cx + 16, 298, fl[i], small, i == sp_filter_ ? color::text : rgb(185, 203, 224));
+            if (i == sp_filter_) s.rect(cx + 16, 330, cw - 32, 3, color::accent, 2);
             cx += cw + 8;
         }
     }
@@ -1338,8 +1347,9 @@ void Ui::draw_synchro_pick(Surface& s, int x, int w) {
         int cx = x;
         for (int i = 0; i < 6; ++i) {
             const int cw = Surface::measure(f[i], small) + 32;
-            s.rect(cx, fy, cw, 44, i == sn_filter_ ? color::text : color::panel2, 22);
-            s.text(font_, cx + 16, fy + 6, f[i], small, i == sn_filter_ ? color::bg : color::muted);
+            s.rect(cx, fy, cw, 44, i == sn_filter_ ? rgb(255, 255, 255, 51) : rgb(255, 255, 255, 20), 22);  // charte C35
+            s.text(font_, cx + 16, fy + 6, f[i], small, i == sn_filter_ ? color::text : rgb(185, 203, 224));
+            if (i == sn_filter_) s.rect(cx + 16, fy + 38, cw - 32, 3, color::accent, 2);
             cx += cw + 8;
         }
         const std::string hints = std::string(sn_sort_ == 1 ? tr("L2 : trier par nom") : tr("L2 : trier par date")) + "   ·   " + tr("R2 : anciennes versions");

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <sys/resource.h>
 
 #if defined(PBCK_PS5)
 extern "C" {
@@ -41,6 +42,16 @@ Json stats() {
     std::size_t avail = 0;
     if (sceKernelAvailableFlexibleMemorySize(&avail) == 0) j.set("flexible_free_mb", static_cast<std::int64_t>(avail >> 20));
 #endif
+    // 3.2.63 : la mémoire du processus vue par le noyau (code, piles des fils, projections et tas compris), et non le seul
+    // tas : sur la PS5-02, le noyau comptait 113 Mo quand le tas en annonçait 64. ru_maxrss : le plus haut atteint (Kio).
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#if defined(__APPLE__)
+        j.set("process_peak_mb", static_cast<std::int64_t>(ru.ru_maxrss >> 20));  // Mac : en octets
+#else
+        j.set("process_peak_mb", static_cast<std::int64_t>(ru.ru_maxrss >> 10));  // FreeBSD (PS5) : en Kio
+#endif
+    }
     j.set("purges", static_cast<std::int64_t>(g_purges.load()));
     return j;
 }

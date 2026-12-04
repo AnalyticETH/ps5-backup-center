@@ -1,4 +1,5 @@
 #pragma once
+#include "core/listener.hpp"
 // Liaison par Internet (« PS5 à distance ») — module de la liaison, réutilisable par PS5 Center.
 // Voir docs/PROTOCOLE-link.md §11.
 //
@@ -83,7 +84,7 @@ public:
     void configure(bool enabled, std::uint16_t port);  // démarre / arrête l'écoute
     bool enabled() const { return enabled_; }
     std::uint16_t port() const { return port_; }
-    bool listening() const { return listen_fd_ >= 0; }
+    bool listening() const { return listener_.is_open(); }
     std::string listen_error() const;
 
     // Invitations (à usage unique, 24 h).
@@ -119,7 +120,7 @@ private:
     Hooks hooks_;
     std::atomic<bool> enabled_{false};
     std::uint16_t port_ = kDefaultPort;
-    int listen_fd_ = -1;
+    Listener listener_;
     std::thread accept_thread_, park_thread_;
     std::atomic<bool> quit_{false};
     mutable std::mutex mu_;

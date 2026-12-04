@@ -7,6 +7,7 @@
 //   - tout passe par les briques existantes : backup (sauvegarde), send_item (copie vérifiée + restauration là-bas),
 //     /link/send-current-save (l'autre console envoie sa partie ici).
 #include <chrono>
+#include "core/ours.hpp"
 #include <cstdlib>
 #include <mutex>
 #include <set>
@@ -94,7 +95,8 @@ Json Engine::parties_plan(const std::string& peer) {
     if (!link_) { out.set("error", "liaison indisponible"); return out; }
     Json there;
     std::string err;
-    if (!link_->call(peer, "GET", "/api/v2/saves/overview", Json(), there, err) || !there.is_object()) { out.set("error", "autre PS5 injoignable : " + err); return out; }
+    // 3.2.64 : l'autre PS5 envoie seulement ses parties (sans la liste des copies) ; une ancienne version envoie tout.
+    if (!link_->call(peer, "GET", "/api/v2/saves/overview?lite=1", Json(), there, err) || !there.is_object()) { out.set("error", "autre PS5 injoignable : " + err); return out; }
     const Json here = saves_overview();
     // Comptes de la même personne présents sur les deux consoles (numéro PSN) : ses parties se comparent.
     std::map<std::string, std::string> here_aid, there_aid;  // clé de compte → numéro PSN
@@ -253,7 +255,7 @@ Json Engine::parties_start(const Json& body, std::string& error) {
         const bool asked = body["one"].as_bool() && only.count(t["title_id"].as_string());
         if ((!t["followed"].as_bool() && !asked) || t["state"].as_string() == "same" || t["state"].as_string() == "conflict") continue;
         if (!only.empty() && !only.count(t["title_id"].as_string())) continue;
-        if (t["running"].as_bool()) { error = "« " + t["title"].as_string() + " » est lancé : fermez le jeu d'abord (rien n'a été modifié)"; return Json(); }
+        if (t["running"].as_bool()) { error = msgf("« %s » est lancé : fermez le jeu d'abord (rien n'a été modifié)", t["title"].as_string()); return Json(); }
         jobs.push(t);
     }
     if (jobs.size() == 0) { error = "rien à mettre à niveau"; return Json(); }
@@ -318,7 +320,7 @@ Json Engine::parties_start(const Json& body, std::string& error) {
                     b.set("type", "backup"); b.set("item", j["there_item"]); b.set("account", j["there_account"]);
                     Json parts = Json::array(); parts.push("save"); b.set("parts", parts);
                     ok = link_->call(peer, "POST", "/api/v2/tasks", b, o, err) && wait_peer(o["id"].as_string(), err);
-                    if (!ok) err = "sauvegarde de la partie remplacée impossible, rien n'a été modifié : " + err;
+                    if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. la partie d'ici : copie vérifiée sur un disque de là-bas, puis restaurée sur le compte de là-bas
                     set("step", "copy");
@@ -339,7 +341,7 @@ Json Engine::parties_start(const Json& body, std::string& error) {
                     set("step", "version");
                     std::string bid;
                     { OriginScope by("sync"); ok = backup(j["here_item"].as_string(), {Part::save}, "", bid, err, j["here_account"].as_string()) && wait_local(bid, err); }
-                    if (!ok) err = "sauvegarde de la partie remplacée impossible, rien n'a été modifié : " + err;
+                    if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. l'autre PS5 envoie sa partie ici (copie vérifiée sur un disque d'ici) et la fait restaurer ici
                     set("step", "copy");
@@ -599,7 +601,7 @@ Json Engine::apps_start(const Json& body, std::string& error) {
                     for (unsigned char ch : title) { if (std::isalnum(ch)) enc += static_cast<char>(ch); else { char hx[4]; std::snprintf(hx, sizeof hx, "%%%02X", ch); enc += hx; } }
                     link_->call(peer, "GET", "/api/v2/apps/config?data=0&title_id=" + tid + "&title=" + enc, Json(), theirs, e2);
                     config_remember(peer, tid, app_config(tid, title, false)["hash"].as_string(), theirs["hash"].as_string());
-                } else err = "réglages : " + err;
+                } else err = msgf("réglages : %s", msg_text(err));
             }
             Json r = Json::object();
             r.set("title", title); r.set("direction", up ? "push" : "pull"); r.set("ok", ok);
@@ -764,7 +766,7 @@ Json Engine::nas_parties_start(const Json& body, std::string& error) {
         const bool asked = body["one"].as_bool() && only.count(t["title_id"].as_string());
         if ((!t["followed"].as_bool() && !asked) || t["state"].as_string() == "same" || t["state"].as_string() == "conflict") continue;
         if (!only.empty() && !only.count(t["title_id"].as_string())) continue;
-        if (t["running"].as_bool()) { error = "« " + t["title"].as_string() + " » est lancé : fermez le jeu d'abord (rien n'a été modifié)"; return Json(); }
+        if (t["running"].as_bool()) { error = msgf("« %s » est lancé : fermez le jeu d'abord (rien n'a été modifié)", t["title"].as_string()); return Json(); }
         jobs.push(t);
     }
     if (jobs.size() == 0) { error = "rien à mettre à niveau"; return Json(); }
@@ -795,7 +797,7 @@ Json Engine::nas_parties_start(const Json& body, std::string& error) {
                 if (j["here_at"].as_int()) {  // 1. la partie d'ici est d'abord gardée (sur un disque de la console)
                     set("step", "version");
                     { OriginScope by("sync"); ok = backup(j["here_item"].as_string(), {Part::save}, "", bid, err, j["here_account"].as_string()) && wait_task(*queue_, bid, err); }
-                    if (!ok) err = "sauvegarde de la partie remplacée impossible, rien n'a été modifié : " + err;
+                    if (!ok) err = msgf("sauvegarde de la partie remplacée impossible, rien n'a été modifié : %s", msg_text(err));
                 }
                 if (ok) {  // 2. la copie du NAS est restaurée sur le compte d'ici (vérifiée, re-signée si besoin)
                     set("step", "restore");
@@ -1031,7 +1033,7 @@ Json Engine::parties_auto_last(const std::string& peer) {
 // et la cible réglée ainsi) ; la nuit (4 h – 6 h, heure de la console), une fois par jour, tous les jeux suivis.
 // Rien tant qu'un jeu est ouvert ni pendant une autre mise à niveau.
 void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
-    const bool game = !run.empty() && run != "PPSA99950";
+    const bool game = !run.empty() && !pbc::is_ours(run);
     if (!auto_last_game_.empty() && auto_last_game_ != run) auto_closed_[auto_last_game_] = now;  // fermé (ou un autre lancé)
     auto_last_game_ = game ? run : std::string();
     if (game || auto_running_.load() || parties_running_.load() || sync_running_.load()) return;

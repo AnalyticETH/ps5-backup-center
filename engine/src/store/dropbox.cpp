@@ -112,7 +112,7 @@ public:
         c.set("path", path_);
         c.set("mode", "overwrite");
         c.set("mute", true);
-        if (failed_) { err = "envoi interrompu vers Dropbox" + (err_.empty() ? std::string() : " (" + err_ + ")"); return false; }
+        if (failed_) { err = (err_.empty() ? std::string("envoi interrompu vers Dropbox") : msgf("envoi interrompu vers Dropbox (%s)", msg_text(err_))); return false; }
         http::Reply r;
         if (session_.empty()) r = d_.upload("/files/upload", c, buf_);  // petit fichier : une seule requête
         else {
@@ -124,7 +124,7 @@ public:
             a.set("commit", c);
             r = d_.upload("/files/upload_session/finish", a, buf_);
         }
-        if (!r.ok()) { err = "envoi refusé : " + cloud::api_error(r); kept_drop(key_); return false; }
+        if (!r.ok()) { err = msgf("envoi refusé : %s", cloud::api_error(r)); kept_drop(key_); return false; }
         kept_drop(key_);
         return true;
     }
@@ -218,7 +218,7 @@ public:
         http::Headers h;
         if (offset) h.push_back({"Range", "bytes=" + std::to_string(offset) + "-"});
         http::Reply head;
-        if (!d_.api().download(d_.download_url(dbx_path(path)), h, r->dl, head)) { err = "lecture refusée : " + cloud::api_error(head); return nullptr; }
+        if (!d_.api().download(d_.download_url(dbx_path(path)), h, r->dl, head)) { err = msgf("lecture refusée : %s", cloud::api_error(head)); return nullptr; }
         if (offset && head.status != 206) {
             char buf[65536];
             while (offset) {

@@ -3,6 +3,9 @@
 // Mêmes onglets que l'application télé (docs/SPEC-decoupage.md) : Accueil, Bibliothèque, Parties, Backups, Transferts, Appareils,
 // Tâches (+ Paramètres), et la même règle de sélection partout (case, case « Tout », barre d'actions, menu « ⋯ »).
 "use strict";
+// Texte à traduire, marqué pour la liste des textes : défini avant tout le reste (une liste au niveau du fichier qui
+// l'utilise plus haut que sa définition arrêtait tout le script au chargement, 3.2.30).
+const N_ = (x) => x;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -60,9 +63,42 @@ function duration(s) {
   if (s < 3600) return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
   return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 }
+// Arabe (page de droite à gauche) : une flèche dit un sens (« 3.2.15 → 3.2.20 », « Paramètres → Mises à jour ») ;
+// le navigateur ne la retourne pas : on la retourne à l'affichage, comme la télé (même règle que PS5 Center).
+const BIDI_FLIP = { "→": "←", "←": "→", "⇒": "⇐", "⇐": "⇒", "⟶": "⟵", "⟵": "⟶" };
+function bidiArrows(root) {
+  if (!root || !I18N.rtl) return;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n; n = w.nextNode()) {
+    if (!/[→←⇒⇐⟶⟵]/.test(n.nodeValue) || (n.parentElement && n.parentElement.closest("[dir=ltr]"))) continue;
+    n.nodeValue = n.nodeValue.replace(/[→←⇒⇐⟶⟵]/g, (m) => BIDI_FLIP[m]);
+  }
+}
+// Lot 74 : un seul point commun pour la page. Tout texte ajouté dans #view, par render(), par un redessin direct après
+// un clic (synchroDraw(), library()…) ou par une lecture qui arrive plus tard, a ses flèches retournées une fois, avant
+// d'être affiché. Un texte déjà retourné est retenu, et n'est jamais retourné une seconde fois, même déplacé.
+// En français (gauche à droite), rien n'est fait.
+const BIDI_DONE = new WeakSet();
+function bidiFlip(n) {
+  if (BIDI_DONE.has(n) || !/[→←⇒⇐⟶⟵]/.test(n.nodeValue) || (n.parentElement && n.parentElement.closest("[dir=ltr]"))) return;
+  BIDI_DONE.add(n);
+  n.nodeValue = n.nodeValue.replace(/[→←⇒⇐⟶⟵]/g, (m) => BIDI_FLIP[m]);
+}
+{
+  const v = document.getElementById("view");
+  if (v) new MutationObserver((ms) => {
+    if (!I18N.rtl) return;
+    for (const m of ms) for (const a of m.addedNodes) {
+      if (a.nodeType === 3) { bidiFlip(a); continue; }
+      if (a.nodeType !== 1) continue;
+      const w = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) bidiFlip(n);
+    }
+  }).observe(v, { childList: true, subtree: true });
+}
 function toast(msg) {
-  const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden");
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.add("hidden"), 3500);
+  const t = $("#toast"); t.textContent = msg; bidiArrows(t); t.classList.remove("hidden");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.add("hidden"), 4000);  // E14 : 4 s, comme la télé et PS5 Center
 }
 // Titre sans les parenthèses de région ni les crochets : « Aladdin (Europe) » → « Aladdin ».
 const cleanTitle = (t) => (t || "").replace(/\s*[([][^)\]]*[)\]]/g, "").trim() || t || "";
@@ -83,7 +119,11 @@ async function api(path, opts = {}) {
   const ct = r.headers.get("Content-Type") || "";
   let data = null;
   if (ct.includes("json")) { try { data = await r.json(); } catch (e) { if (r.ok) throw new Error(T("Réponse illisible")); } }
-  if (!r.ok) throw new Error((data && data.error) || T("erreur %d", r.status));
+  if (!r.ok) {  // refus du moteur : traduit s'il est au catalogue ; son texte fixe et ses paramètres suivent (error_key / error_args)
+    const err = new Error((data && data.error && T(data.error)) || T("erreur %d", r.status));
+    if (data && data.error_key) { err.key = data.error_key; err.args = data.error_args || []; }
+    throw err;
+  }
   return data;
 }
 const post = (path, body = {}) => api(path, { method: "POST", body: JSON.stringify(body) });
@@ -93,7 +133,7 @@ function ask(title, html, ok = T("Continuer"), cancel = T("Annuler")) {
   return new Promise((resolve) => {
     const box = document.createElement("div");
     box.className = "modal";
-    box.innerHTML = `<div class="dialog"><h2>${esc(title)}</h2>${html}<div class="actions"><button class="primary" data-r="1">${esc(ok)}</button>${cancel ? `<button class="secondary" data-r="0">${esc(cancel)}</button>` : ""}</div></div>`;
+    box.innerHTML = `<div class="dialog"><h2>${esc(title)}</h2>${html}<div class="actions">${cancel ? `<button class="secondary" data-r="0">${esc(cancel)}</button>` : ""}<button class="primary" data-r="1">${esc(ok)}</button></div></div>`;  // charte : « Annuler » d'abord
     box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-label", title);
     const before = document.activeElement;  // le focus revient au bouton d'origine à la fermeture
     // La réponse d'abord, la fenêtre retirée juste après : le code qui attend la réponse lit encore ses champs (#id).
@@ -102,7 +142,7 @@ function ask(title, html, ok = T("Continuer"), cancel = T("Annuler")) {
     document.body.appendChild(box);
     box.querySelectorAll("[data-r]").forEach((b) => b.onclick = () => done(b.dataset.r === "1"));
     box.onclick = (e) => { if (e.target === box) done(false); };
-    const first = box.querySelector("[data-r='1']");
+    const first = box.querySelector("[data-r='0']") || box.querySelector("[data-r='1']");  // le focus sur « Annuler » : Entrée ne lance rien par mégarde
     if (first) first.focus({ preventScroll: true });
   });
 }
@@ -257,7 +297,7 @@ function openMenu(anchor, actions, note, title) {
   m.innerHTML = (title ? `<p class="mi-title">${esc(title)}</p>` : "") + actions.map((a, i) => `${i === firstBad && i > 0 ? '<hr class="mi-sep">' : ""}<button role="menuitem" data-mi="${i}" class="${erases(a) ? "bad" : a.cls || ""}" ${a.disabled ? "disabled" : ""}>${esc(a.label)}${a.hint ? `<small class="mi-hint">${esc(a.hint)}</small>` : ""}</button>`).join("") + (note ? `<p class="mi-note">${esc(note)}</p>` : "");
   document.body.appendChild(m);
   const r = anchor.getBoundingClientRect(), w = m.offsetWidth, h = m.offsetHeight;
-  m.style.left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8)) + "px";
+  m.style.left = (document.dir === "rtl" ? Math.max(8, Math.min(r.left, innerWidth - w - 8)) : Math.max(8, Math.min(r.right - w, innerWidth - w - 8))) + "px";  // aligné sur le bord du bouton, du côté de la lecture
   m.style.top = (r.bottom + 6 + h > innerHeight - 8 ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
   $$("[data-mi]", m).forEach((b) => b.onclick = (e) => { e.stopPropagation(); closeMenu(); actions[+b.dataset.mi].run(); });
   const first = $("button:not(:disabled)", m);
@@ -295,11 +335,47 @@ $("#pair-code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#
 $("#pair-name").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#pair-go").click(); });
 
 // ---- Données ------------------------------------------------------------------------
+// Lot 75 : rythme des relectures. Au repos (rien qui tourne : aucune tâche, ni synchro, ni copie de fichiers, ni
+// relevé, ni mise à jour, ni torrent actif sur Téléchargements), l'état du moteur est relu toutes les 5 s au lieu de
+// chaque seconde. Dès qu'une tâche tourne, c'est de nouveau chaque seconde. Un clic, une touche ou le retour sur
+// l'onglet relit tout de suite et garde le rythme rapide 30 s.
+const REFRESH_FULL_MS = 15000;  // pendant un transfert : tout est relu au plus tard toutes les 15 s
+const REFRESH_IDLE_MS = 5000, REFRESH_WAKE_MS = 30000;
+function engineBusy() {
+  const st = state.status;
+  if (!st || !state.loaded) return true;
+  if (st.scanning || (st.files_stage && st.files_stage.stage)) return true;
+  const u = st.update || {};
+  if (u.state === "downloading" || u.state === "installing") return true;
+  if ((state.tasks || []).some((t) => t.state === "queued" || t.state === "running" || t.state === "paused")) return true;
+  if (typeof syncState !== "undefined" && syncState.status.state === "running") return true;
+  if (state.tab === "downloads" && ((state.torrents || {}).torrents || []).some((t) => !t.paused && t.state !== "complete" && t.state !== "stopped")) return true;
+  return false;
+}
+function refreshWake(e) {
+  if (e && e.isTrusted === false) return;  // seulement une vraie action de l'utilisateur (pas un événement créé par la page)
+  const asleep = Date.now() > (refresh.wakeUntil || 0);
+  refresh.wakeUntil = Date.now() + REFRESH_WAKE_MS;
+  if (asleep && Date.now() - (refresh.at || 0) >= 1000) refresh();
+}
+function tasksCount() {
+  const active = state.tasks.filter((t) => ["queued", "running", "paused"].includes(t.state)).length;
+  $("#tasks-count").textContent = active || "";
+}
 async function refresh(force = false) {
   if (!$("#pair").classList.contains("hidden")) return;  // en attente d'appairage : pas d'appels
   if (force) state.revision = -1;
+  // Onglet du navigateur caché : l'état du moteur toutes les 30 s seulement (au lieu de chaque seconde) ; tout est relu
+  // dès que l'onglet revient (visibilitychange plus bas).
+  if (!force && document.visibilityState === "hidden") {
+    if (Date.now() - (refresh.hiddenAt || 0) < 30000) return;
+    refresh.hiddenAt = Date.now();
+  }
+  // Au repos : une relecture toutes les 5 s seulement (voir engineBusy).
+  if (!force && document.visibilityState !== "hidden" && Date.now() > (refresh.wakeUntil || 0) && Date.now() - (refresh.at || 0) < REFRESH_IDLE_MS - 500 && !engineBusy()) return;  // - 500 : la minuterie d'une seconde tombe juste
   if (refresh.busy) { if (force) refresh.again = true; return; }
   refresh.busy = true;
+  refresh.at = Date.now();
   try {
     const st = await (await fetch("/api/v2/status")).json();
     state.status = st;
@@ -324,6 +400,15 @@ async function refresh(force = false) {
     if (!state.token) { showPair(); return; }
     if (st.revision === state.revision) return;
     const rev = st.revision;
+    // Seul l'avancement a bougé (copie, téléchargement) : les tâches suffisent. Moteur plus ancien : base_revision absente, tout est relu.
+    if (st.base_revision !== undefined && st.base_revision === state.baseRevision && state.loaded && state.revision !== -1 && Date.now() - (refresh.fullAt || 0) < REFRESH_FULL_MS) {
+      state.tasks = (await api("/tasks")).tasks;
+      if (state.revision !== -1) state.revision = rev;
+      tasksCount();
+      render();
+      return;
+    }
+    const fullAt = Date.now();
     const [items, places, tasks, emulators, settings, remotes] = await Promise.all([api("/items"), api("/places"), api("/tasks"), api("/emulators"), api("/settings"),
       api("/remotes").catch(() => state.remotes)]);
     for (const p of places) p.label = engineLabel(p.label);
@@ -338,8 +423,9 @@ async function refresh(force = false) {
       return;
     }
     state.revision = rev;
-    const active = state.tasks.filter((t) => ["queued", "running", "paused"].includes(t.state)).length;
-    $("#tasks-count").textContent = active || "";
+    state.baseRevision = st.base_revision;
+    refresh.fullAt = fullAt;
+    tasksCount();
     render();
   } catch (e) {
     if (e.message === T("non associé")) return;
@@ -347,6 +433,8 @@ async function refresh(force = false) {
   } finally { refresh.busy = false; if (refresh.again) { refresh.again = false; refresh(true); } }
 }
 setInterval(() => refresh(), 1000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { refresh.wakeUntil = Date.now() + REFRESH_WAKE_MS; refresh(); } });
+for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, refreshWake, true);  // un clic, une touche : rythme rapide
 
 // ---- Navigation -----------------------------------------------------------------------
 // Recherche sans majuscules ni accents (« pokemon » trouve « Pokémon »).
@@ -367,7 +455,9 @@ function updateProgress(u) {
 function autoCheckUpdates() { if (state.token) post("/update/check", { auto: true }).catch(() => {}); }
 function setTab(tab) {
   if (tab === "settings" && state.tab !== "settings") { autoCheckUpdates(); state.prevTab = state.tab; }  // fermer y ramène (comme la télé)
+  if (tab !== "transfers" && state.tr && state.tr.fromBackups) { state.tr.fromBackups = false; state.tr.screen = "main"; }  // B22 : Transferts comme avant
   state.tab = tab;
+  if (tab === "home" && state.first && state.first.hold) setTimeout(firstOpen, 0);  // 2/12 : l'écran de départ revient sur l'Accueil
   $$("[data-tab]").forEach((x) => x.classList.toggle("active", x.dataset.tab === tab));
   const b = $(`#tabs [data-tab=${tab}]`);
   if (b) b.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -383,6 +473,33 @@ $$("[data-tab]").forEach((b) => b.onclick = () => {
 // Fermer les Paramètres ramène à l'onglet d'avant (comme Rond à la télé).
 function closeSettings() { setTab(state.prevTab && state.prevTab !== "settings" ? state.prevTab : "home"); }
 $("#search-btn").onclick = openSearch;
+// Lot 73 : une vue redessinée avec exactement le même HTML que celui affiché ne reconstruit rien. Pendant le dessin,
+// chaque « innerHTML = … » dans #view (la vue entière ou une de ses parties, comme #party-main) est comparé au HTML
+// que cet élément a reçu la dernière fois ; s'il est le même et que l'élément n'a pas été changé depuis, rien n'est
+// recréé : les boutons gardent leur place, les images ne se rechargent pas. La vue repose ses écouteurs (onclick)
+// comme avant, sur les mêmes éléments. Un clic ou une saisie dans la vue force une vraie reconstruction au dessin
+// suivant, pour qu'une case cochée ou un bouton désactivé suive l'état. Le sens des flèches (arabe) : bidiFlip, sur
+// tout texte ajouté dans #view (lot 74).
+const RD = { touched: false, wired: false, built: 0, skipped: 0 };
+const IH = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+function drawSame(fn, force = false) {
+  const view = $("#view");
+  if (!RD.wired) {
+    RD.wired = true;
+    for (const ev of ["click", "input", "change"]) document.addEventListener(ev, (e) => { const v = $("#view"); if (v && v.contains(e.target)) RD.touched = true; }, true);
+  }
+  const skip = !force && !RD.touched;
+  RD.touched = false;
+  Object.defineProperty(Element.prototype, "innerHTML", { configurable: true, enumerable: IH.enumerable, get: IH.get, set(html) {
+    if (this !== view && !view.contains(this)) { IH.set.call(this, html); return; }
+    html = String(html);
+    if (skip && this.__html === html && this.__first === this.firstChild && this.__last === this.lastChild) { RD.skipped++; return; }
+    IH.set.call(this, html);
+    this.__html = html; this.__first = this.firstChild; this.__last = this.lastChild;
+    RD.built++;
+  } });
+  try { fn(); } finally { Object.defineProperty(Element.prototype, "innerHTML", IH); }
+}
 function render(force = false) {
   // Ne pas effacer un champ en cours de saisie quand le moteur change d'état.
   const a = document.activeElement;
@@ -394,7 +511,7 @@ function render(force = false) {
   $$("[data-scroll]").forEach((el) => { scrolls[el.dataset.scroll] = el.scrollLeft; });
   closeMenu();
   selBar(0);  // chaque écran remet sa barre d'actions s'il a une sélection
-  ({ home, library, saves: partiesView, backups: backupsTab, synchro: synchroView, transfers, downloads: downloadsView, devices: devicesView, tasks, settings })[state.tab]();
+  drawSame(({ home, library, saves: partiesView, backups: backupsTab, synchro: synchroView, transfers, downloads: downloadsView, devices: devicesView, tasks, settings })[state.tab], force);
   dlNotify();
   $$("[data-scroll]").forEach((el) => { if (scrolls[el.dataset.scroll]) el.scrollLeft = scrolls[el.dataset.scroll]; });
 }
@@ -406,8 +523,10 @@ function engineLabel(l) {
   if (l.startsWith("Sauvegarde · ")) return T("Sauvegarde") + " · " + l.slice(13);
   const m = /^Jeu \(image (.*)\)$/.exec(l);
   if (m) return T("Jeu (image %s)", m[1]);
-  return { Jeu: T("Jeu"), Configuration: T("Configuration"), Interne: T("Interne"), "Sauvegarde (comptes Switch)": T("Sauvegarde (comptes Switch)") }[l] || l;
+  return { Jeu: T("Jeu"), "Jeu installé": T("Jeu installé"), Application: T("Application"), Configuration: T("Configuration"), Interne: T("Interne"), "Sauvegarde (comptes Switch)": T("Sauvegarde (comptes Switch)") }[l] || l;
 }
+// « cette PS5 · Interne », « PS5 du salon · Interne » : noms d'endroits venus du moteur ; seuls ces deux mots sont traduits.
+const placeText = (s) => String(s || "").split(" · ").map((x) => (x === "Interne" || x === "cette PS5" ? T(x) : x)).join(" · ");
 function placeLabel(id) { const p = state.places.find((x) => x.id === id); return p ? p.label : T("Disque absent"); }
 function placeholderHtml(it) {
   // Pas de jaquette : une carte bleu-violet, la même pour toutes les consoles, avec le titre.
@@ -462,17 +581,20 @@ function bindTiles(root = document) {
 async function loadOverview(force = false) {
   if (!force && state.overview && Date.now() - state.overviewAt < 15000) return state.overview;
   if (loadOverview.p) return loadOverview.p;
-  loadOverview.p = api("/saves/overview").then((o) => { state.overview = o; }).catch(() => { state.overview = state.overview || { accounts: [], entries: [] }; })
+  // changed : le contenu diffère de celui déjà affiché (les écrans ne se redessinent que dans ce cas).
+  loadOverview.p = api("/saves/overview").then((o) => { const t = JSON.stringify(o); loadOverview.changed = t !== loadOverview.last; loadOverview.last = t; state.overview = o; }).catch(() => { state.overview = state.overview || { accounts: [], entries: [] }; })
     .finally(() => { state.overviewAt = Date.now(); loadOverview.p = null; });
   await loadOverview.p;
   return state.overview;
 }
 const entries = () => (state.overview && state.overview.entries) || [];
+// 3.2.64 : « à sauvegarder » décidé par le moteur (même source pour le nombre et la liste) ; un ancien moteur : l'état.
+const toSave = (e) => ("to_save" in e ? !!e.to_save : e.status === "console_newer" || e.status === "not_backed_up");
 function heroItems() {
   const out = [], add = (it) => { if (it && it.has_cover && !it.ignored && out.length < 5 && !out.includes(it)) out.push(it); };
   const find = (k) => state.items.find((i) => i.key === k);
   for (const want of ["console_newer", "not_backed_up"])
-    for (const e of entries()) if (e.status === want) { const it = find(e.item); if (it && it.kind.startsWith("game")) add(it); }
+    for (const e of entries()) if (e.status === want && toSave(e)) { const it = find(e.item); if (it && it.kind.startsWith("game")) add(it); }
   for (const i of state.items) if (i.kind.startsWith("game")) add(i);
   for (const i of state.items) add(i);
   return out;
@@ -487,8 +609,40 @@ function homeTodo() {
   const ov = state.overview, me = ov && (ov.accounts || []).find((a) => a.on_console && a.platform === "PS5");
   // Centre de notifications : une bulle par sorte de chose à faire, avec le nombre ; la jaquette et le nom des jeux
   // concernés défilent dans la bulle (toutes les 3 s). Mêmes bulles que la télé.
+  {  // « Commencer » (comme la télé) : tant qu'une étape manque, la prochaine en clair
+    if (!state.startAt || Date.now() - state.startAt > 30000) loadStart();
+    const sp = state.start;
+    if (sp && sp.left > 0 && !sp.hidden) {
+      const nx = (sp.steps || []).find((x) => x.id === sp.next);
+      cards.push({ eyebrow: T("COMMENCER"), title: T("Encore %d étape(s)", sp.left), tone: "info", games: [{ item: "", logo: true, title: nx ? T("Prochaine : %s", startText(nx)[0]) : "" }],
+        go: () => { state.settingsSection = "start"; setTab("settings"); } });
+    }
+  }
+  {  // E13 (charte commune avec PS5 Center) : les notifications non lues
+    if (!state.noticesAt || Date.now() - state.noticesAt > 30000) {
+      state.noticesAt = Date.now();
+      api("/notices").then((j) => { const before = (state.notices || {}).unread; state.notices = j; if (j.unread !== before && state.tab === "home") render(); }).catch(() => {});
+    }
+    const n = state.notices;
+    if (n && n.unread > 0) {
+      const un = (n.items || []).filter((e) => !e.read), grave = un.filter((e) => e.grave).length;
+      cards.push({ eyebrow: T("NOTIFICATIONS"), title: T("%d non lue(s)", n.unread) + (grave ? " · " + T("dont %d grave(s)", grave) : ""), tone: grave ? "warn" : "info", games: un.slice(0, 6).map((e) => ({ item: "", logo: true, title: e.title })),
+        go: () => { state.settingsSection = "notices"; state.noticesAt = 0; setTab("settings"); } });
+    }
+  }
+  {  // 29/11 (propriétaire, comme la télé) : la tuile de l'appli sœur ; absente, « Activer » la télécharge et l'installe
+    const cv = ((state.status || {}).suite || {}).PPSA99951, cu = (state.status || {}).center_update || {};
+    const upd = cv && cu.state === "available" && cu.available && cu.available !== cv;
+    if (!cv || upd) cards.push({ eyebrow: T("PS5 CENTER"), title: cv ? T("Mise à jour %s disponible", cu.available) : T("Activer PS5 Center"), tone: "info",
+      games: [{ item: cv ? "title:PPSA99951" : "", logo: !cv, title: cv ? T("Version %s installée", cv) : T("Téléchargé et installé en un geste") }],
+      go: async () => {
+        if (cv) { state.settingsSection = "updates"; setTab("settings"); return; }
+        if (!await ask(T("Installer PS5 Center ?"), `<p class="hint">${esc(T("Jamais pendant une partie. Rien n'est changé dans Backup Center."))}</p>`, T("Confirmer"))) return;
+        try { await post("/apps/install", { tid: "PPSA99951" }); toast(T("PS5 Center : recherche puis installation…")); } catch (e) { toast(e.message); }
+      } });
+  }
   const goSave = () => { state.party.player = ""; state.party.view = "todo"; state.party.sel.clear(); setTab("saves"); };
-  const save = me ? ov.entries.filter((e) => e.account === me.key && (e.status === "console_newer" || e.status === "not_backed_up") && !ignored(e.item)).map((e) => ({ item: e.item, title: e.title })) : [];
+  const save = me ? ov.entries.filter((e) => e.account === me.key && toSave(e) && !ignored(e.item)).map((e) => ({ item: e.item, title: e.title })) : [];
   if (save.length) cards.push({ eyebrow: T("À SAUVEGARDER"), title: T("%d jeu(x)", save.length), tone: "warn", games: save, go: goSave });
   {  // Orbit / BlackBox (étape 3, comme la télé) : des jeux amenés, pas encore sauvegardés
     const ar = state.arrivals || {}, un = (ar.items || []).filter((a) => !a.later);
@@ -565,31 +719,45 @@ function homeTodo() {
         eta: taskPhase(t) ? "" : t.state === "running" && t.bytes_per_second > 0 && t.progress && t.progress.bytes_total ? duration((t.progress.bytes_total - t.progress.bytes_done) / t.bytes_per_second) : "" })),
       go: () => setTab("tasks") });
   }
+  {  // 29/11 (propriétaire, comme la télé) : une tuile masquée revient seule quand ce qu'elle montre change
+    for (let k = cards.length - 1; k >= 0; k--) if (!cards[k].ack && homeHidden(homeSig(cards[k]))) cards.splice(k, 1);
+  }
   return cards;
 }
 const todoName = (g) => ("progress" in g ? g.phase ? g.phase + " · " : (g.progress >= 0 ? `${Math.floor(g.progress / 10)} % · ` + (g.eta ? T("reste") + " " + g.eta + " · " : "") : T("En attente") + " · ") : "") + cleanTitle(g.title);
 const todoBar = (g) => ("progress" in g ? `<span class="todo-bar"><i style="width:${Math.max(2, g.progress / 10)}%"></i></span>` : "");
 const todoImg = (g) => (g.logo ? `<span class="logo big" aria-hidden="true"></span>` : g.item ? mgCover(g) : g.svc ? `<span class="dev-ico">${cloudIcon(g.svc)}</span>` : `<span class="dev-ico">${g.dev === "nas" ? ICONS.nas : ICONS.ps5}</span>`);  // mise à jour : notre logo
 const todoDots = (n, at) => (n > 1 ? `<span class="todo-dots">${Array.from({ length: Math.min(n, 8) }, (_, d) => `<i class="${d === at % 8 ? "on" : ""}"></i>`).join("")}</span>` : "");
+// Empreinte de la liste « À faire » (lot 73) : ce que seule home() sait dessiner (les cartes, leur sorte, leur menu,
+// et la bulle d'une carte à un seul élément). Le titre, le nom, la barre et les points, la bulle les suit seule.
+const todoSig = (cards) => cards.map((c) => [c.eyebrow, c.tone, c.ack ? 1 : 0, "progress" in c.games[0] ? 1 : 0, c.games.length > 1 ? 1 : 0,
+  c.games.length > 1 || "progress" in c.games[0] ? "" : c.games[0].item + "|" + c.games[0].title].join("\u0001")).join("\u0002");
+const setText = (el, s) => { if (el && el.textContent !== s) el.textContent = s; };
 // Toutes les 3 s : chaque bulle « À faire » passe au jeu suivant (jaquette, nom, points), sans redessiner la page.
+// Seul ce qui change est écrit (lot 73) : le nom, la largeur de la barre, la classe du point allumé.
 setInterval(() => {
   if (state.tab !== "home" || !state.todo) return;
-  // Synchro des copies en cours : l'avancement de la bulle suit (relu toutes les 2 s par loadSyncState).
+  // Synchro des copies en cours : l'avancement de la bulle suit (relu toutes les 2 s par loadSyncState). L'Accueil
+  // n'est redessiné que si la liste des cartes a changé.
   if (typeof syncState !== "undefined" && syncState.status.state === "running")
-    loadSyncState().then(() => { if (state.tab === "home") home(); });
+    loadSyncState().then(() => { if (state.tab === "home" && todoSig(homeTodo()) !== state.todoSig) render(); });
   const fresh = homeTodo();  // avancement des tâches à jour
   if (fresh.length === state.todo.length) state.todo = fresh;
   const tick = Math.floor(Date.now() / 3000);
   $$("[data-todo]").forEach((b) => {
     const c = state.todo[+b.dataset.todo];
-    if (!c || !c.games || (c.games.length < 2 && !("progress" in c.games[0]))) return;
+    if (!c || !c.games) return;
+    setText(b.querySelector(".grow > b"), c.title);  // « 3 / 12 copie(s) » pendant une synchro
+    if (c.games.length < 2 && !("progress" in c.games[0])) return;
     const at = tick % c.games.length, g = c.games[at];
     if (b.dataset.shown !== g.item + "|" + g.title) { b.dataset.shown = g.item + "|" + g.title; b.querySelector(".todo-img").innerHTML = todoImg(g); }  // jaquette : seulement si le jeu change
-    b.querySelector(".todo-name").textContent = todoName(g);
-    const bar = b.querySelector(".todo-bar");
-    if (bar) bar.outerHTML = todoBar(g);
+    setText(b.querySelector(".todo-name"), todoName(g));
+    const bar = b.querySelector(".todo-bar"), fill = bar && bar.firstElementChild;
+    if (fill && "progress" in g) { const w = `${Math.max(2, g.progress / 10)}%`; if (fill.style.width !== w) fill.style.width = w; }
+    else if (bar) bar.outerHTML = todoBar(g);
     const dots = b.querySelector(".todo-dots");
-    if (dots) dots.outerHTML = todoDots(c.games.length, at);
+    if (dots && dots.children.length === Math.min(c.games.length, 8)) [...dots.children].forEach((d, k) => d.classList.toggle("on", k === at % 8));
+    else if (dots) dots.outerHTML = todoDots(c.games.length, at);
   });
 }, 3000);
 // Rangées par catégorie de l'Accueil (comme avant le nouveau découpage, mêmes rangées que la télé) : jeux, une rangée
@@ -614,9 +782,13 @@ async function loadPeerGames() {
   if (Date.now() - peerGamesAt < 30000) return;
   peerGamesAt = Date.now();
   try {
+    const before = peerGames.map((p) => p.instance).join(",");
     peerGames = await api("/link/peer-games");
-    if (state.tab === "home") home();
-    if (state.tab === "synchro") { syncState.plansAt = 0; loadSyncState().then(() => { if (state.tab === "synchro" && !SY.pick) synchroDraw(); }); }
+    // Lot 74 : les plans de synchro lus avant cette liste (au chargement, depuis l'Accueil) n'ont que les NAS ; dès que
+    // la liste des autres PS5 arrive ou change, ils sont relus au prochain passage, sans attendre 60 s.
+    if (typeof syncState !== "undefined" && peerGames.map((p) => p.instance).join(",") !== before) syncState.plansAt = 0;
+    if (state.tab === "home") render();
+    if (state.tab === "synchro") { syncState.plansAt = 0; loadSyncState().then(() => { if (state.tab === "synchro" && !SY.pick) drawSame(synchroDraw); }); }
   } catch (e) { /* liaison absente : rien */ }
 }
 // Recevoir ici un jeu de l'autre PS5 : disque d'ici, format, compte (comme la télé).
@@ -648,11 +820,25 @@ function syncCardKeys() {
   }
   return out;
 }
+const homeSig = (c) => (c.eyebrow + "|" + c.title + "|" + ((c.games && c.games[0] && c.games[0].title) || "")).slice(0, 200);
+// 1/12 (propriétaire : « si le joueur veut, ça se réaffiche plus tard ») : « signature » = masquée jusqu'au prochain
+// changement ; « signature@T » = masquée jusqu'à l'heure T (Unix), même format que la télé et PS5 Center.
+function homeHidden(sig) {
+  const now = Math.floor(Date.now() / 1000);
+  return (((state.settings || {}).home_ack || {}).bc_home || []).some((k) => k === sig || (k.startsWith(sig + "@") && +k.slice(sig.length + 1) > now));
+}
+async function homeHide(c, until) {
+  const now = Math.floor(Date.now() / 1000);
+  const keys = (((state.settings || {}).home_ack || {}).bc_home || []).filter((k) => !k.startsWith(c.eyebrow + "|") && !(k.includes("@") && +k.slice(k.lastIndexOf("@") + 1) <= now));
+  keys.push(until ? homeSig(c) + "@" + until : homeSig(c));
+  try { await post("/home-ack", { card: "bc_home", keys }); state.settings = await api("/settings"); toast(until ? T("Revient demain") : T("Masquée jusqu'au prochain changement")); render(); } catch (e) { toast(e.message); }
+}
 const syncAcked = () => new Set(((state.settings || {}).home_ack || {}).sync || []);
 function syncHidden() { const a = syncAcked(); return a.size > 0 && syncCardKeys().every((k) => a.has(k)); }
 async function syncAck(on) {
   try {
-    state.settings = await post("/settings", { home_ack: on ? { sync: syncCardKeys() } : {} });
+    await post("/home-ack", { card: "sync", keys: on ? syncCardKeys() : [] });  // seulement cette carte (avant : /settings effaçait les autres)
+    state.settings = await api("/settings");
     toast(on ? T("Synchro masquée sur l'Accueil : elle reviendra s'il y a du nouveau") : T("Carte Synchro réaffichée sur l'Accueil"));
     render();
   } catch (e) { toast(e.message); }
@@ -669,7 +855,7 @@ function syDay(ts) {
 const syPlay = (s) => (s >= 3600 ? T("%d h de jeu", Math.floor(s / 3600)) : s >= 60 ? T("%d min de jeu", Math.floor(s / 60)) : "");
 function synchroView() {
   loadPeerGames();
-  loadSyncState().then(() => { if (state.tab === "synchro" && !SY.pick) synchroDraw(); });
+  loadSyncState().then(() => { if (state.tab === "synchro" && !SY.pick) drawSame(synchroDraw); });
   synchroDraw();
 }
 // Deux synchros sur le même NAS (deux entrées du même nom) : « NAS (WebDAV) », et le dossier si le protocole est le même.
@@ -733,7 +919,8 @@ function synchroDraw() {
     if (!f || famSize[f] < 2) return syDevBtn(x);
     const lead = shownFam.has(f) ? "" : (shownFam.add(f), groupBtn(f));  // la carte de famille à la place de son premier élément
     return lead + (SY.famOpen[f] ? syDevBtn(x) : "");
-  }).join("") + `<button class="sy-card" id="sy-games"><b>${esc(T("Jeux entiers ›"))}</b><p class="hint">${esc(T("Copier, compresser, envoyer un jeu : c'est l'onglet Transferts."))}</p></button>`;
+  }).join("") + `<button class="sy-card" id="sy-games"><b>${esc(T("Jeux entiers ›"))}</b><p class="hint">${esc(T("Copier, compresser, envoyer un jeu : c'est l'onglet Transferts."))}</p></button>`
+    + `<button class="sy-card" id="sy-full"><b>${esc(T("Sauvegarde complète ›"))}</b><p class="hint">${esc(T("Toute la PS5 : c'est l'onglet Sauvegardes."))}</p></button>`;  // B22
   function syDevBtn(x) {
     let sub = T("Switch · avec Eden"), tone = "";
     if (x.kind === "nas" && !syPlanOf(x.id)) sub = T("NAS · lecture…");
@@ -813,6 +1000,7 @@ function synchroDraw() {
     syStartFollowed(d, $("#sy-main"));
   };
   if ($("#sy-games")) $("#sy-games").onclick = () => setTab("transfers");
+  if ($("#sy-full")) $("#sy-full").onclick = () => { mg.place = "full"; setTab("backups"); };  // B22
 }
 // « Mettre à niveau » : où ranger les sauvegardes ? Plusieurs disques (là-bas ou ici) → on demande (comme la télé).
 async function syStartFollowed(d, anchor) {
@@ -846,7 +1034,7 @@ async function loadParties(peer, nas) {
   SY.emu = SY.emu || {};
   if (!nas) try { SY.emu[peer] = await api(`/sync/emu/plan?peer=${encodeURIComponent(peer)}`); } catch (e) { SY.emu[peer] = { error: e.message || T("réponse illisible") }; }  // émulateurs : entre deux PS5
   try { SY.pstatus = await api("/sync/parties/status"); } catch (e) { /* rien */ }
-  if (state.tab === "synchro" && !SY.pick && !SY.pp) synchroDraw();
+  if (state.tab === "synchro" && !SY.pick && !SY.pp) drawSame(synchroDraw);
 }
 // Réglages : les applis qui ont des réglages (même écran que Applis, filtre « Avec réglages »).
 function configCard(d, n, col) {
@@ -1152,7 +1340,7 @@ function recentPlayed() {
 }
 function heroHtml() {
   const hero = heroItems();
-  if (!hero.length) return "";
+  if (!hero.length) return heroHtml.last = "";
   state.hero = Math.min(state.hero, hero.length - 1);
   const it = hero[state.hero];
   let why = T("DANS VOTRE COLLECTION"), tone = "info", last = "";
@@ -1165,7 +1353,7 @@ function heroHtml() {
     if (b) last = T("Dernière sauvegarde : %s", mgDate(b.created_unix, false)) + ` · ${b.place_label}`;
   }
   const go = it.kind === "app" ? T("Sauvegarder l'application…") : it.kind === "rom" ? T("Sauvegarder la ROM…") : T("Sauvegarder le jeu…");
-  return `<section class="hero" id="hero">
+  return heroHtml.last = `<section class="hero" id="hero">
     <div class="hero-bg" style="background-image:url('${coverUrl(it, 512)}')"></div>
     <div class="hero-text">
       <span class="why ${tone}">${esc(why)}</span>
@@ -1178,17 +1366,43 @@ function heroHtml() {
     <button class="hero-nav prev" data-step="-1" aria-label="${esc(T("Précédent"))}">‹</button><button class="hero-nav next" data-step="1" aria-label="${esc(T("Suivant"))}">›</button>
   </section>`;
 }
+// Écouteurs posés une fois par carrousel dessiné (lot 73) : ils lisent l'élément affiché au moment du clic.
 function bindHero() {
-  const hero = heroItems(), h = $("#hero");
+  const h = $("#hero");
   if (!h) return;
-  const it = hero[state.hero];
-  $("#hero-go").onclick = () => openItem(it);
-  $("#hero-cover").onclick = () => openItem(it);
+  const cur = () => heroItems()[state.hero];
+  $("#hero-go").onclick = () => { const it = cur(); if (it) openItem(it); };
+  $("#hero-cover").onclick = () => { const it = cur(); if (it) openItem(it); };
   $("#hero-search").onclick = openSearch;
-  $$("[data-hero]", h).forEach((b) => b.onclick = () => { state.hero = +b.dataset.hero; state.heroAt = Date.now(); updateHero(); });
-  $$("[data-step]", h).forEach((b) => b.onclick = () => { state.hero = (state.hero + +b.dataset.step + hero.length) % hero.length; state.heroAt = Date.now(); updateHero(); });
+  $(".dots", h).onclick = (e) => { const b = e.target.closest("[data-hero]"); if (!b) return; state.hero = +b.dataset.hero; state.heroAt = Date.now(); updateHero(); };
+  $$("[data-step]", h).forEach((b) => b.onclick = () => { const n = heroItems().length; if (!n) return; state.hero = (state.hero + +b.dataset.step + n) % n; state.heroAt = Date.now(); updateHero(); });
 }
-function updateHero() { const h = $("#hero"); if (!h) return; h.outerHTML = heroHtml(); bindHero(); }
+// Élément suivant (lot 73) : la structure reste ; seuls le bandeau, le titre, les puces, le bouton, les deux images
+// (fond flou et jaquette) et les points changent, et seulement s'ils diffèrent. Le HTML retenu par l'Accueil suit,
+// pour que le prochain dessin de l'Accueil reconnaisse la page affichée.
+function updateHero() {
+  const h = $("#hero");
+  if (!h) return;
+  const old = heroHtml.last || "", html = heroHtml();
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  const nu = tpl.content.firstElementChild;
+  const parts = [".hero-bg", ".why", ".hero-title", ".chips", "#hero-go", ".dots", "#hero-cover"].map((s) => [$(s, h), nu && $(s, nu)]);
+  if (!nu || parts.some(([a, b]) => !a || !b)) { h.outerHTML = html; bindHero(); return; }  // carrousel vide, ou autre forme : comme avant
+  const [[bg, bg2], [why, why2], [title, title2], [chips, chips2], [go, go2], [dots, dots2], [cover, cover2]] = parts;
+  if (bg.getAttribute("style") !== bg2.getAttribute("style")) bg.setAttribute("style", bg2.getAttribute("style"));
+  if (why.className !== why2.className) why.className = why2.className;
+  setText(why, why2.textContent);
+  setText(title, title2.textContent);
+  if (chips.innerHTML !== chips2.innerHTML) chips.innerHTML = chips2.innerHTML;
+  setText(go, go2.textContent);
+  // Les points sont refaits (8 petits boutons) : gardés, leur « transition: width » animerait le point allumé à chaque
+  // élément, ce que la page n'a jamais fait, et coûterait une mise en page par image pendant 0,2 s.
+  if (dots.innerHTML !== dots2.innerHTML) dots.innerHTML = dots2.innerHTML;
+  if (cover.innerHTML !== cover2.innerHTML) cover.innerHTML = cover2.innerHTML;
+  const v = $("#view");
+  if (v && v.__html && old && v.__html.startsWith(old)) v.__html = html + v.__html.slice(old.length);
+}
 // Défilement automatique toutes les 8 s, sauf si une fiche ou une fenêtre est ouverte ou si la souris est sur le carrousel.
 setInterval(() => {
   if (state.tab !== "home" || !$("#sheet").classList.contains("hidden") || $(".modal") || $("#hero:hover")) return;
@@ -1197,14 +1411,14 @@ setInterval(() => {
   if (n > 1) { state.hero = (state.hero + 1) % n; state.heroAt = Date.now(); updateHero(); }
 }, 1000);
 function home() {
-  if (!state.overview || Date.now() - state.overviewAt > 15000) loadOverview().then(() => { if (state.tab === "home") render(); });
+  if (!state.overview || Date.now() - state.overviewAt > 15000) loadOverview().then(() => { if (loadOverview.changed && state.tab === "home") render(); });
   if (state.overview && !mg.sum && !mg.loadP && !mg.error) mgReady();  // « À faire » : doublons et copies à vérifier
   if (!state.items.length) { $("#view").innerHTML = `<div class="empty"><div class="icon">⌕</div>${T("Votre collection apparaît ici dès le premier relevé.")}</div>`; return; }
   const todo = homeTodo(), recent = recentPlayed(), bkAvail = backupsAvailable(), inCloud = cloudShelf();
-  loadGamelib(() => { if (state.tab === "home") home(); });
+  loadGamelib(() => { if (state.tab === "home") render(); });
   const glMiss = gamelibMissing();
-  const todoHtml = todo.length ? todo.map((c, i) => `<button class="todo ${c.tone}" data-todo="${i}"><span class="todo-img">${todoImg(c.games[0])}</span>
-      <span class="grow"><span class="eyebrow">${esc(c.eyebrow)}</span><b>${esc(c.title)}</b><span class="hint todo-name">${esc(todoName(c.games[0]))}</span>${todoBar(c.games[0])}${"progress" in c.games[0] ? "" : todoDots(c.games.length, 0)}</span>${c.ack ? `<span class="todo-more" data-todo-ack="${i}" role="button" tabindex="0" title="${esc(T("Actions"))}">⋯</span>` : ""}</button>`).join("")
+  const todoHtml = todo.length ? todo.map((c, i) => `<button class="todo ${c.tone}" data-todo="${i}" data-shown="${esc(c.games[0].item + "|" + c.games[0].title)}"><span class="todo-img">${todoImg(c.games[0])}</span>
+      <span class="grow"><span class="eyebrow">${esc(c.eyebrow)}</span><b>${esc(c.title)}</b><span class="hint todo-name">${esc(todoName(c.games[0]))}</span>${todoBar(c.games[0])}${"progress" in c.games[0] ? "" : todoDots(c.games.length, 0)}</span><span class="todo-more" data-todo-ack="${i}" role="button" tabindex="0" title="${esc(T("Actions"))}">⋯</span></button>`).join("")
     : mg.sum ? `<div class="todo ok done"><span class="todo-img"><span class="dev-ico">${ICONS.ps5}</span></span><span class="grow"><b>${T("Rien à faire : tout est en ordre")}</b><span class="hint">${T("Pas de doublon, pas de copie à vérifier, aucune tâche en cours.")}</span></span></div>`
     : `<div class="loading small">${SPIN}${T("Lecture des sauvegardes…")}</div>`;
   $("#view").innerHTML = heroHtml() + (state.overview ? "" : `<div class="loading small">${SPIN}${T("Lecture de l'état des sauvegardes…")}</div>`) +
@@ -1235,21 +1449,27 @@ function home() {
   const peersShown = peerGames.filter((p) => p.games && p.games.length);
   $$("[data-pg]", $("#view")).forEach((t) => t.onclick = () => { const [pi, gi] = t.dataset.pg.split(":").map(Number); const p = peersShown[pi]; if (p && p.games[gi]) openRemoteItem(p.instance, p.name, { ...p.games[gi], here: "missing" }, true); });
   loadPeerGames();
-  loadSyncState().then(() => { if (state.tab === "home" && JSON.stringify(state.todo && state.todo.map((c) => c.title)) !== JSON.stringify(homeTodo().map((c) => c.title))) home(); });
+  loadSyncState().then(() => { if (state.tab === "home" && JSON.stringify(state.todo && state.todo.map((c) => c.title)) !== JSON.stringify(homeTodo().map((c) => c.title))) render(); });
   const pbk = peerBackups();
   $$("[data-pbk]", $("#view")).forEach((t) => t.onclick = () => { const [pi, gi] = t.dataset.pbk.split(":").map(Number); const g = pbk[pi] && pbk[pi].games[gi]; if (g) openVersions({ key: g.item, title_id: g.title_id }); });
   $$("[data-bk]", $("#view")).forEach((t) => t.onclick = () => { const g = bkAvail[+t.dataset.bk]; if (g) openVersions({ key: g.item, title_id: g.title_id }); });
   $$("[data-cl]", $("#view")).forEach((t) => t.onclick = () => { const g = inCloud.games[+t.dataset.cl]; if (g) openVersions({ key: g.item, title_id: g.title_id }); });
   $$("[data-gl]", $("#view")).forEach((t) => t.onclick = () => { const g = glMiss[+t.dataset.gl]; if (g) openGamelibGame(t, g); });
   $$("[data-tm]", $("#view")).forEach((b) => b.onclick = (e) => { e.stopPropagation(); const it = state.items.find((i) => i.key === b.dataset.tm); if (it) openMenu(b, itemActions([it]), "", it.title); });
-  $$("[data-todo]").forEach((b) => b.onclick = () => todo[+b.dataset.todo].go(b));
+  $$("[data-todo]").forEach((b) => b.onclick = () => (state.todo || todo)[+b.dataset.todo].go(b));
   $$("[data-todo-ack]").forEach((b) => b.onclick = (e) => {  // carte Synchro : « Pas maintenant »
     e.stopPropagation();
-    const c = todo[+b.dataset.todoAck];
+    const c = (state.todo || todo)[+b.dataset.todoAck];
+    if (!c.ack) {  // 29/11 : toute tuile se masque jusqu'au prochain changement
+      openMenu(b, [{ label: T("Ouvrir"), run: () => c.go() },
+        { label: T("Masquer jusqu'au prochain changement"), hint: T("Elle revient seule quand ce qu'elle montre change. Paramètres › Notifications pour toutes les remettre."), run: () => homeHide(c) },
+        { label: T("Me le rappeler demain"), hint: T("Revient demain"), run: () => homeHide(c, Math.floor(Date.now() / 1000) + 86400) }]);
+      return;
+    }
     openMenu(b, [{ label: T("Ouvrir Synchro"), run: () => c.go() },
       { label: T("Pas maintenant : masquer jusqu'à du nouveau"), hint: T("Elle revient seule si un jeu, une partie ou un appareil de plus est à synchroniser. Une synchro en cours reste toujours affichée."), run: () => syncAck(true) }]);
   });
-  state.todo = todo;
+  state.todo = todo; state.todoSig = todoSig(todo);
   if ($("#home-parties")) $("#home-parties").onclick = () => setTab("saves");
 }
 
@@ -1372,7 +1592,7 @@ function remoteLibrary() {
     <div class="remote-banner">${esc(T("Vous regardez %s : les actions se font là-bas", name))}</div>
     ${(state.peerPick && state.peerPick.size) ? `<div class="actions pick-bar"><b>${esc(T("%d élément(s) coché(s) sur %s", state.peerPick.size, name))}</b>
       <button class="secondary" id="rp-saves">${esc(T("Sauvegarder leurs parties là-bas (%d)", [...state.peerPick].filter((i) => peerHasSave(d.items[i])).length))}</button>
-      <button class="secondary" id="rp-full">${esc(T("Faire un backup complet là-bas (%d)", [...state.peerPick].filter((i) => peerFull(d.items[i])).length))}</button>
+      <button class="secondary" id="rp-full">${esc(T("Faire une copie complète là-bas (%d)", [...state.peerPick].filter((i) => peerFull(d.items[i])).length))}</button>
       <button class="secondary" id="rp-newer">${esc(T("Prendre ici les parties plus récentes là-bas (%d)", [...state.peerPick].filter((i) => (d.items[i] || {}).save === "there").length))}</button>
       <button class="secondary" id="rp-clear">${esc(T("Tout décocher"))}</button></div>` : ""}
     <div class="filters">
@@ -1424,7 +1644,7 @@ function openRemoteItem(inst, name, it, online) {
     if (game && it.here !== "both") acts.push(["rs-pull", "primary", T("Récupérer ici…")]);
     if (it.title_id && (it.save === "there" || it.save === "here")) acts.push(["rs-parties", "secondary", it.save === "there" ? T("Prendre ici sa partie (plus récente là-bas)") : T("Envoyer là-bas la partie d'ici (plus récente ici)")]);
     if (hasSave) acts.push(["rs-bksave", "secondary", T("Sauvegarder sa partie là-bas")]);
-    if (!saveOnly && comps.length) acts.push(["rs-bkfull", "secondary", T("Faire un backup complet là-bas")]);
+    if (!saveOnly && comps.length) acts.push(["rs-bkfull", "secondary", T("Faire une copie complète là-bas")]);
     if (canUninstall(it)) acts.push(["rs-uninstall", "danger", T("Désinstaller de %s…", name)]);
   }
   const chips = [it.image_type, bytes ? size(bytes) : "", it.here === "both" ? T("Aussi ici") : it.here === "missing" ? T("Absent d'ici") : T("Sauvegarde seule"),
@@ -1454,7 +1674,7 @@ function openRemoteItem(inst, name, it, online) {
 }
 // Désinstaller : jeu ou appli installés (pas une sauvegarde seule, jamais Backup Center).
 const canUninstall = (it) => ["game_ps5", "game_ps4", "app"].includes(it.kind) && !String(it.key || "").startsWith("save:") &&
-  /^(PPSA|CUSA)\d{5}$/.test(it.title_id || "") && it.title_id !== "PPSA99950";
+  /^(PPSA|CUSA)\d{5}$/.test(it.title_id || "") && !["PPSA99950", "PPSA99951"].includes(it.title_id);  // jamais Backup Center ni PS5 Center (comme la télé)
 // Trois validations : ce qui va se passer + garder (par défaut) ou supprimer l'image ; « définitif » si l'image part ;
 // taper DESINSTALLER. Le travail se fait dans le moteur de la console qui a le jeu (ici, ou une PS5 jumelée).
 async function uninstallGame(inst, consoleName, tid, title, detail) {
@@ -1809,11 +2029,24 @@ document.addEventListener("keydown", (e) => {
   if (state.tab === "settings" && !/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || "")) closeSettings();  // comme Rond à la télé
 });
 
+// 3.2.62 (PS5-02 : 20 s, puis « moteur injoignable ») : le moteur répond en 4 s au plus ; tant que sa lecture des jeux
+// continue, la réponse est « busy » sans liste : on redemande toutes les 1,5 s, 45 s au plus (jamais une requête bloquée).
+// 4/12 : `tries` = 1 pour une fenêtre qui affiche déjà ce qu'elle a (« Installer un jeu ») : une demande, 4 s au plus.
+async function imagesList(quiet = false, tries = 30) {
+  let told = quiet;
+  for (let i = 0; i < tries; i++) {
+    const r = await api("/images?measure=0");
+    if (!(r && r.busy && !(r.images || []).length) || tries === 1) return r || {};  // un seul essai : la réponse telle quelle, « busy » compris
+    if (!told) { told = true; toast(T("Lecture des jeux de la console…")); }
+    await new Promise((ok) => setTimeout(ok, 1500));
+  }
+  throw new Error(T("La console met trop de temps à lister ses jeux : réessayez dans un moment."));
+}
 // Images des jeux (/images) : comment et où vit chaque jeu (installé, dossier, image .ffpfsc…).
 async function loadImages(force = false) {
   if (!force && state.images && Date.now() - state.imagesAt < 20000) return state.images;
   if (loadImages.p) return loadImages.p;
-  loadImages.p = api("/images?measure=0").then((j) => {
+  loadImages.p = imagesList(true).then((j) => {
     const m = new Map();
     for (const g of j.images || []) if (g.item && !m.has(g.item)) m.set(g.item, g);
     state.images = m; state.imagesAt = Date.now(); return m;
@@ -1826,7 +2059,7 @@ function imageActions(g) {
 }
 function imageActions0(g) {
   const st = g.storage, ct = g.container;
-  if (st === "native") return [["speed", T("Test de vitesse de lecture")], ["native", T("Copier / déplacer : par le menu Stockage de la PS5")]];
+  if (st === "native") return [["native_send", T("Envoyer vers…")], ["speed", T("Test de vitesse de lecture")]];
   if (st === "image" && ct === "ffpfsc") return [["validate", T("Vérifier l'image")], ["repair", T("Vérifier et réparer")], ["uncompress", T("Décompresser en dossier")],
     ["uncompress_exfat", T("Décompresser en image .exfat")], ["make_pkg", T("Créer un paquet .pkg (Kraken)")], ["read_only", T("Lecture seule (ShadowMount)")], ["speed", T("Test de vitesse de lecture")], ["transfer", T("Copier ou déplacer vers un autre disque…")]];
   if (st === "image") return [["validate", T("Vérifier l'image")], ["extract", T("Extraire en dossier")], ...(ct !== "ffpkg" ? [["compress", T("Compresser en .ffpfsc")]] : []),
@@ -1861,20 +2094,13 @@ const TOOL_NAMES = { validate: T("Vérifier l'image"), repair: T("Vérifier et r
   read_only: T("Lecture seule (ShadowMount)"), speed: T("Test de vitesse de lecture"), extract: T("Extraire en dossier"), compress: T("Compresser en .ffpfsc"),
   make_image: T("Créer une image .exfat"), make_pkg: T("Créer un paquet .pkg (Kraken)"), ampr: T("Construire l'index AMPR") };
 // « Installer… » (maquette docs/maquettes/installer.html), comme la télé : le monter là où il est, ou l'installer sur un autre
-// disque (copie vérifiée, garder ou retirer l'original) ou sur une autre PS5 (dans son dossier de jeux).
+// disque (installation par étapes : copie vérifiée, garder ou retirer l'original, puis montage) ou sur une autre PS5.
 function openInstall(anchor, path, name, bytes, pkg) {
   const disks = (state.places || []).filter((p) => p.type === "internal" || p.type === "usb");
   let mine = null;
   for (const p of disks) if (p.mount && path.startsWith(p.mount + "/") && (!mine || p.mount.length > mine.mount.length)) mine = p;
   if (!mine) mine = disks.find((p) => p.type === "internal") || null;
   const here = mine ? mine.label : T("ce disque"), need = (bytes || 0) + 512 * 1024 * 1024;
-  const task = async (body) => {
-    try {
-      const pl = await post("/images/plan", body);
-      if (pl && pl.ok === false) { toast(pl.error || T("Opération impossible")); return; }
-      await post("/tasks", body); toast(T("Ajouté aux tâches : suivez-le dans Transferts › Transferts en cours")); state.packagesAt = 0; refresh(true);
-    } catch (e) { toast(e.message); }
-  };
   const acts = [{ label: T("Le monter là où il est (%s)", here), run: async () => {
     try {
       const j = await post("/install/here", { path });
@@ -1891,15 +2117,22 @@ function openInstall(anchor, path, name, bytes, pkg) {
     const local = p.type === "internal" || p.type === "usb";
     if (!local && p.type !== "peer") continue;
     const small = bytes && p.free && p.free < need;
-    acts.push({ label: T("L'installer sur %s", p.label) + " · " + (small ? T("%s libres · trop petit", size(p.free)) : p.free ? T("%s libres", size(p.free)) : ""), run: async () => {
+    acts.push({ label: T("L'installer sur %s", placeText(p.label)) + " · " + (small ? T("%s libres · trop petit", size(p.free)) : p.free ? T("%s libres", size(p.free)) : ""), run: async () => {
       if (small) { toast(T("Pas assez de place sur %s", p.label)); return; }
       if (!local) {
         try { await post("/packages/send", { path, place: p.id, game: true }); toast(T("Ajouté aux tâches : suivez-le dans Transferts › Transferts en cours")); refresh(true); } catch (e) { toast(e.message); }
         return;
       }
-      const dir = (p.mount === "/user" || !p.mount ? "/data" : p.mount) + "/homebrew";
-      openMenu(anchor, [{ label: T("Le garder (deux exemplaires)"), run: () => task({ type: "transfer", source: path, target_dir: dir, mode: "copy" }) },
-        { label: T("Le retirer une fois la copie vérifiée"), run: () => task({ type: "transfer", source: path, target_dir: dir, mode: "move" }) },
+      // Copie vérifiée puis montage ou inscription (Kraken Mount, notre Kraken, ShadowMount) : une tâche à étapes, comme la télé.
+      const go = async (move) => {
+        try {
+          await post("/install/from", { src_place: mine ? mine.id : "internal", path, dst_place: p.id, how: "mount", as: pkg ? "pkg" : "image", size: bytes || 0, title: name,
+            dir: !pkg && !/\.(exfat|ffpkg|ffpfsc|ffpfs)$/i.test(path), move });
+          toast(T("Installation lancée : suivez ses étapes dans Transferts en cours")); state.packagesAt = 0; refresh(true);
+        } catch (e) { toast(e.message); }
+      };
+      openMenu(anchor, [{ label: T("Le garder (deux exemplaires)"), run: () => go(false) },
+        { label: T("Le retirer une fois la copie vérifiée"), run: () => go(true) },
         { label: T("Annuler"), run: () => {} }], "", T("Après la copie, que fait-on de l'original ?"));
     } });
   }
@@ -1923,7 +2156,15 @@ async function runImageTool(it, g, a, lvl) {
       T("Le paquet est relu et vérifié avant d'être gardé ; l'original reste. Sans compression : plus gros, mais lu par toutes les consoles."), T("Créer un paquet .pkg (Kraken)"));
     return;
   }
-  if (a === "native") { toast(T("Jeu installé par la PS5 : Réglages › Stockage pour le déplacer, ou extrayez-le d'abord en dossier.")); return; }
+  if (a === "native_send") {  // Transferts › Paquets .pkg, depuis cette PS5, le jeu déjà coché : NAS, nuage, autre PS5 ; copier ou déplacer
+    const tr = state.tr, devs = trDevices();
+    tr.from = "ps5";
+    if (!tr.to || tr.to === tr.from) tr.to = (devs.find((d) => d.id !== tr.from && d.kind !== "switch") || {}).id || "";
+    tr.screen = "main"; tr.action = 0; tr.cat = TR_CATS.findIndex(([k]) => k === "pkg"); tr.sel = new Set([it.key]);
+    closeSheet(); setTab("transfers");
+    toast(T("Choisissez la destination, puis Copier ou Déplacer."));
+    return;
+  }
   if (a === "transfer") {  // Transferts, source = disque du jeu, jeu déjà coché
     const tr = state.tr, devs = trDevices();
     tr.from = g.disk && devs.some((d) => d.id === g.disk.id) ? g.disk.id : "ps5";
@@ -2043,9 +2284,15 @@ function remoteCardHtml(r) {
   const where = drive || r.type === "mega" ? esc(c.bucket || c.user || "") : s3 ? `${c.service === "b2" ? "Backblaze B2" : c.service === "other" ? esc(c.host || "") : "Amazon S3"}${c.region ? " · " + esc(c.region) : ""} · ${esc(c.bucket || "")}`
     : `${esc(c.host || "")}:${esc(c.port || "")}`;
   return `<div class="dev"><div class="dev-ico">${sw ? ICONS.switch : s3 ? cloudIcon(r.type, c.service) : ICONS.nas}</div><div class="dev-body">
-    <div class="title"><b>${esc(r.name)}</b><span class="tag ${sw ? "sw" : "info"}">${sw ? "Switch" : drive ? (r.type === "gdrive" ? "Drive" : r.type === "dropbox" ? "Dropbox" : "OneDrive") : r.type === "mega" ? "MEGA" : s3 ? (c.service === "b2" ? "B2" : "S3") : r.type === "webdav" ? "WebDAV" : "FTP"}</span></div>
+    <div class="title"><b>${esc(r.name)}</b><span class="tag ${sw ? "sw" : "info"}">${sw ? "Switch" : drive ? (r.type === "gdrive" ? "Drive" : r.type === "dropbox" ? "Dropbox" : "OneDrive") : r.type === "mega" ? "MEGA" : s3 ? (c.service === "b2" ? "B2" : "S3") : r.type === "webdav" ? "WebDAV" : r.type === "sftp" ? "SFTP" : r.type === "nfs" ? "NFS" : "FTP"}</span></div>
     <div class="hint">${where}${c.root && c.root !== "/" ? " · " + esc(c.root) : ""}</div>
     <div class="dev-line">${sw ? T("Un joueur : ses parties et leur synchro avec Eden") : `<span class="tag ${r.use === "sync" ? "off" : "ok"}">${T("Sauvegardes")}</span><span class="tag ${r.use === "backups" ? "off" : "ok"}">${T("Synchro")}</span>`}</div>
+    ${(() => {  // 3.2.65 : un même dossier atteint par plusieurs accès (FTP, WebDAV, NFS…) : un NAS, compté une fois
+      const pl = (state.places || []).find((x) => x.id === r.id) || {};
+      if (!(pl.accesses > 1)) return "";
+      const ref = pl.same_folder_as || pl.same_backups_as, main = ref ? (state.places || []).find((x) => x.id === ref) : null;
+      return `<div class="hint">${esc(T("un NAS, %d accès", pl.accesses) + " · " + (main ? T("même dossier que « %s » : compté une fois", main.label) : T("ses sauvegardes sont comptées une fois")))}</div>`;
+    })()}
     <div class="dev-actions">${links.join("")}<button data-edit-remote="${esc(r.id)}">${T("Régler")}</button><button data-browse-remote="${esc(r.id)}">${T("Parcourir")}</button></div></div></div>`;
 }
 // Mettre à jour une autre PS5 depuis celle-ci (comme la télé) : elle télécharge notre version, vérifiée chez elle.
@@ -2168,7 +2415,7 @@ function devFamilies(places) {
       continue;
     }
     fams.push({ id: "r:" + r.id, name: r.name, icon: r.type === "switch" ? ICONS.switch : ICONS.nas, n: 1,
-      sub: r.type === "switch" ? "Switch" : `${(r.config || {}).host || ""}`, tag: r.type === "switch" ? "" : (r.type === "webdav" ? "WebDAV" : r.type === "smb" ? "SMB" : "FTP"),
+      sub: r.type === "switch" ? "Switch" : `${(r.config || {}).host || ""}`, tag: r.type === "switch" ? "" : (r.type === "webdav" ? "WebDAV" : r.type === "sftp" ? "SFTP" : r.type === "nfs" ? "NFS" : r.type === "smb" ? "SMB" : "FTP"),
       detail: () => remoteCardHtml(r) });
   }
   if (cloud.length) fams.push({ id: "cloud", name: T("Nuage"), icon: ICONS.cloud, n: cloud.length, sub: cloud.map((r) => r.name).join(" · "),
@@ -2179,7 +2426,7 @@ function devFamilies(places) {
   const lp = state.linkPeers || [];
   if (peers && lp.length === 1) {
     const p = lp[0];
-    fams.push({ id: "peers", name: p.name || p.host, icon: ICONS.ps5, n: 1, tag: p.online ? "" : T("Hors ligne"),
+    fams.push({ id: "peers", name: p.name || p.host, icon: ICONS.ps5, n: 1, tag: p.online ? "" : T("Hors ligne"), tagTone: "muted",
       sub: p.remote ? T("PS5 à distance · %s", p.wan_host || p.seen_ip || "") : T("PS5 jumelée · %s", p.host || ""),
       sub2: p.online ? "" : (p.remote ? T("Options : tester la connexion") : T("Ses disques s'affichent quand elle est allumée.")), detail: () => peers });
   } else if (peers) fams.push({ id: "peers", name: T("Autres PS5"), icon: ICONS.ps5, n: lp.length, sub: lp.map((p) => p.name || p.host).join(" · "), detail: () => peers });
@@ -2190,7 +2437,7 @@ function devFamiliesHtml(places) {
   if (!fams.some((f) => f.id === state.devFam)) state.devFam = "";
   const open = fams.find((f) => f.id === state.devFam);
   return `<div class="dev-fams">${fams.map((f) => `<button class="dev-fam ${f.id === state.devFam ? "chosen" : ""}" data-fam="${esc(f.id)}">
-      <span class="dev-ico">${f.icon}</span><span class="grow"><span class="fam-top"><b>${esc(f.name)}</b>${f.tag ? `<span class="tag info">${esc(f.tag)}</span>` : f.n > 1 ? `<span class="fam-n">${f.n} ›</span>` : ""}</span>
+      <span class="dev-ico">${f.icon}</span><span class="grow"><span class="fam-top"><b>${esc(f.name)}</b>${f.tag ? `<span class="tag ${f.tagTone || "info"}">${esc(f.tag)}</span>` : f.n > 1 ? `<span class="fam-n">${f.n} ›</span>` : ""}</span>
       <span class="hint">${esc(f.sub || "")}</span>${f.sub2 ? `<span class="fam-sub2">${esc(f.sub2)}</span>` : ""}</span></button>`).join("")}</div>
     ${open ? `<div class="devs dev-open">${open.detail()}</div>` : `<p class="hint">${esc(T("Choisissez un appareil : ses actions s'ouvrent ici."))}</p>`}`;
 }
@@ -2320,11 +2567,30 @@ function addDevice(i) {
 }
 // « Ajouter un service » (Transferts) : le même choix que dans Appareils.
 async function addService() {
-  const opts = [[0, T("Une autre PS5")], [1, T("PS5 à distance (par Internet)")], [2, T("Disque USB")], [3, T("Switch")],
+  const opts = [[9, T("Trouvés sur le réseau…")], [0, T("Une autre PS5")], [1, T("PS5 à distance (par Internet)")], [2, T("Disque USB")], [3, T("Switch")],
     [6, T("NAS (Synology, QNAP, FTP, SMB, WebDAV)")], [7, T("Nuage (Google Drive, OneDrive, Dropbox, S3…)")], [8, T("Lien de partage (reçu de quelqu'un)")]];
   window.__addSvc = -1;
   const ok = await ask(T("Ajouter un service"), `<div class="actions" style="flex-direction:column;align-items:stretch">${opts.map(([i, n]) => `<button class="secondary" onclick="window.__addSvc=${i};this.closest('.modal').querySelector('.primary').click()">${esc(n)}</button>`).join("")}</div>`, T("Fermer"));
+  if (ok && window.__addSvc === 9) { discoverPick(); return; }
   if (ok && window.__addSvc >= 0) addDevice(window.__addSvc);
+}
+// Ajout guidé : les NAS et ordinateurs du réseau (mDNS, SSDP) ; un choix ouvre le formulaire déjà rempli.
+async function discoverPick() {
+  toast(T("Recherche sur le réseau…"));
+  let list = [];
+  try { list = await api("/remotes/discover"); } catch (e) { toast(e.message); return; }
+  const label = { smb: "SMB", sftp: "SFTP", nfs: "NFS", webdav: "WebDAV", ftp: "FTP" };
+  const rows = [];
+  for (const d of list || []) for (const t of ["smb", "sftp", "nfs", "webdav", "ftp"]) {
+    const sv = (d.services || []).find((x) => x.type === t);
+    if (sv) rows.push({ d, t, port: sv.port });
+  }
+  if (!rows.length) { toast(T("Aucun NAS trouvé sur le réseau : ajoutez-le à la main avec son adresse.")); return; }
+  window.__disc = -1;
+  const ok = await ask(T("Trouvés sur le réseau"), `<p class="hint">${esc(T("Choisissez un appareil et sa façon d'y accéder : le formulaire s'ouvre déjà rempli."))}</p><div class="actions" style="flex-direction:column;align-items:stretch">${rows.map((r, i) => `<button class="secondary" onclick="window.__disc=${i};this.closest('.modal').querySelector('.primary').click()">${esc(r.d.name + "  ·  " + label[r.t] + (r.d.model ? "  ·  " + r.d.model : ""))}</button>`).join("")}</div>`, T("Fermer"));
+  if (!ok || window.__disc < 0) return;
+  const r = rows[window.__disc];
+  openEditor("", r.t, { name: r.d.name, host: r.d.host, port: r.port ? String(r.port) : "", root: "/" });
 }
 // Nuage : Amazon S3, Backblaze B2, autre service S3 ; Google Drive et OneDrive viendront ensuite.
 const S3_SERVICES = () => [["aws", "Amazon S3", T("clés S3")], ["b2", "Backblaze B2", T("clés S3")], ["wasabi", "Wasabi", T("clés S3")], ["r2", "Cloudflare R2", T("clés S3")],
@@ -2643,12 +2909,13 @@ function openMegaEditor(id) {
   };
 }
 // Une autre PS5 (liaison entre consoles, docs/PROTOCOLE-link.md) : même menu que la télé.
+const REPAIR_TEXTS = [N_("Rejumeler %s (remise à zéro)…"), N_("%s — ancienne fiche (remise à zéro)")];  // mêmes libellés à la télé
 async function otherPs5() {
   let peers = [];
   try { peers = await api("/link/peers"); } catch (e) { toast(e.message); return; }
   const rows = peers.filter((p) => p.paired || p.online).map((p) => `<div class="row"><div class="grow"><div class="t">${esc(p.name || p.host)}</div>
-      <div class="d">${esc(p.host)} · ${esc(p.app)} ${esc(p.version)} · ${p.paired ? (p.online ? T("jumelée ✓, en ligne") : T("jumelée ✓, hors ligne")) : T("vue sur le réseau")}</div></div>
-      <span class="vbtns">${p.paired ? `<button class="secondary small" data-lk-disks="${esc(p.instance)}">${T("Ses disques")}</button><button class="secondary small" data-lk-forget="${esc(p.instance)}" data-name="${esc(p.name || p.host)}">${T("Oublier cette console…")}</button>`
+      <div class="d">${esc(p.host)} · ${esc(p.app)} ${esc(p.version)} · ${p.replaced_by ? T("ancienne fiche : cette console est revenue avec une nouvelle identité (remise à zéro)") : p.replaces ? T("remise à zéro : à rejumeler une fois (l'ancienne fiche partira toute seule)") : p.paired ? (p.online ? T("jumelée ✓, en ligne") : T("jumelée ✓, hors ligne")) : T("vue sur le réseau")}</div></div>
+      <span class="vbtns">${p.replaces ? `<button class="primary small" data-lk-pair="${esc(p.host)}">${T("Rejumeler…")}</button>` : p.paired ? `<button class="secondary small" data-lk-disks="${esc(p.instance)}">${T("Ses disques")}</button><button class="secondary small" data-lk-forget="${esc(p.instance)}" data-name="${esc(p.name || p.host)}">${T("Oublier cette console…")}</button>`
         : `<button class="small" data-lk-pair="${esc(p.host)}">${T("Jumeler…")}</button>`}</span></div>`).join("");
   const box = document.createElement("div");
   box.className = "modal";
@@ -2681,7 +2948,6 @@ async function otherPs5() {
   });
 }
 // PS5 à distance : liaison par Internet (docs/PROTOCOLE-link.md §11) — mêmes réglages et actions que la télé.
-const N_ = (x) => x;
 const WAN_TEXTS = [  // textes du test de connexion (envoyés par le moteur, traduits ici)
   N_("Liaison par Internet désactivée ici"), N_("Appareils › PS5 à distance : activez-la pour que l'autre PS5 puisse vous joindre."),
   N_("Écoute impossible sur le port %s"), N_("Un autre programme utilise ce port : choisissez-en un autre dans Appareils › PS5 à distance."),
@@ -2695,6 +2961,18 @@ const WAN_TEXTS = [  // textes du test de connexion (envoyés par le moteur, tra
   N_("Il faut qu'au moins une des deux PS5 soit joignable depuis Internet (redirection de port)."),
 ];
 void WAN_TEXTS;
+// C29a : la box (comme la télé) : port ouvert tout seul par UPnP / NAT-PMP, ou ce qui bloque et quoi faire.
+function wanBoxHtml(w) {
+  const b = w.box || {}, v = b.verdict;
+  const line = v === "open" ? T("Box « %s » : port ouvert tout seul, rien à régler.", b.box || "")
+    : v === "double_nat" ? T("Une autre box est devant la vôtre : ouvrez le port sur la première, ou mettez votre box en mode bridge.")
+    : v === "cgnat" ? T("Votre opérateur partage votre adresse : personne ne peut entrer chez vous. L'autre PS5 doit être joignable, ou passez par Tailscale.")
+    : v === "refused" ? T("La box refuse d'ouvrir le port (%s) : activez UPnP sur la box, ou redirigez le port à la main.", T(b.error || ""))
+    : v === "no_box" ? T("Aucune box n'a répondu (UPnP coupé ?) : activez-le sur la box, ou redirigez le port à la main.") : "";
+  return `<label class="radio"><input type="checkbox" id="wan-upnp" ${w.upnp !== false ? "checked" : ""}><span class="grow"><b>${T("Ouvrir le port sur la box tout seul")}</b>
+    ${line ? `<br><span class="hint ${v === "open" ? "ok" : ""}">${esc(line)}</span>` : ""}${b.ipv6 ? `<br><span class="hint">${T("IPv6 : cette PS5 a aussi une adresse publique.")}</span>` : ""}</span>
+    ${line && v !== "open" ? `<button class="secondary small" id="wan-box-retry">${T("Réessayer")}</button>` : ""}</label>`;
+}
 async function remotePs5() {
   let w, peers = [];
   try { [w, peers] = await Promise.all([api("/wan"), api("/link/peers")]); } catch (e) { toast(e.message); return; }
@@ -2711,6 +2989,7 @@ async function remotePs5() {
       <label class="field-row">${T("Adresse publique")}<input class="field" id="wan-host" value="${esc(w.public_host || "")}" placeholder="${esc(w.observed_ip || "maison.exemple.net")}"></label>
       <button class="secondary small" id="wan-detect">${T("Détecter l'adresse publique")}</button><button class="secondary small" id="wan-save">${T("Enregistrer")}</button></div>
     ${w.observed_ip ? `<p class="hint">${esc(T("Vue par l'autre PS5 : %s", w.observed_ip))}</p>` : ""}
+    ${w.enabled ? wanBoxHtml(w) : ""}
     <h4>${T("Inviter une PS5 à distance")}</h4>
     <div class="lk-row"><button class="primary" id="wan-invite" ${w.enabled ? "" : "disabled"}>${T("Créer une invitation…")}</button><span id="wan-code" class="hint"></span></div>
     <h4>${T("J'ai un code d'invitation…")}</h4>
@@ -2728,6 +3007,8 @@ async function remotePs5() {
   };
   $b("#wan-on").onchange = async () => { if (await save()) { toast($b("#wan-on").checked ? T("Liaison par Internet activée") : T("Liaison par Internet désactivée")); close(); remotePs5(); } };
   $b("#wan-save").onclick = async () => { if (await save()) { toast(T("Réglage enregistré")); close(); remotePs5(); } };
+  if ($b("#wan-box-retry")) $b("#wan-box-retry").onclick = async () => { try { await post("/wan/box/retry", {}); toast(T("Nouvel essai avec la box…")); setTimeout(() => { close(); remotePs5(); }, 4000); } catch (e) { toast(e.message); } };
+  if ($b("#wan-upnp")) $b("#wan-upnp").onchange = async () => { if (await save({ wan_upnp: $b("#wan-upnp").checked })) { toast(T("Réglage enregistré")); close(); remotePs5(); } };
   $b("#wan-detect").onclick = async () => { try { const r = await post("/wan/detect-ip", {}); $b("#wan-host").value = r.ip; toast(T("Adresse publique : %s", r.ip)); } catch (e) { toast(e.message); } };
   $b("#wan-invite").onclick = async () => {
     if (!(await save())) return;
@@ -2757,8 +3038,8 @@ async function wanTest(inst, name) {
 async function reloadRemotes() { try { state.remotes = await api("/remotes"); } catch (e) {} refresh(true); }
 
 // Réglages d'un appareil réseau (Switch ou FTP / NAS) : mêmes champs et mêmes actions que sur la télé.
-const PORTS = { ftp: "21", smb: "445", webdav: "5006" };
-const titleFor = (type) => type === "smb" ? T("Ajouter un partage SMB") : type === "webdav" ? T("Ajouter un NAS en WebDAV") : T("Ajouter un serveur FTP");
+const PORTS = { ftp: "21", smb: "445", webdav: "5006", sftp: "22", nfs: "2049" };
+const titleFor = (type) => type === "smb" ? T("Ajouter un partage SMB") : type === "webdav" ? T("Ajouter un NAS en WebDAV") : type === "sftp" ? T("Ajouter un NAS en SFTP") : type === "nfs" ? T("Ajouter un NAS en NFS") : T("Ajouter un serveur FTP");
 function openEditor(id, type, preset) {
   type = type || "ftp";
   const r = state.remotes.find((x) => x.id === id), c = (r && r.config) || {};
@@ -2766,7 +3047,7 @@ function openEditor(id, type, preset) {
   if (r && r.type === "mega") { openMegaEditor(id); return; }
   if (r && r.type === "share") { shareKeep(id); return; }
   if (r && (r.type === "gdrive" || r.type === "onedrive" || r.type === "dropbox")) { openDriveEditor(id); return; }  // stockage S3 : son propre formulaire
-  if (r && (r.type === "smb" || r.type === "webdav")) type = r.type;
+  if (r && (r.type === "smb" || r.type === "webdav" || r.type === "sftp" || r.type === "nfs")) type = r.type;
   const sw = type === "switch";
   let swProto = c.proto === "smb" ? "smb" : "ftp";  // Switch : FTP (ftpd, sphaira) ou SMB
   const v = preset ? { name: preset.name, host: preset.host, port: preset.port, user: "", root: preset.root, layout: "pbc" } : { name: r ? r.name : "", host: c.host || "", port: c.port ? String(c.port) : sw ? "5000" : "21", user: r ? c.user || "" : sw ? "anonymous" : "", root: c.root || "/", layout: c.layout === "platform" ? "platform" : "pbc" };
@@ -2776,7 +3057,7 @@ function openEditor(id, type, preset) {
   box.innerHTML = `<div class="dialog"><div class="ed-head"><span class="dev-ico">${sw ? ICONS.switch : ICONS.nas}</span><div>
       <h2 id="ed-title">${id ? T("Régler l'appareil") : sw ? T("Ajouter une Switch") : titleFor(type)}</h2>
       <p class="hint">${sw ? T("Sur la Switch : ftpd ouvert (FTP), ou un serveur SMB ; l'adresse s'affiche sur son écran.") : T("Adresse, port et compte du serveur (NAS, PC…).")}</p></div></div>
-    ${sw ? `<label class="field-row">${T("Protocole")}<select id="ed-proto"><option value="ftp" ${swProto !== "smb" ? "selected" : ""}>FTP (ftpd, sphaira…)</option><option value="smb" ${swProto === "smb" ? "selected" : ""}>SMB</option></select></label>` : `<label class="field-row">${T("Protocole")}<select id="ed-proto"><option value="ftp" ${type === "ftp" ? "selected" : ""}>FTP / FTPS</option><option value="smb" ${type === "smb" ? "selected" : ""}>SMB (Windows, Synology, QNAP…)</option><option value="webdav" ${type === "webdav" ? "selected" : ""}>WebDAV (Synology, QNAP, Nextcloud…)</option></select></label>`}
+    ${sw ? `<label class="field-row">${T("Protocole")}<select id="ed-proto"><option value="ftp" ${swProto !== "smb" ? "selected" : ""}>FTP (ftpd, sphaira…)</option><option value="smb" ${swProto === "smb" ? "selected" : ""}>SMB</option></select></label>` : `<label class="field-row">${T("Protocole")}<select id="ed-proto"><option value="ftp" ${type === "ftp" ? "selected" : ""}>FTP / FTPS</option><option value="smb" ${type === "smb" ? "selected" : ""}>SMB (Windows, Synology, QNAP…)</option><option value="webdav" ${type === "webdav" ? "selected" : ""}>WebDAV (Synology, QNAP, Nextcloud…)</option><option value="sftp" ${type === "sftp" ? "selected" : ""}>SFTP (SSH)</option><option value="nfs" ${type === "nfs" ? "selected" : ""}>NFS</option></select></label>`}
     ${field("name", T("Nom"), v.name, `placeholder="${sw ? esc(T("Switch du salon")) : "NAS"}"`)}
     ${field("host", T("Adresse IP"), v.host, 'placeholder="192.168.1.20" inputmode="decimal"')}
     ${field("port", T("Port"), v.port, 'inputmode="numeric"')}
@@ -2810,6 +3091,8 @@ function openEditor(id, type, preset) {
     if (!id) $("#ed-title", box).textContent = titleFor(type);
     if (type === "smb") status(T("SMB : le premier dossier est le partage (ex. /Partage/Sauvegardes)."));
     if (type === "webdav") status(T("WebDAV : activez « WebDAV Server » sur le NAS (Synology : port 5006 en https)."));
+    if (type === "sftp") status(T("SFTP : activez SSH / SFTP sur le NAS. Mot de passe, ou clé privée collée à la place."));
+    if (type === "nfs") status(T("NFS : pas de mot de passe ; autorisez l'adresse de la PS5 dans les règles NFS du NAS. Dossier : chemin complet (ex. /volume1/Jeux)."));
   };
   if (type !== "ftp" && $("#ed-tls", box)) $("#ed-tls", box).closest("label").style.display = "none";
   // Parcourir : connexion avec les réglages saisis (mot de passe gardé sur la console s'il n'est pas redonné),
@@ -2886,7 +3169,7 @@ function syncDiff(spec) {
 function players() {
   const ov = state.overview || { accounts: [], entries: [] }, out = [];
   for (const a of ov.accounts.slice().sort((x, y) => (y.on_console - x.on_console) || x.name.localeCompare(y.name))) {
-    const todo = ov.entries.filter((e) => e.account === a.key && (e.status === "console_newer" || e.status === "not_backed_up")).length;
+    const todo = "to_save" in a ? a.to_save : ov.entries.filter((e) => e.account === a.key && toSave(e)).length;  // 3.2.64 : le nombre du moteur
     out.push({ id: a.key, kind: "ps5", name: a.name, sub: `${a.platform} · ${a.on_console ? T("cette console") : T("autre console")}`,
       state: todo ? T("%d jeu(x) à sauvegarder", todo) : T("à jour"), tone: todo ? "warn" : "ok", icon: ICONS.ps5, acc: a });
   }
@@ -2903,7 +3186,7 @@ function players() {
 }
 function partiesView() {
   const P = state.party;
-  if (!state.overview || Date.now() - state.overviewAt > 15000) loadOverview().then(() => { if (state.tab === "saves") render(); });
+  if (!state.overview || Date.now() - state.overviewAt > 15000) loadOverview().then(() => { if (loadOverview.changed && state.tab === "saves") render(); });
   if (!state.edenProfiles && !loadEden.p) loadEden().then(() => { if (state.tab === "saves") render(); });
   if (!state.overview) { $("#view").innerHTML = `<h1>${T("Parties")}</h1>${loading(T("Lecture des sauvegardes des comptes…"))}`; return; }
   const list = players();
@@ -2927,7 +3210,7 @@ function partiesView() {
 function partyGames(acc) {
   const P = state.party, ST = partyStatus();
   const mine = state.overview.entries.filter((e) => e.account === acc.key);
-  const keep = (e) => P.view === "all" || (P.view === "todo" ? e.status === "console_newer" || e.status === "not_backed_up" : e.status === P.view);
+  const keep = (e) => P.view === "all" || (P.view === "todo" ? toSave(e) : e.status === P.view);
   const order = { console_newer: 0, not_backed_up: 1, backup_newer: 2, up_to_date: 3, backup_only: 4 };
   const shown = mine.filter(keep).sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.title.localeCompare(b.title));
   for (const k of [...P.sel]) if (!mine.some((e) => partyKey(e) === k)) P.sel.delete(k);
@@ -3016,11 +3299,11 @@ function partyActions(acc, list, bar = false) {
   const one = list.length === 1 && !bar ? list[0] : null, out = [];
   const savable = acc.on_console ? list.filter((e) => e.console) : [];
   if (savable.length) out.push({ label: T("Sauvegarder"), cls: bar ? "primary" : "", run: () => queueSaves(acc, savable.map((e) => e.item)) });
-  if (one && (one.backups || []).some((v) => v.complete) && acc.key.startsWith("ps5:")) out.push({ label: T("Restaurer…"), run: () => restoreDialog(one, consoleAccounts()) });
+  if (one && ((one.backups_complete || 0) > 0 || (one.backups || []).some((v) => v.complete)) && /^ps[45]:/.test(acc.key)) out.push({ label: T("Restaurer…"), run: () => restoreDialog(one, consoleAccounts()) });
   if (one && (one.backups || []).length) out.push({ label: T("Détails"), run: () => openVersions({ key: one.item, title_id: one.title_id }) });
   const it = one && state.items.find((i) => i.key === one.item);
   if (it) out.push({ label: T("Ouvrir la fiche"), run: () => openItem(it) });
-  if (one && one.console && acc.key.startsWith("ps5:")) out.push({ label: T("Envoyer la sauvegarde à une PS5…"), run: () => sendSaveToPeer(document.activeElement, one.item, one.title, acc.key.slice(4)) });
+  if (one && one.console && /^ps[45]:/.test(acc.key)) out.push({ label: T("Envoyer la sauvegarde à une PS5…"), run: () => sendSaveToPeer(document.activeElement, one.item, one.title, acc.key.slice(4)) });
   if (one && one.console && one.title_id) out.push({ label: T("Supprimer la partie de la console…"), cls: "bad", run: () => deleteConsoleSave(document.body, one.title_id, one.title, () => { state.overview = null; refresh(true); if (state.tab === "saves") partiesView(); }) });
   const ign = list.filter((e) => e.title_id);
   if (ign.length) out.push({ label: T("Ignorer…"), cls: bar ? "danger" : "bad", run: () => ignoreDialog(ign.map((e) => ({ field: "title_id", value: e.title_id, title: e.title })), one ? (one.backups || []).length : -1,
@@ -3035,7 +3318,18 @@ async function queueSaves(acc, items) {
 
 // Restaurer une sauvegarde PS5 : quelle version, sur quel compte. On vérifie d'abord (rien n'est modifié),
 // puis on restaure ; si le compte diffère, le portage n'a lieu qu'après confirmation.
-function restoreDialog(entry, targets) {
+// 3.2.65 : la vue des parties ne donne que les 3 copies les plus récentes ; avant de restaurer, toutes celles de ce jeu.
+async function restoreDialog(entry, targets) {
+  if (entry.backups_total > (entry.backups || []).length && entry.title_id) {
+    try {
+      const full = await api("/saves/overview?title=" + encodeURIComponent(entry.title_id));
+      const same = (full.entries || []).find((e) => e.account === entry.account) || (full.entries || [])[0];
+      if (same) entry = same;
+    } catch (e) { /* les copies déjà là */ }
+  }
+  return restoreDialogNow(entry, targets);
+}
+function restoreDialogNow(entry, targets) {
   const versions = entry.backups.filter((v) => v && v.complete).sort((a, b) => b.created_unix - a.created_unix);
   if (!versions.length) { toast(T("Aucune version complète à restaurer.")); return; }
   const box = document.createElement("div");
@@ -3143,7 +3437,7 @@ async function syncView() {
     if (!$("#sync-list")) return;
     if (state.syncA + "|" + state.syncB !== key) return;
     // Nouvelle comparaison : l'état des joueurs et des synchros habituelles change aussi.
-    if (state.tab === "saves") return partiesView();
+    if (state.tab === "saves") return drawSame(partiesView);
     if (state.tab === "transfers" && state.tr.screen === "sync") return trSync();
   }
   const d = state.syncData.data, A = d.a.name, Bn = d.b.name;
@@ -3222,16 +3516,18 @@ function jksvGuide(target) {
 // Comme la télé : Actives / Terminées / Échecs / Annulées / Sauvegardes automatiques (ex-« Plans programmés »).
 // Plans : sauvegardes programmées (calendrier, contenu par règle ou jeux choisis, versions gardées = rotation).
 const DAYS = [T("Lun."), T("Mar."), T("Mer."), T("Jeu."), T("Ven."), T("Sam."), T("Dim.")];  // avec un point : « Jeu » seul veut dire un jeu
-const RULES = { "": T("Jeux choisis"), ps5_saves: T("Toutes mes sauvegardes PS5"), all_games: T("Tous mes jeux"), roms: T("Toutes mes ROM"), apps: T("Toutes mes applications") };
+const RULES = { "": T("Jeux choisis"), ps5_saves: T("Toutes mes sauvegardes PS5"), all_games: T("Tous mes jeux"), roms: T("Toutes mes ROM"), apps: T("Toutes mes applications"), full: T("Sauvegarde complète de cette PS5") };
 const PLAN_PARTS = [["all", T("Tout (jeu et sauvegarde)"), []], ["save", T("Sauvegardes seulement"), ["save"]], ["game", T("Jeu seulement"), ["game"]]];
 const PLAN_PRESETS = [
+  [T("Sauvegarde complète de cette PS5, chaque dimanche à 2 h"), { name: T("Sauvegarde complète du dimanche"), timing: "weekly", weekdays: 64, minute_of_day: 120, rule: "full", keep: 4 }],
   [T("Mes sauvegardes PS5, chaque soir à 21 h"), { name: T("Sauvegardes PS5 du soir"), timing: "daily", minute_of_day: 1260, rule: "ps5_saves", parts: ["save"], keep: 5 }],
   [T("Toutes mes ROM, chaque dimanche à 3 h"), { name: T("ROM du dimanche"), timing: "weekly", weekdays: 64, minute_of_day: 180, rule: "roms", keep: 2 }],
   [T("Mes applications, chaque lundi à 3 h"), { name: T("Applications du lundi"), timing: "weekly", weekdays: 1, minute_of_day: 180, rule: "apps", keep: 2 }],
   [T("Tous mes jeux, à la demande"), { name: T("Tous mes jeux"), timing: "manual", rule: "all_games", keep: 1 }]];
 const blankPlan = (extra = {}) => ({ name: T("Mon plan"), enabled: true, timing: "daily", minute_of_day: 21 * 60, weekdays: 0, rule: "", rule_arg: "", parts: [], place: "", keep: 5, items: [], ...extra });
 const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-function planWhen(p) {
+function planWhen(p) { return planWhen0(p) + (p.after_game && p.rule !== "full" ? " · " + T("après chaque partie") : ""); }  // B25
+function planWhen0(p) {
   const hm = hhmm(p.minute_of_day || 0);
   if (p.timing === "daily") return T("Tous les jours à %s", hm);
   if (p.timing === "weekly") return T("%s à %s", DAYS.filter((d, i) => p.weekdays & (1 << i)).join(", ") || T("aucun jour"), hm);
@@ -3277,10 +3573,13 @@ async function taskDetails(t) {
   if (t.error) L.push(`${T("Erreur :")} ${t.error}`);
   const own = t.type === "backup" && t.state === "done";  // la sauvegarde faite par cette tâche
   const html = `<div class="hint" style="white-space:pre-wrap;user-select:text">${L.map(esc).join("<br>")}</div>`
-    + (own ? `<div class="actions" style="margin-top:12px"><button class="secondary" id="tk-view">${T("Voir la sauvegarde (Toutes les versions)")}</button><button class="danger" id="tk-trash">${T("Mettre cette sauvegarde à la corbeille…")}</button></div>` : "");
+    + (own ? `<div class="actions" style="margin-top:12px">${t.full_backup ? `<button class="secondary" id="tk-bilan">${T("Voir le bilan")}</button>` : ""}<button class="secondary" id="tk-view">${T("Voir la sauvegarde (Toutes les versions)")}</button><button class="danger" id="tk-trash">${T("Mettre cette sauvegarde à la corbeille…")}</button></div>` : "");
   const finished = !activeState(t.state);
   if (own) setTimeout(() => {
     const close = () => { const m = $("#tk-view") && $("#tk-view").closest(".modal"); if (m) m.parentNode.removeChild(m); };
+    if ($("#tk-bilan")) $("#tk-bilan").onclick = async () => {
+      try { const j = await post(`/tasks/${t.id}/backup`); close(); frShow(j.place, j.bundle); } catch (e) { toast(e.message); }
+    };
     if ($("#tk-view")) $("#tk-view").onclick = async () => {
       try { const j = await post(`/tasks/${t.id}/backup`); close(); openVersions({ key: j.item, title_id: j.title_id }); } catch (e) { toast(e.message); }
     };
@@ -3405,6 +3704,7 @@ async function planDialog(p) {
       <label class="field-row">${T("Versions gardées (rotation)")}<select id="pl-keep">${[...Array(31).keys()].map((n) => `<option value="${n}" ${(p.keep ?? 5) === n ? "selected" : ""}>${n ? (n > 1 ? T("%d versions", n) : T("1 version")) : T("Toutes")}</option>`).join("")}</select></label>
     </div>
     <label class="radio"><input type="checkbox" id="pl-enabled" ${p.enabled !== false ? "checked" : ""}><span class="grow">${T("Actif")} <span class="hint">${T("(décoché : en pause)")}</span></span></label>
+    <label class="radio" id="pl-after-row"><input type="checkbox" id="pl-after" ${p.after_game ? "checked" : ""}><span class="grow">${T("Après chaque partie")} <span class="hint">${T("Oui : la partie, 1 min après la fermeture du jeu")}</span></span></label>
     <div class="actions"><button class="primary" id="pl-save">${T("Enregistrer")}</button>${p.id ? `<button class="secondary" id="pl-run">${T("Lancer maintenant")}</button><button class="danger" id="pl-del">${T("Supprimer")}</button>` : ""}<button class="secondary" id="pl-cancel">${T("Annuler")}</button></div></div>`;
   let days = p.weekdays || 0;
   const drawItems = () => {
@@ -3420,6 +3720,7 @@ async function planDialog(p) {
     $("#pl-arg-row", box).style.display = opts.length ? "" : "none";
     $("#pl-arg", box).innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}" ${p.rule_arg === v ? "selected" : ""}>${esc(l)}</option>`).join("");
     $("#pl-items-row", box).style.display = rule === "" ? "" : "none";
+    $("#pl-after-row", box).style.display = rule === "full" ? "none" : "";  // B25 : jamais pour une sauvegarde complète
     $("#pl-days", box).style.display = timing === "weekly" ? "" : "none";
     $("#pl-time-row", box).style.display = timing === "daily" || timing === "weekly" ? "" : "none";
     $("#pl-once-row", box).style.display = timing === "once" ? "" : "none";
@@ -3435,6 +3736,7 @@ async function planDialog(p) {
     return { ...p, name: $("#pl-name", box).value.trim() || T("Plan"), rule, rule_arg: rule === "ps5_saves" || rule === "roms" ? $("#pl-arg", box).value || "" : "", timing: $("#pl-timing", box).value,
       minute_of_day: h * 60 + m, weekdays: days, once_at: $("#pl-once", box).value ? Math.floor(new Date($("#pl-once", box).value).getTime() / 1000) : 0,
       place: $("#pl-place", box).value, keep: +$("#pl-keep", box).value, enabled: $("#pl-enabled", box).checked,
+      after_game: rule !== "full" && $("#pl-after", box).checked,
       parts: PLAN_PARTS.find((x) => x[0] === $("#pl-parts", box).value)[2], items: rule === "" ? [...chosen] : p.items };
   };
   $("#pl-save", box).onclick = async () => {
@@ -3483,16 +3785,23 @@ function networkView() {
   const places = state.places.filter((p) => !p.readonly && p.type !== "switch" && p.type !== "peer" && p.use !== "sync");
   const row = (label, why, ctl) => `<div class="kv"><span>${esc(label)}${why ? `<br><span class="hint">${esc(why)}</span>` : ""}</span><b>${ctl}</b></div>`;
   const res = state.netTest && (state.netTest.ports || []).map((r) => {
-    const what = { web: T("Page web et liaison"), discovery: T("Découverte"), wan: T("PS5 à distance") }[r.what] || "BitTorrent";
+    const what = { web: T("Page web et liaison"), center: "PS5 Center", discovery: T("Découverte"), wan: T("PS5 à distance") }[r.what] || "BitTorrent";
     const stt = { open: T("répond"), closed: T("ne répond pas"), off: T("désactivée") }[r.state] || T("pas encore dans le moteur");
     return `<div class="kv"><span class="${r.state === "open" ? "ok" : r.state === "closed" ? "bad" : "muted"}">${esc(what)}</span><b>${esc(r.proto)} ${r.port} : ${esc(stt)}</b></div>`;
   }).join("");
   const dlOpts = places.map((p) => { const v = p.type === "internal" ? "" : p.id; return `<option value="${esc(v)}" ${(n.dl_place || "") === v ? "selected" : ""}>${esc(p.type === "internal" ? T("Interne") : p.label)}</option>`; }).join("");
   const protoOpts = [["both", "TCP + UDP"], ["tcp", "TCP"], ["udp", "UDP (uTP)"]].map(([v, l]) => `<option value="${v}" ${(n.bt_proto || "both") === v ? "selected" : ""}>${l}</option>`).join("");
   return `<h2>${T("Réseau")}</h2><p class="sub">${T("Les ports qu'utilise Backup Center, à ouvrir sur la box ou le pare-feu si besoin, et les réglages des téléchargements.")}</p>
-    <h3>${T("PORTS DE CETTE CONSOLE")}</h3><div class="card">
-      ${row(T("Page web et liaison entre PS5"), T("réseau local · fixe"), "TCP 52370")}
-      ${row(T("Découverte des autres PS5"), T("réseau local · fixe"), "UDP 52371")}
+    <h3>${T("EN BREF")}</h3><div class="card">
+      ${row(T("Page web de cette PS5"), "", esc("http://" + ((state.status || {}).address || location.hostname) + ":52370"))}
+      ${row(T("Accès par Internet"), "", `<span class="${n.wan_enabled ? "ok" : ""}">${esc(n.wan_enabled ? T("activé · TCP %d", n.wan_port ?? 52373) : T("désactivé"))}</span>`)}
+      ${row(T("Dernier test des ports"), "", (() => { const ps = (state.netTest && state.netTest.ports) || [], bad = ps.filter((r) => r.state === "closed").length;
+        return !ps.length ? esc(T("pas encore fait")) : `<span class="${bad ? "bad" : "ok"}">${esc(bad ? T("%d ne répond(ent) pas", bad) : T("tout répond"))}</span>`; })())}
+    </div>
+    <h3>${T("SUR LE RÉSEAU LOCAL · RIEN À OUVRIR")}</h3><div class="card">
+      ${row(T("Ports fixes"), T("page web et liaison entre PS5, PS5 Center, découverte des autres PS5"), "TCP 52370 · 52372 · UDP 52371")}
+    </div>
+    <h3>${T("DEPUIS INTERNET · À OUVRIR SUR LA BOX")}</h3><div class="card">
       ${row(T("PS5 à distance (par Internet)"), T("à ouvrir sur la box pour être joint de l'extérieur"), `${chk("wan_enabled", false)} TCP <input type="number" min="1024" max="65535" data-net="wan_port" data-num="1" value="${n.wan_port ?? 52373}" style="width:7em">`)}
       ${row(T("BitTorrent : protocole"), T("TCP, UDP (uTP) ou les deux"), `<select data-net="bt_proto">${protoOpts}</select>`)}
       ${row(T("BitTorrent : ports"), T("un port ou une plage : le premier libre est pris ; jamais 52370 à 52373 (ceux de Backup Center)"), `<input data-net="bt_ports" value="${pf === pt ? pf : pf + "-" + pt}" style="width:9em">`)}
@@ -3578,22 +3887,29 @@ function whereBind() {
 // ---- Paramètres -----------------------------------------------------------------------
 async function settings() {
   // Même ordre que la télé ; disques, Switch, NAS et téléphones associés se règlent dans l'onglet Appareils seulement.
-  const sections = { news: T("Nouveautés"), general: T("Général"), emulators: T("Sources et émulateurs"), ignored: T("Éléments ignorés"), accounts: T("Utilisateurs"),
-    devices: T("Appareils"), where: T("Où ranger"), network: T("Réseau"), updates: T("Mises à jour et démarrage"), diagnostics: T("Diagnostic et à propos"), report: T("Signaler un problème"), goals: T("Projets à financer"), support: T("Soutenir le projet"), thanks: T("Remerciements") };
+  const sections = { news: T("Quoi de neuf"), sounds: T("Sons"), start: T("Commencer"), notices: T("Notifications"), general: T("Général"), emulators: T("Sources et émulateurs"), ignored: T("Éléments ignorés"), accounts: T("Utilisateurs"),
+    devices: T("Appareils"), where: T("Où ranger"), vault: T("Coffre"), network: T("Réseau"), updates: T("Mises à jour et démarrage"), diagnostics: T("Diagnostic et à propos"), report: T("Signaler un problème"), goals: T("Projets à financer"), support: T("Soutenir le projet"), thanks: T("Remerciements") };
   if (!sections[state.settingsSection]) state.settingsSection = "general";
+  // 29/11 (maquette validée, « tant qu'on perd rien ») : 11 rubriques comme PS5 Center et la télé ; chaque section d'avant
+  // garde sa place, les pastilles en haut passent d'une section à l'autre de la rubrique (□ à la télé).
+  const RUBRICS = [[T("Commencer"), ["start"]], [T("Général"), ["general", "sounds", "notices"]],  /* 1/12 (propriétaire) : onglets de Général ; 3.2.63 : Langue, Thème, Son, Notifications */
+    [T("Sauvegarde"), ["where", "emulators", "accounts", "ignored"]], [T("Coffre"), ["vault"]], [T("Appareils et réseau"), ["devices", "network"]],
+    [T("Mises à jour et démarrage"), ["updates", "news"]], [T("Dépannage"), ["diagnostics", "report"]], [T("Soutenir le projet"), ["support", "goals"]], [T("À propos"), ["thanks"]]];
+  const curRub = RUBRICS.find((r) => r[1].includes(state.settingsSection)) || RUBRICS[0];
   const st = state.status || {};
   const body = {
     news: () => `<h2>${T("Nouveautés")}</h2><p class="sub">${T("Ce qui est nouveau, amélioré et corrigé dans chaque version.")}</p>
       <div class="card">${state.changelog ? changelogHtml(state.changelog) : `<p class="hint">${T("Chargement…")}</p>`}</div>`,
     general: () => { const autoLang = I18N.languages.find((l) => l.code === I18N.auto) || { name: "English" };
-      return `<h2 class="sec-title">${T("Général")}</h2><p class="sub">${T("Langue, apparence et son.")}</p><h2>${T("Langue")}</h2><p class="sub">${T("Langue de l'app télé et du web. Automatique : celle de la console.")}</p>
+      return `<h2 class="sec-title">${T("Général")}</h2><p class="sub">${T("Langue et apparence.")}</p><h2>${T("Langue")}</h2><p class="sub">${T("Langue de l'app télé et du web. Automatique : celle de la console.")}</p>
       <label class="radio"><input type="radio" name="lang" value="auto" ${I18N.setting === "auto" ? "checked" : ""}><span class="grow"><b>${esc(T("Automatique (%s)", langLabel(autoLang)))}</b></span></label>
       ${I18N.languages.map((l) => `<label class="radio"><input type="radio" name="lang" value="${esc(l.code)}" ${I18N.setting === l.code ? "checked" : ""}><span class="grow"><b lang="${esc(l.code)}" dir="${l.rtl ? "rtl" : "ltr"}">${esc(l.name)}</b></span><span class="hint">${esc(langOther(l))}</span></label>`).join("")}
       <h2>${T("Thème")}</h2><p class="sub">${T("Le même sur la télé et ici, appliqué tout de suite.")}</p><div class="themes">${THEMES.map(themeSwatch).join("")}</div>
-      <h2>${T("Son sur la télé")}</h2><p class="sub">${T("Les sons sont joués par la console ; cette page ne joue rien, elle règle la télé.")}</p>
+`; },
+    sounds: () => `<h2 class="sec-title">${T("Sons")}</h2><p class="sub">${T("Sons de l'interface, musique d'ambiance et volume.")} ${T("Les sons sont joués par la console ; cette page ne joue rien, elle règle la télé.")}</p>
       <label class="radio"><input type="checkbox" id="snd-ui" ${state.settings.sound_ui !== false ? "checked" : ""}><span class="grow">${T("Sons de l'interface")} <span class="hint">(${T("déplacement, valider, retour, messages, fin d'une tâche")})</span></span></label>
       <label class="radio"><input type="checkbox" id="snd-music" ${state.settings.music ? "checked" : ""}><span class="grow">${T("Musique d'ambiance")}</span></label>
-      <div class="kv">${T("Volume")}<b><input type="range" id="snd-vol" min="0" max="100" step="10" value="${state.settings.volume ?? 70}"> <span id="snd-vol-v">${state.settings.volume ?? 70} %</span></b></div>`; },
+      <div class="kv">${T("Volume")}<b><input type="range" id="snd-vol" min="0" max="100" step="10" value="${state.settings.volume ?? 70}"> <span id="snd-vol-v">${state.settings.volume ?? 70} %</span></b></div>`,
     emulators: () => `<h2>${T("Sources et émulateurs")}</h2><p class="sub">${T("Automatique : réglages de chaque émulateur, sinon ses dossiers habituels. Réglable à la main.")}</p>
       ${state.emulators.filter((e) => e.installed).map((e) => { const app = state.items.find((i) => (e.title_ids || []).includes(i.title_id) && i.has_cover) || { title: e.name, kind: "app", has_cover: false };
         const appInstalled = state.items.some((i) => (e.title_ids || []).includes(i.title_id));
@@ -3618,7 +3934,8 @@ async function settings() {
           ${!mine ? `<button class="secondary small" data-acc-link="${esc(a.account_id)}" data-on="1">${T("C'est moi (même utilisateur)")}</button>` : !a.current ? `<button class="secondary small" data-acc-link="${esc(a.account_id)}" data-on="0">${T("Ce n'est pas moi")}</button>` : ""}</span></div>`;
       };
       return `<h2>${T("Utilisateurs")}</h2><p class="sub">${T("Un formatage ou une autre console donne un nouvel identifiant : on peut le renommer ou le rattacher.")}</p>
-        ${!state.players ? `<div class="loading small">${SPIN}${T("Lecture…")}</div>` : !pl.players.some((p) => (p.accounts || []).length) && !pl.others.length ? `<p class="hint">${T("Aucun identifiant connu")}</p>` : ""}
+        ${pl.pending ? `<div class="loading small">${SPIN}${T("Lecture des copies…")}</div>` : ""}
+        ${!state.players ? `<div class="loading small">${SPIN}${T("Lecture…")}</div>` : !pl.pending && !pl.players.some((p) => (p.accounts || []).length) && !pl.others.length ? `<p class="hint">${T("Aucun identifiant connu")}</p>` : ""}
         ${pl.players.map((p) => `<div class="card"><h4>${esc(p.name)} <span class="hint">· ${T("PS5 · cette console")}</span></h4>${p.accounts.map((a) => row(a, true)).join("")}</div>`).join("")}
         ${pl.others.length ? `<div class="card"><h4>${T("Autres identifiants vus dans vos sauvegardes")}</h4>${pl.others.map((a) => row(a, false)).join("")}</div>` : ""}`;
     },
@@ -3638,6 +3955,9 @@ async function settings() {
     updates: () => updatesView(st),
     network: () => networkView(),
     where: () => whereView(),
+    vault: () => vaultView(),
+    start: () => startView(),
+    notices: () => noticesView(),
     // Paramètres › Appareils (comme la télé) : où les régler, puis associer un téléphone ou un ordinateur.
     devices: () => `<h2>${T("Appareils")}</h2><p class="sub">${T("Disques, NAS, Switch et consoles se règlent dans l'onglet Appareils.")}</p>
       <div class="actions"><button class="secondary" data-goto="devices">${T("Appareils")} ›</button></div>
@@ -3657,17 +3977,23 @@ async function settings() {
       <div class="kv">${T("Dernier relevé")}<b>${st.last_scan ? T("%d dossiers en %d ms", st.last_scan.dirs, st.last_scan.ms) : "—"}</b></div>
       <div class="kv">${T("Démarré")}<b>${st.started_at ? mgDate(st.started_at) : "—"}</b></div></div>`,
   };
+  if (state.settingsSection === "start") await loadStart();
   if (state.settingsSection === "devices") { try { state.devices = await api("/devices"); } catch (e) { state.devices = state.devices || []; } }
-  if (state.settingsSection === "accounts") { try { state.players = await api("/players"); } catch (e) { state.players = { players: [], others: [] }; } }
-  if (state.settingsSection === "news" && !state.changelog) { try { state.changelog = await api("/changelog"); } catch (e) { state.changelog = []; } }
+  if (state.settingsSection === "accounts") {
+    try { state.players = await api("/players"); } catch (e) { state.players = { players: [], others: [] }; }
+    // 3.2.64 : les comptes tout de suite, les copies à la lecture suivante (1,5 s, 30 fois au plus)
+    if (state.players.pending && (settings.playersTries = (settings.playersTries || 0) + 1) <= 30) setTimeout(() => { if (state.tab === "settings" && state.settingsSection === "accounts") settings(); }, 1500);
+    else if (!state.players.pending) settings.playersTries = 0;
+  }
+  if (state.settingsSection === "news" && !state.changelog) { try { state.changelog = await api("/changelog?limit=60"); } catch (e) { state.changelog = []; } }
   if (state.settingsSection === "report" && !state.statusInfo) { try { state.statusInfo = await api("/status"); } catch (e) { state.statusInfo = {}; } }
   if ((state.settingsSection === "support" || state.settingsSection === "goals") && !state.support) { try { state.support = await api("/support"); } catch (e) { state.support = { links: [], crypto: [], supporters: [], error: e.message }; } }
   if (state.settingsSection === "thanks" && !state.credits) { try { state.credits = await (await fetch("/credits.json")).json(); } catch (e) { state.credits = { used: [], thanks: [] }; } }
   if (state.tab !== "settings") return;
   $("#view").innerHTML = `<div class="eyebrow tr-crumb"><button class="link" id="set-back">‹ ${esc((() => { const b = state.prevTab && $(`#tabs [data-tab=${state.prevTab}]`); return b ? T("Retour : %s", b.textContent.replace(/\d+$/, "").trim()) : T("Retour"); })())}</button></div><h1>${T("Paramètres")}</h1><p class="sub">${T("Langue, thème, mises à jour et le reste.")}</p><div class="settings">
-    <nav class="menu">${Object.entries(sections).map(([k, l]) => `<button data-s="${k}" class="${state.settingsSection === k ? "active" : ""}">${l}</button>`).join("")}</nav>
-    <div>${body[state.settingsSection]()}</div></div>`;
-  document.querySelectorAll(".menu button").forEach((b) => b.onclick = () => { state.settingsSection = b.dataset.s; settings(); });
+    <nav class="menu">${RUBRICS.map(([l, secs]) => `<button data-s="${secs[0]}" class="${curRub[1] === secs ? "active" : ""}">${esc(l)}</button>`).join("")}</nav>
+    <div class="set-body">${curRub[1].length > 1 ? `<div class="pills set-pills">${curRub[1].map((k) => `<button data-s="${k}" class="${state.settingsSection === k ? "active" : ""}">${esc(sections[k])}</button>`).join("")}</div>` : ""}${body[state.settingsSection]()}</div></div>`;
+  document.querySelectorAll(".menu button, .set-pills button").forEach((b) => b.onclick = () => { state.settingsSection = b.dataset.s; settings(); });
   $("#set-back").onclick = closeSettings;
   document.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async () => {
     const el = document.getElementById("sup-a" + b.dataset.copy);
@@ -3751,6 +4077,12 @@ async function settings() {
   if (state.settingsSection === "updates") bindUpdates();
   $$("[data-emu]").forEach((b) => b.onclick = () => emulatorDialog(state.emulators.find((e) => e.id === b.dataset.emu)));
   $$("[data-goto]").forEach((b) => b.onclick = () => setTab(b.dataset.goto));
+  $$("[data-start]").forEach((b) => b.onclick = () => runStartStep(b.dataset.start));
+  if (state.settingsSection === "notices") bindNotices();
+  if ($("#first-review")) $("#first-review").onclick = () => firstReview();  // 2/12
+  if ($("#start-hide")) $("#start-hide").onclick = async () => {
+    try { state.start = await post("/start/hide", { hide: !(state.start || {}).hidden }); settings(); } catch (e) { toast(e.message); }
+  };
   whereBind();  // Paramètres › Où ranger
   $$("[data-forget]").forEach((b) => b.onclick = async () => { try { await post(`/devices/${b.dataset.forget}/forget`); state.devicesAt = 0; state.devices = await api("/devices"); } catch (e) { toast(e.message); } settings(); });
 }
@@ -3879,6 +4211,11 @@ function updatesView(st) {
       </div>
       ${u.state === "installed" && u.app_changed ? `<p class="hint">${T("L'application télé a changé : sur la télé, Paramètres → Mises à jour → « Redémarrer l'application ».")}</p>` : ""}
     </div>
+    ${st.suite ? `<div class="card" id="center-card"><h4>PS5 Center</h4>
+      <div class="kv">${T("Installée sur la console")}<b>${esc(st.suite.PPSA99951 || T("pas installée"))}</b></div>
+      <p class="hint">${esc(st.suite.PPSA99951 ? T("Version %s installée. Sa page web : l'adresse de cette PS5, port 52372.", st.suite.PPSA99951) : T("L'appli sœur pour gérer toutes vos consoles. Elle partage le moteur de Backup Center ; sa page web : l'adresse de cette PS5, port 52372."))}</p>
+      <div class="actions"><button class="secondary" data-u="center">${esc(st.suite.PPSA99951 ? T("Mettre à jour PS5 Center") : T("Installer PS5 Center"))}</button>
+        ${st.suite.PPSA99951 ? `<button class="secondary" data-u="center-open">${T("Ouvrir")}</button>` : ""}</div></div>` : ""}
     <div class="card" id="launch-card"><h4>${T("Démarrage du moteur")}</h4><p class="hint">${T("Chargement…")}</p></div>
     <div class="card" id="mounting-card"><h4>${T("Montage des jeux")}</h4><p class="hint">${T("Chargement…")}</p></div>
     <div class="card" id="tools-card"><h4>${T("Outils de la console")}</h4><p class="hint">${T("Chargement…")}</p></div>
@@ -3910,7 +4247,7 @@ function changelogHtml(versions) {
 // Une fois après une mise à jour : « Quoi de neuf dans la version X ».
 async function whatsNew() {
   let list = [];
-  try { list = await api("/changelog"); } catch (e) { return; }
+  try { list = await api("/changelog?limit=10"); } catch (e) { return; }
   if (!list.length) return;
   let seen = "";
   try { seen = localStorage.getItem("pbc-seen-version") || ""; } catch (e) {}
@@ -3973,7 +4310,7 @@ async function loadMountingCard() {
   ];
   box.innerHTML = `<h4>${T("Montage des jeux")}</h4>
     <p class="hint">${esc(T("Par défaut, on se sert des outils installés ; sans eux, nos versions intégrées prennent le relais (%s). Jamais les deux à la fois ; un jeu ouvert n'est jamais touché.", versions))}</p>
-    <p>${esc(T("Images et dossiers : ShadowMountPlus %s", stateOf(st.shadowmount)))}<br><span class="hint">${esc(st.images_uses === "ours" ? T("Les images et les dossiers sont montés par notre version intégrée (ShadowMountPlus 1.7)") : T("Les images et les dossiers sont montés par le ShadowMountPlus installé"))}</span></p>
+    <p>${esc(T("Images et dossiers : ShadowMountPlus %s", stateOf(st.shadowmount)))}<br><span class="hint">${esc(st.images_blocked ? T("kstuff monte déjà les applis lui-même : notre version intégrée reste arrêtée pour ne pas se battre avec lui") : st.images_uses === "ours" ? T("Les images et les dossiers sont montés par notre version intégrée (ShadowMountPlus 1.7)") : T("Les images et les dossiers sont montés par le ShadowMountPlus installé"))}</span></p>
     ${imodes.map(([v, l]) => `<label class="radio"><input type="radio" name="img-mount" value="${v}" ${(st.img_mount === "theirs" ? "theirs" : "auto") === v ? "checked" : ""}><span class="grow">${esc(l)}</span></label>`).join("")}
     <p>${esc(T("Paquets .pkg : Kraken Mount %s", stateOf(st.krakenmount)))}<br><span class="hint">${esc(T("Notre version intégrée : %s", versions))}</span></p>
     ${modes.map(([v, l]) => `<label class="radio"><input type="radio" name="pkg-mount" value="${v}" ${st.pkg_mount === v ? "checked" : ""}><span class="grow">${esc(l)}</span></label>`).join("")}`;
@@ -4120,7 +4457,7 @@ function bindUpdates() {
     if (!await ask(powerTitles[b.dataset.power], `<p class="hint">${esc(T("Refusé pendant une partie ou une copie en cours."))}</p>`, T("Confirmer"))) return;
     try { await post("/power", { action: b.dataset.power }); toast(T("Dans un instant…")); } catch (e) { toast(e.message); }
   });
-  if (!state.changelog) api("/changelog").then((c) => { state.changelog = c; const h = $("#history"); if (h) h.innerHTML = changelogHtml(c); }).catch(() => {});
+  if (!state.changelog) api("/changelog?limit=60").then((c) => { state.changelog = c; const h = $("#history"); if (h) h.innerHTML = changelogHtml(c); }).catch(() => {});
   document.querySelectorAll("[data-u]").forEach((b) => b.onclick = async () => {
     const a = b.dataset.u, u0 = (state.status || {}).update || {};
     try {
@@ -4134,6 +4471,12 @@ function bindUpdates() {
       }
       else if (a === "relaunch") { if (await ask(T("Redémarrer l'application télé ?"), `<p class="hint">${T("Elle se ferme et se rouvre toute seule dans 3 secondes. Les sauvegardes en cours continuent.")}</p>`, T("Redémarrer"))) { await post("/update/relaunch-app", { delay: 3 }); toast(T("L'application télé redémarre…")); } }
       else if (a === "save") { state.settings = await post("/settings", { update_source: $("#u-source").value.trim() }); toast(T("Source enregistrée")); }
+      else if (a === "center-open") { window.open(`${location.protocol}//${location.hostname}:52372/`, "_blank", "noopener"); return; }
+      else if (a === "center") {
+        const has = ((state.status || {}).suite || {}).PPSA99951;
+        if (!await ask(has ? T("Mettre à jour PS5 Center ?") : T("Installer PS5 Center ?"), `<p class="hint">${esc(T("Jamais pendant une partie. Rien n'est changé dans Backup Center."))}</p>`, T("Confirmer"))) return;
+        await post("/apps/install", { tid: "PPSA99951" }); toast(T("PS5 Center : recherche puis installation…"));
+      }
       refresh(true); settings();
     } catch (e) { toast(e.message); }
   });
@@ -4164,9 +4507,13 @@ function tickRestart() {
 // et la sauvegarde complète de la console. Un jeu en cours d'utilisation n'est jamais touché.
 const TR_ACTIONS = [[T("Copier"), T("L'original reste. Vérifié fichier par fichier (empreinte).")], [T("Déplacer"), T("Copie vérifiée, puis l'original est supprimé. Libère de la place.")],
   [T("Compresser"), T("Jeu PS5 en image .ffpfsc : souvent 30 à 40 % de place en moins.")], [T("Synchroniser"), T("Sauvegardes : garder la plus récente des deux côtés.")]];
-const TR_CATS = [["game_ps5", T("Jeux PS5")], ["game_ps4", T("Jeux PS4")], ["app", T("Applications")], ["rom", "ROM"]];
+const TR_CATS = [["game_ps5", T("Jeux PS5")], ["game_ps4", T("Jeux PS4")], ["app", T("Applications")], ["rom", "ROM"], ["pkg", T("Fichiers d'installation")]];
+// Les paquets .pkg des disques, comme des éléments de Transferts › Copier (clé « pkg:<chemin> »), comme la télé.
+const trPkgs = () => (state.packages || []).map((x) => ({ key: "pkg:" + x.path, kind: "pkg", title: x.title || x.title_id || x.path.split("/").pop(), title_id: x.title_id || "",
+  place: (x.disk || {}).id || "", image_type: ".pkg", components: [{ part: "game", bytes: x.size || 0 }] }));
+const NATIVE = "installé (.pkg)";  // jeu installé par la console depuis un .pkg : il part en paquet « Titre [ID].pkg »
 const FULL_CATS = [["accounts", T("Comptes"), T("utilisateurs, identifiant de compte, activation hors ligne"), false], ["saves", T("Sauvegardes de jeux"), T("images chiffrées + versions lisibles"), false],
-  ["games", T("Jeux"), T("leurs inscriptions (les images restent sur vos disques)"), false], ["images", T("Images des jeux"), T(".ffpfsc · seulement celles qui ne sont pas déjà sur un disque"), false],
+  ["games", T("Jeux"), T("leurs inscriptions (les images restent sur vos disques)"), false], ["images", T("Tous les jeux (images et installés)"), T("l'interne, les clés USB, l'étendu et ceux installés par la console"), false],
   ["homebrew", T("Applications homebrew et leurs données"), T("émulateurs, profils, thèmes, BIOS (/data)"), false], ["settings", T("Démarrage et réglages"), T("payloads au démarrage, shadowmount, kstuff"), false],
   ["captures", T("Captures et vidéos"), T("photos, clips"), false], ["system", T("Système (expert)"), T("registre, bases des applis · restauration guidée seulement"), true]];
 const activeState = (s) => ["queued", "running", "paused"].includes(s);
@@ -4206,7 +4553,10 @@ function trItems(from) {
   const tr = state.tr;
   if (!["ps5", "usb", "internal"].includes(from.kind)) return [];
   const kind = tr.action === 2 ? "game_ps5" : TR_CATS[tr.cat][0];  // Compresser : jeux PS5 seulement
-  return state.items.filter((it) => it.kind === kind && (from.kind === "ps5" || it.place === from.id)).sort((a, b) => a.title.localeCompare(b.title));
+  if (kind === "pkg" && !state.packagesAt) loadPackages().then(() => { if (state.tab === "transfers" && tr.screen === "choice") render(); });
+  // Paquets .pkg : aussi les jeux installés par la console (même clé que dans Jeux PS5 / PS4 : une seule sélection)
+  const all = kind === "pkg" ? trPkgs().concat(state.items.filter((it) => it.image_type === NATIVE)) : state.items.filter((it) => it.kind === kind);
+  return all.filter((it) => from.kind === "ps5" || it.place === from.id).sort((a, b) => a.title.localeCompare(b.title));
 }
 const devCard = (d, { chosen = false, disabled = false, attr = "" } = {}) => `<button class="tr-dev ${chosen ? "chosen" : ""}" ${disabled ? "disabled" : ""} ${attr}>
   <span class="dev-ico">${d.cloud || ICONS[d.icon]}</span><span class="grow"><b>${esc(d.name)}</b><span class="hint">${esc(d.sub)}</span>
@@ -4217,7 +4567,12 @@ function transfers() {
   if (!state.images || Date.now() - state.imagesAt > 20000) loadImages().then(() => { if (state.tab === "transfers" && state.tr.screen === "choice") render(); });
   ({ main: trMain, choice: trChoice, progress: trProgress, full: trFull, sync: trSync, files: trFiles })[state.tr.screen]();
 }
-function trBack(to = "main") { state.tr.screen = to; window.scrollTo(0, 0); render(true); }
+function trBack(to = "main") {
+  if (state.tr.fromBackups) {  // B22 : ouvert depuis Sauvegardes › Sauvegarde complète : on y revient
+    state.tr.fromBackups = false;
+    if (state.tr.screen === "full" && to === "main") { state.tr.screen = "main"; mg.place = "full"; setTab("backups"); return; }
+  }
+  state.tr.screen = to; if (to === "progress") state.tr.mgrTab = -1; window.scrollTo(0, 0); render(true); }
 
 // ---- Transferts › Synchroniser : synchros habituelles, puis « Nouvelle synchro » (côté A, côté B) ----------
 // Côtés possibles : une Switch, Eden / ProsperoEden, un NAS, un compte PS5, un disque USB. Au début, seules les paires
@@ -4232,7 +4587,7 @@ function syncSides() {
   const out = [];
   for (const r of state.remotes.filter((x) => x.type === "switch")) out.push({ spec: "switch:" + r.id, name: r.name, sub: "Switch", icon: ICONS.switch, ok: true });
   for (const root of edenRoots()) out.push({ spec: "eden:" + root, name: edenName(root), sub: T("Émulateur Switch sur la PS5"), icon: ICONS.ps5, ok: true });
-  for (const r of state.remotes.filter((x) => x.type === "ftp" || x.type === "smb" || x.type === "webdav")) out.push({ spec: "nas:" + r.id, name: r.name, sub: "NAS", icon: ICONS.nas, ok: false });
+  for (const r of state.remotes.filter((x) => x.type === "ftp" || x.type === "smb" || x.type === "webdav" || x.type === "sftp" || x.type === "nfs")) out.push({ spec: "nas:" + r.id, name: r.name, sub: "NAS", icon: ICONS.nas, ok: false });
   for (const a of consoleAccounts()) out.push({ spec: "ps5:" + a.user_id, name: a.name, sub: T("Compte PS5"), icon: ICONS.ps5, ok: false });
   for (const p of state.places.filter((x) => x.type === "usb")) out.push({ spec: "usb:" + p.id, name: p.label, sub: T("Disque USB"), icon: ICONS.usb, ok: false });
   return out;
@@ -4337,31 +4692,55 @@ function trGroupRow(devs, zone, chosen, disabledId) {
   const first = groups.length && groups[0].key === "ps5" ? 1 : 0;
   return `<div class="tr-devs" data-scroll="tr-${zone}">${rowParts.slice(0, first).join("")}${addNasCard}${rowParts.slice(first).join("")}</div>${sub}`;
 }
+// B14 : bandeau « En cours » (comme la télé) : le transfert qui tourne, %, vitesse, temps restant, et la file ; un clic ouvre le gestionnaire.
+function trBand() {
+  const cur = state.tasks.find((t) => t.state === "running");
+  if (!cur) return "";
+  const p = cur.progress || {}, q = state.tasks.filter((t) => t.state === "queued").length;
+  let line = cur.title || TASK_KINDS[cur.type] || T("Tâche");
+  if (p.bytes_total) {
+    line += ` · ${Math.min(100, Math.round((p.bytes_done / p.bytes_total) * 100))} %`;
+    if (cur.bytes_per_second > 0) line += T(" · %s/s · reste %s", size(cur.bytes_per_second), duration((p.bytes_total - p.bytes_done) / cur.bytes_per_second));
+  }
+  if (q) line += " · " + T("et %d en attente", q);
+  return `<button class="tr-band" id="tr-band">${SPIN} <b>${T("EN COURS")}</b> · ${esc(line)}</button>`;
+}
 function trMain() {
+  const tr0 = state.tr, simple0 = !(state.settings && state.settings.transfers_expert) && !tr0.fromSet;
+  if (simple0) { const all = trFromTo().devs, ps5 = all.find((d) => d.kind === "ps5"); if (ps5 && tr0.from !== ps5.id) { tr0.from = ps5.id; if (tr0.to === tr0.from) tr0.to = ""; } }  // B13 : depuis cette PS5, tous ses disques
   const tr = state.tr, { devs, from, to } = trFromTo();
   tr.open = tr.open || {};
   const running = state.tasks.filter((t) => t.state === "running").length, waiting = state.tasks.filter((t) => activeState(t.state) && t.state !== "running").length;
-  $("#view").innerHTML = `<h1>${T("Transferts")}</h1>
+  const expert = !!(state.settings && state.settings.transfers_expert);  // B13 : mode simple par défaut, comme la télé
+  $("#view").innerHTML = `<h1>${T("Transferts")} <button class="secondary small" id="tr-mode">${expert ? T("Passer en mode simple") : T("Passer en mode expert")}</button></h1>
     <p class="sub">${T("Copier, déplacer ou compresser jeux, applis et ROM entre vos appareils.")}</p>
-    <div class="tr-label">${T("DEPUIS")} <button class="link" id="tr-swap">⇅ ${T("Inverser")}</button></div>
-    ${trGroupRow(devs, "from", from.id, "")}
-    <div class="tr-label">${T("VERS")}</div>
+    ${trBand()}
+    ${simple0 ? "" : `<div class="tr-label">${T("DEPUIS")} <button class="link" id="tr-swap">⇅ ${T("Inverser")}</button></div>
+    ${trGroupRow(devs, "from", from.id, "")}`}
+    <div class="tr-label">${simple0 ? T("VERS OÙ ?") : T("VERS")} ${simple0 ? `<span class="hint">${T("depuis cette PS5, tous ses disques")}</span> <button class="link" id="tr-from-pick">${T("Choisir d'où ça part…")}</button>` : expert ? "" : `<button class="link" id="tr-from-reset">${T("Repartir de cette PS5")}</button>`}</div>
     ${trGroupRow(devs.filter((d) => !d.readonly), "to", to.id, "")}
     <div class="tr-label">${T("QUE FAIRE ?")}</div>
-    <div class="tr-actions">${TR_ACTIONS.map(([n, t], i) => `<button class="tr-action ${tr.action === i ? "chosen" : ""}" data-action="${i}"><b>${n}</b><span class="hint">${t}</span></button>`).join("")}</div>
+    <div class="tr-actions ${expert ? "" : "simple"}">${TR_ACTIONS.map(([n, t], i) => expert || i < 2 ? `<button class="tr-action ${tr.action === i ? "chosen" : ""}" data-action="${i}"><b>${n}</b><span class="hint">${t}</span></button>` : "").join("")}</div>
     ${tr.sel.size ? `<p class="hint">${T("%d élément(s) déjà coché(s).", tr.sel.size)}</p>` : ""}
-    <div class="tr-bottom">
+    <div class="tr-bottom ${expert ? "" : "simple"}">
       <button class="tr-big full" id="tr-full"><b>${T("Sauvegarde complète de la PS5")}</b><span class="hint">${T("Comptes, sauvegardes, jeux, homebrews, réglages : tout cocher, tout retrouver après une remise à zéro.")}</span></button>
-      <button class="tr-big" id="tr-files"><b>${T("Fichiers")}</b><span class="hint">${T("Copier ou déplacer n'importe quels fichiers ou dossiers, d'un endroit à l'autre.")}</span></button>
-      <button class="tr-big" id="tr-pkgs"><b>${T("Paquets .pkg")}</b><span class="hint">${esc((() => { const L = state.packages || []; return L.length ? T("%d paquet(s) · %s", L.length, size(L.reduce((a, x) => a + (x.size || 0), 0))) : T("aucun paquet sur les disques"); })())}</span></button>
+      ${expert ? `<button class="tr-big" id="tr-files"><b>${T("Fichiers")}</b><span class="hint">${T("Copier ou déplacer n'importe quels fichiers ou dossiers, d'un endroit à l'autre.")}</span></button>` : ""}
+      <button class="tr-big" id="tr-pkgs"><b>${T("Fichiers d'installation")}</b><span class="hint">${esc((() => { const L = state.packages || []; if (!state.packages) return T("Recherche des paquets…"); return L.length ? T("%d fichier(s) d'installation (.pkg) · %s", L.length, size(L.reduce((a, x) => a + (x.size || 0), 0))) : T("aucun sur les disques : ils servent à réinstaller un jeu sans le retélécharger"); })())}</span></button>
       <button class="tr-big" id="tr-progress"><b>${T("Transferts en cours")} ${running ? SPIN : ""}</b><span class="hint ${running ? "accent" : ""}">${T("%d en cours", running)} · ${T("%d en attente", waiting)}</span></button>
     </div>`;
+  if ($("#tr-band")) $("#tr-band").onclick = () => trBack("progress");
+  $("#tr-mode").onclick = async () => {
+    try { state.settings = await post("/settings", { transfers_expert: !expert }); toast(expert ? T("Mode simple : Copier ou Déplacer") : T("Mode expert : compresser, synchroniser, sauvegarde complète, fichiers")); trMain(); }
+    catch (e) { toast(e.message); }
+  };
   $$("[data-add-nas]").forEach((b) => b.onclick = () => addService());
   $$("[data-from]").forEach((b) => b.onclick = () => { tr.from = b.dataset.from; tr.open.from = ""; if (tr.to === tr.from) tr.to = ""; tr.sel.clear(); trMain(); });
   $$("[data-to]").forEach((b) => b.onclick = () => { tr.to = b.dataset.to; tr.open.to = ""; trMain(); });
   $$("[data-group-from]").forEach((b) => b.onclick = () => { tr.open.from = tr.open.from === b.dataset.groupFrom ? "" : b.dataset.groupFrom; trMain(); });
   $$("[data-group-to]").forEach((b) => b.onclick = () => { tr.open.to = tr.open.to === b.dataset.groupTo ? "" : b.dataset.groupTo; trMain(); });
-  $("#tr-swap").onclick = () => { [tr.from, tr.to] = [tr.to, tr.from]; tr.sel.clear(); trMain(); };
+  if ($("#tr-swap")) $("#tr-swap").onclick = () => { [tr.from, tr.to] = [tr.to, tr.from]; tr.sel.clear(); trMain(); };
+  if ($("#tr-from-pick")) $("#tr-from-pick").onclick = (ev) => openMenu(ev.currentTarget, devs.filter((d) => d.kind !== "add" && d.kind !== "share").map((d) => ({ label: d.name, run: () => { tr.from = d.id; tr.fromSet = true; if (tr.to === tr.from) tr.to = ""; tr.sel.clear(); trMain(); } })), "", T("D'où ça part ?"));
+  if ($("#tr-from-reset")) $("#tr-from-reset").onclick = () => { tr.fromSet = false; tr.sel.clear(); trMain(); };
   $$("[data-action]").forEach((b) => b.onclick = () => {
     tr.action = +b.dataset.action;
     // Synchroniser (et toute action avec une Switch) : l'écran Synchroniser, la Switch déjà choisie comme côté A.
@@ -4375,19 +4754,19 @@ function trMain() {
     if (from.kind === "peer") { toast(T("Depuis l'autre PS5 : ouvrez Backup Center sur elle et envoyez vers celle-ci.")); return; }
     if (to.kind === "peer" && tr.action === 2) { toast(T("Compresser vers l'autre PS5 : bientôt. Copiez, puis compressez là-bas.")); return; }
     if (from.kind === "ftp") {  // depuis le NAS : ses sauvegardes, remises sur la PS5
-      if (to.kind === "ftp") { toast(T("D'un NAS à l'autre : pas encore. Passez par un disque USB.")); return; }
+      if (to.kind === "ftp") { openShareFiles(from.id); toast(T("D'un NAS à l'autre : choisissez les dossiers (ex. PBC Backup), puis le NAS de destination. Copie vérifiée.")); return; }  // B9
       if (tr.action !== 0) { toast(T("Depuis le NAS, on copie (restaure) : l'original reste sur le NAS.")); tr.action = 0; }
       tr.sel.clear(); tr.backups = null;
     }
     tr.screen = "choice"; window.scrollTo(0, 0); render(true);
   });
-  $("#tr-full").onclick = () => {
+  if ($("#tr-full")) $("#tr-full").onclick = () => {
     if (["ps5", "internal", "switch"].includes(to.kind)) { const d = devs.find((x) => x.kind === "usb" || x.kind === "ftp"); if (d) tr.to = d.id; }
     tr.fullTo = tr.fullTo || (devs.find((x) => x.kind === "usb" || x.kind === "ftp") || {}).id || "";
     trBack("full");
   };
   $("#tr-progress").onclick = () => trBack("progress");
-  $("#tr-files").onclick = () => trBack("files");
+  if ($("#tr-files")) $("#tr-files").onclick = () => trBack("files");
   $("#tr-pkgs").onclick = (ev) => openPackages(ev.currentTarget);
   if (!state.packagesAt || Date.now() - state.packagesAt > 10000) {  // le nombre sur la carte, comme la télé
     const before = JSON.stringify(state.packages || null);
@@ -4397,7 +4776,7 @@ function trMain() {
 
 // ---- Transferts › Paquets .pkg (docs/PLAN-paquets-fpkg.md, lot 2) — comme la télé : la liste, puis les outils d'un paquet --
 async function loadPackages() {
-  try { state.packages = ((await api("/images?measure=0")).images || []).filter((x) => x.container === "pkg"); } catch (e) { state.packages = state.packages || []; }
+  try { state.packages = ((await imagesList(true)).images || []).filter((x) => x.container === "pkg"); } catch (e) { state.packages = state.packages || []; }
   state.packagesAt = Date.now();
 }
 function packageLine(x) {
@@ -4482,7 +4861,7 @@ async function installFrom(f, e) {
   if (!dests.length) { toast(T("Aucune PS5 ni disque où l'installer")); return; }
   window.__instDst = "";
   const opts = dests.map((p) => {
-    const label = p.kind === "peer" ? p.label : T("cette PS5 · %s", p.label);
+    const label = p.kind === "peer" ? placeText(p.label) : T("cette PS5 · %s", placeText(p.label));
     return `<label class="radio"><input type="radio" name="inst-dst" value="${esc(p.id)}" onchange="window.__instDst=this.value"><span class="grow">${esc(T("L'installer sur %s", label))}${p.free ? ` · <span class="hint">${esc(T("%s libres", size(p.free)))}</span>` : ""}</span></label>`;
   }).join("");
   const shown = e.title || e.name;
@@ -4497,7 +4876,7 @@ async function installFrom(f, e) {
   if (e.alt && e.alt.path) { if (pkg && e.alt.container !== "pkg" && !e.alt.dir) { q.image_path = e.alt.path; q.image_size = e.alt.size || 0; } if (!pkg && e.alt.container === "pkg") { q.pkg_path = e.alt.path; q.pkg_size = e.alt.size || 0; } }
   let r;
   try { r = await post("/install/options", q); } catch (err) { toast(err.message); return; }
-  const label = dp.kind === "peer" ? dp.label : T("cette PS5 · %s", dp.label);
+  const label = dp.kind === "peer" ? placeText(dp.label) : T("cette PS5 · %s", placeText(dp.label));
   // Les .pkg nommés par ce que dit leur en-tête (fake PKG PS5, PKG PS4…) et par leur fichier : on sait lequel on prend.
   const pd = pkgDesc(r.pkg), pkgFile = (q.pkg_path || "").split("/").pop();
   const names = { image: e.dir ? T("Installer le dossier") : T("Installer l'image (.%s)", (q.image_path || "").split(".").pop()),
@@ -4534,7 +4913,7 @@ function jobStepName(k, rep) {
 function jobLine(t) {
   const rep = t.report || {}, steps = rep.steps || [], cur = Math.min(rep.cur || 0, steps.length - 1), p = t.progress || {};
   if (!steps.length) return "";
-  if (t.state === "done") return rep.note ? T(rep.note) : T("Installé") + " · " + (rep.target || "");
+  if (t.state === "done") return rep.note ? T(rep.note) : T("Installé") + " · " + placeText(rep.target);
   let line = T("Étape %d sur %d", cur + 1, steps.length) + " · " + jobStepName(steps[cur].key, rep);
   if (p.bytes_total) line += " · " + Math.min(100, Math.floor((p.bytes_done / p.bytes_total) * 100)) + " %";
   if (t.bytes_per_second > 0) line += " · " + size(t.bytes_per_second) + "/s";
@@ -4553,7 +4932,7 @@ async function installFromPc(f) {
   const dests = (f.places || []).filter((p) => (p.kind === "here" || p.kind === "peer") && !p.readonly);
   if (!dests.length) { toast(T("Aucune PS5 ni disque où l'installer")); return; }
   window.__upFile = null; window.__instDst = ""; window.__instHow = "mount";
-  const opts = dests.map((p) => `<label class="radio"><input type="radio" name="up-dst" value="${esc(p.id)}" onchange="window.__instDst=this.value"><span class="grow">${esc(T("L'installer sur %s", p.kind === "peer" ? p.label : T("cette PS5 · %s", p.label)))}${p.free ? ` · <span class="hint">${esc(T("%s libres", size(p.free)))}</span>` : ""}</span></label>`).join("");
+  const opts = dests.map((p) => `<label class="radio"><input type="radio" name="up-dst" value="${esc(p.id)}" onchange="window.__instDst=this.value"><span class="grow">${esc(T("L'installer sur %s", p.kind === "peer" ? placeText(p.label) : T("cette PS5 · %s", placeText(p.label))))}${p.free ? ` · <span class="hint">${esc(T("%s libres", size(p.free)))}</span>` : ""}</span></label>`).join("");
   const html = `<p class="hint">${esc(T("Choisissez un fichier de jeu sur ce PC (.pkg, .exfat, .ffpkg, .ffpfsc), puis la PS5 et le disque où l'installer. L'envoi reprend là où il s'est arrêté si la connexion coupe."))}</p>
     <input type="file" accept=".pkg,.exfat,.ffpkg,.ffpfsc,.ffpfs" onchange="window.__upFile=this.files[0]||null">${opts}
     <p class="hint">${esc(T("Un .pkg : le monter (lancé depuis le paquet) ou l'installer par la console."))}</p>
@@ -4738,6 +5117,13 @@ function dlNotify() {
   }
   const n = dlTasks(true).length, c = $("#dl-count");
   if (c) c.textContent = n ? String(n) : "";
+  // B14 : « ↓ 2 » dans l'en-tête, depuis tous les onglets (comme la télé) ; un clic ouvre le gestionnaire des transferts.
+  const moving = (state.tasks || []).filter((t) => t.state === "running" || t.state === "queued").length, mb = $("#moving-btn");
+  if (mb) {
+    mb.classList.toggle("hidden", !moving);
+    $("#moving-count").textContent = String(moving);
+    mb.onclick = () => { setTab("transfers"); trBack("progress"); };
+  }
 }
 // BitTorrent (comme la télé) : la liste vient du moteur ; ajouter un lien magnet ou un .torrent en choisissant le disque.
 // Orbit / BlackBox (passerelle, étape 1 : voir) — comme la télé : une barre sous « POUR LES DEUX », la liste, le détail.
@@ -4765,6 +5151,255 @@ function appsDlSummary() {
   if (miss) out += " · " + T("%d introuvable(s)", miss);
   if (temps.length) out += " · " + T("fichiers de passage : %d (%s)", temps.length, size(d.temp_bytes || 0));
   return out;
+}
+// Menu « Commencer » (maquette docs/maquettes/commencer.html) : sept étapes, leur état vient du moteur, comme la télé.
+async function loadStart() {
+  state.startAt = Date.now();
+  try { state.start = await api("/start"); } catch (e) { state.start = state.start || null; }
+}
+// B4 : pourquoi chaque étape, et ce qu'on en fait (comme la télé).
+// C24 : l'étape « suite » ne se montre que si PS5 Center manque ici et n'a pas été refusée (comme la télé).
+function startHidden(x) { return x.id === "suite" && (x.state === "skip" || !(x.missing || []).includes("PPSA99951")); }
+function startWhy(id) { return ({ suite: T("Voir ce que fait chaque PS5, jouer à distance, la boutique : une appli de plus, avec le même moteur."), restore: T("Après une remise à zéro, la sauvegarde complète et le coffre ramènent tout : réglages, appareils, plans."), places: T("La console seule peut lâcher : choisissez une clé USB, un NAS ou un nuage où vont les copies."), vault: T("Vos connexions (NAS, nuages, Switch) chiffrées avec la sauvegarde : après une remise à zéro, rien à retaper."), full: T("Toute la PS5 d'un coup (comptes, parties, jeux, homebrews, réglages), à remettre sur cette PS5 dans le bon ordre."), plans: T("On oublie toujours : un plan sauvegarde vos parties chaque nuit, ou après chaque partie."), pair: T("Envoyer un jeu ou une partie vers l'autre PS5, et suivre tout depuis le téléphone."), three: T("La règle 3-2-1 : la console, une clé, un NAS ou un nuage. On voit où chaque partie existe et ce qui manque."), sony: T("La copie officielle de toute la console, par Sony : le dernier recours. Deux redémarrages, lancés par vous.") })[id] || ""; }
+function startText(st) {
+  const d = (t) => mgDate(t, false);
+  switch (st.id) {
+    case "restore": return [T("Reprendre mes réglages"), st.state === "todo" ? T("Console neuve : un coffre peut tout ramener") : T("Pas nécessaire : cette PS5 est déjà réglée")];
+    case "places": return [T("Où ranger les sauvegardes"), st.state === "done" ? T("%d endroit(s) hors de la console", st.count) : T("Clé USB, NAS ou nuage : au moins un endroit hors de la console")];
+    case "vault": return [T("Créer le coffre"), st.state === "done" ? T("Coffre en place") : T("Vos connexions et leurs mots de passe, chiffrés")];
+    case "full":
+      if (!st.at) return [T("Sauvegarde complète de cette PS5"), T("Jamais faite")];
+      if (st.old) return [T("Sauvegarde complète de cette PS5"), T("Dernière : %s, il y a plus d'un mois", d(st.at))];
+      if (st.state === "warn") return [T("Sauvegarde complète de cette PS5"), T("Dernière : %s, sans coffre : connexions à retaper", d(st.at))];
+      return [T("Sauvegarde complète de cette PS5"), st.vault ? T("Dernière : %s, avec le coffre", d(st.at)) : T("Dernière : %s", d(st.at))];
+    case "plans": return [T("Parties sauvegardées toutes seules"), st.state === "done" ? T("%d plan(s) automatique(s)", st.count) : T("Aucun plan automatique")];
+    case "pair": return [T("Une autre PS5 ou un téléphone"), st.state === "done" ? T("%d PS5 jumelée(s), %d appareil(s) associé(s)", st.ps5, st.phones) : T("Rien de jumelé ni d'associé")];
+    case "three": return [T("Copie à trois endroits (conseil)"), T("%d sur 3 : la console, puis une clé USB et un NAS ou un nuage", st.count)];
+    case "suite": return [T("PS5 Center, l'appli sœur"), T("Conseil : toutes vos PS5 sur un seul écran, à installer en un geste")];  // C24
+    case "sony":
+      if (!st.at) return [T("Sauvegarde Sony sur clé USB"), T("Conseil : toute la console copiée par Sony, sur une clé")];
+      return [T("Sauvegarde Sony sur clé USB"), st.state === "done" ? T("Confirmée le %s", d(st.at)) : T("Dernière confirmée le %s, il y a plus de 3 mois", d(st.at))];
+  }
+  return [st.id, ""];
+}
+// Chaque étape ouvre l'écran qui la fait ; rien ne se lance d'ici. Le coffre se crée et s'ouvre à la télé.
+function runStartStep(id) {
+  state.startAt = 0;
+  if (id === "restore" || id === "vault") { state.settingsSection = "vault"; settings(); }
+  else if (id === "places" || id === "three") setTab("devices");
+  else if (id === "full") { setTab("transfers"); trBack("full"); }  // l'écran lui-même (aussi en mode simple)
+  else if (id === "plans") { state.taskTab = "plans"; setTab("tasks"); }
+  else if (id === "pair") { state.settingsSection = "devices"; settings(); }
+  else if (id === "sony") sonyFlow();
+  else if (id === "suite") {  // C24 : installer PS5 Center, ou ne plus le proposer
+    openMenu(document.body, [
+      { label: T("Installer PS5 Center…"), run: async () => { if (!await ask(T("Installer PS5 Center ?"), `<p class="hint">${esc(T("Jamais pendant une partie. Rien n'est changé dans Backup Center."))}</p>`, T("Confirmer"))) return; try { await post("/apps/install", { tid: "PPSA99951" }); toast(T("PS5 Center : recherche puis installation…")); } catch (e) { toast(e.message); } } },
+      { label: T("Ne plus proposer"), run: async () => { try { state.settings = await post("/settings", { suite_suggest_off: true }); toast(T("Ne sera plus proposé (Paramètres › Mises à jour pour l'installer)")); state.startAt = 0; render(); } catch (e) { toast(e.message); } } },
+      { label: T("Fermer"), run: () => {} }], startWhy("suite"), T("PS5 Center, l'appli sœur"));
+  }
+}
+// ---- Reprise guidée, lot 0 : la sauvegarde système de Sony sur une clé USB (comme la télé) ----------------------------
+// Lecture seule : guide jusqu'à l'écran de Sony, relevé de ce qui est déjà sur la clé, nouvelle archive reconnue à son nom
+// au retour, confirmation par l'utilisateur qui a vu « Sauvegarde terminée ». Rien n'est écrit sur la clé.
+function sonyGuide() {
+  openMenu(document.body, [{ label: T("Compris"), run: () => {} }],
+    [T("Paramètres › Système › Logiciel système › Sauvegarde et restauration › Sauvegarder votre PS5."), T("La console redémarre deux fois : c'est normal. À la fin, elle affiche « Sauvegarde terminée »."),
+      T("Revenez ensuite ici : Paramètres › Commencer › Sauvegarde Sony sur clé USB."), T("Pas dedans : les trophées et les jeux du stockage étendu.")].join("\n"), T("Lancer la sauvegarde de la console"));
+}
+async function sonyFlow() {
+  let j;
+  try { j = await api("/sony-backup"); } catch (e) { toast(e.message); return; }
+  if (j.error) { toast(j.error); return; }
+  if (!(j.disks || []).length) { toast(T("Branchez une clé USB en FAT32 ou exFAT (pas le stockage étendu), puis rouvrez cette étape.")); return; }
+  const hasBefore = "before_at" in j, lines = [], items = [];
+  items.push({ label: T("Préparer : noter ce qui est déjà sur la clé"), run: async () => { try { await post("/sony-backup/before", {}); sonyGuide(); } catch (e) { toast(e.message); } } });
+  items.push({ label: T("Le chemin dans les Paramètres de la console"), run: () => sonyGuide() });
+  let offered = false, offeredCopy = false;
+  for (const b of j.backups || []) {
+    const date = b.date || b.dir, sz = size(b.bytes), confirmed = (b.confirmed_at || 0) > 0;
+    if (lines.length < 4) {
+      lines.push(`${b.label}  ·  ${date}  ·  ${sz}${confirmed ? "  ·  " + T("confirmée terminée") : b.new ? "  ·  " + T("nouvelle") : ""}`);
+      for (const c of b.copies || []) lines.push("    " + (c.state === "done" ? T("copie vérifiée sur %s", c.label) : c.state === "failed" || c.state === "cancelled" ? T("copie sur %s : échouée", c.label) : T("copie en cours vers %s", c.label)));
+    }
+    // Lot 2 + B17 : une archive confirmée se copie n'importe où (interne, autre clé, NAS, nuage, l'autre PS5), comme la télé.
+    if (confirmed && !offeredCopy) {
+      offeredCopy = true;
+      items.push({ label: T("Copier vers… (copie vérifiée)"), run: () => setTimeout(() => openMenu(document.body, (state.places || []).filter((p) => p.type !== "switch" && !p.readonly && p.id !== b.place).map((p) => ({
+        label: p.label + (p.type === "internal" ? "  ·  " + T("perdue si la console est effacée : gardez aussi une copie ailleurs") : ""),
+        run: async () => {
+          try { await post("/sony-backup/copy", { place: b.place, dir: b.dir, dst: p.id }); toast(T("Copie de la sauvegarde Sony vers %s lancée : suivez-la dans Tâches", p.label)); }
+          catch (e) { toast(e.message); }
+        } })), "", T("Copier la sauvegarde Sony vers…")), 0) });
+    }
+    // Confirmer : une nouvelle (absente du relevé « avant ») ; sans relevé, la plus récente seulement.
+    if (!confirmed && (b.new || (!hasBefore && !offered))) {
+      offered = true;
+      items.push({ label: T("Je confirme : « Sauvegarde terminée » (%s, %s)", date, sz), run: async () => {
+        try { await post("/sony-backup/confirm", { place: b.place, dir: b.dir }); toast(T("Sauvegarde Sony confirmée. Gardez la clé à part, ailleurs que la console.")); state.startAt = 0; }
+        catch (e) { toast(e.message); }
+      } });
+    }
+  }
+  // B17 : une copie remise sur une clé, là où la console la cherche pour restaurer.
+  for (const c of j.copies || []) items.push({ label: T("Remettre sur une clé USB : %s (copie sur %s)", c.date || c.dir, c.label), run: () => setTimeout(() => openMenu(document.body, j.disks.map((d) => ({
+    label: d.label + ("free" in d ? "  ·  " + T("%s libres", size(d.free)) : ""),
+    run: async () => {
+      try { await post("/sony-backup/put-back", { dst: c.dst, dir: c.dir, usb: d.place }); toast(T("La sauvegarde Sony revient sur %s : suivez-la dans Tâches", d.label)); }
+      catch (e) { toast(e.message); }
+    } })), "", T("Sur quelle clé USB ?")), 0) });
+  if (!lines.length) lines.push(T("Aucune sauvegarde Sony sur la clé pour l'instant."));
+  for (const d of j.disks) if ("total" in d) lines.push(T("%s : %s libres sur %s", d.label, size(d.free), size(d.total)));
+  lines.push(T("Confirmez seulement après avoir vu « Sauvegarde terminée » à l'écran de la console. L'archive est chiffrée : on vérifie sa présence et sa taille, pas son contenu."));
+  openMenu(document.body, items, lines.join("\n"), T("Sauvegarde Sony sur clé USB"));
+}
+// B12 / C23 : le journal des notifications (comme la télé et PS5 Center) ; lu à l'ouverture.
+function noticesView() {
+  if (!state.noticesAt || Date.now() - state.noticesAt > 10000) {
+    state.noticesAt = Date.now();
+    api("/notices").then((j) => { state.notices = j; if (state.tab === "settings" && state.settingsSection === "notices") settings(); }).catch(() => {});  // 1/12 : rien n'est marqué vu d'office
+  }
+  const n = state.notices;
+  if (!n) return `<h2>${T("Notifications")}</h2><div class="loading small">${SPIN}${T("Lecture…")}</div>`;
+  const r = n.rules || {};
+  const why = (w) => w === "silent" ? T("tue : silencieux") : w === "quiet" ? T("tue : heures calmes") : w === "game" ? T("tue : pendant une partie") : "";
+  // le moteur range les plus récentes en premier ; 1/12 (propriétaire) : chacune se marque vue ou s'efface
+  const rows = (n.items || []).slice(0, 30).map((e) => `<div class="row${e.read ? " muted" : ""}"><div class="grow"><div class="t">${e.grave ? `<span class="tag warn">!</span> ` : e.read ? "" : `<span class="tag info">•</span> `}${esc(e.title)}</div><div class="d">${esc(e.detail || "")}</div></div><span class="hint">${esc(mgDate(e.at, true))}${e.why ? " · " + esc(why(e.why)) : ""}</span>${e.read ? "" : `<button class="secondary small" data-nack="${e.id}">${T("Marquer comme vue")}</button>`}<button class="secondary small" data-ndis="${e.id}">${T("Effacer cette notification")}</button></div>`).join("");
+  return `<h2>${T("Notifications")}</h2><p class="sub">${esc(T("%d non lue(s)", n.unread || 0))}</p>
+    <div class="card">
+      <label class="radio"><input type="checkbox" data-nrule="silent" ${r.silent ? "checked" : ""}><span>${T("Rendre les notifications silencieuses")}</span></label>
+      <label class="radio"><input type="checkbox" data-nrule="quiet" ${r.quiet ? "checked" : ""}><span>${T("Heures calmes de 22 h à 8 h")}</span></label>
+      <label class="radio"><input type="checkbox" data-nrule="in_game" data-invert="1" ${r.in_game === false ? "checked" : ""}><span>${T("Rien pendant une partie")}</span></label>
+      <p class="hint">${T("Les alertes graves (disque plein, tâche échouée, chaleur, sauvegarde incomplète) passent toujours.")}</p>
+      <div class="actions"><button class="secondary" id="n-test">${T("Envoyer une notification d'essai")}</button>${n.unread ? `<button class="secondary" id="n-read">${T("Tout marquer comme vu")}</button>` : ""}<button class="secondary" id="n-clear">${T("Vider le journal…")}</button>${(() => { const h = (state.settings || {}).home_ack || {}; const n = (h.bc_home || []).length + ((h.sync || []).length ? 1 : 0); return n ? `<button class="secondary" id="n-unhide">${esc(T("Remettre les tuiles masquées (%d)", n))}</button>` : ""; })()}</div></div>
+    <div class="list">${rows || `<div class="empty">${T("Aucune notification pour l'instant.")}</div>`}</div>`;
+}
+function bindNotices() {
+  $$("[data-nrule]").forEach((b) => b.onchange = async () => {
+    const v = b.dataset.invert ? !b.checked : b.checked;
+    try { state.notices = await post("/notices/rules", { [b.dataset.nrule]: v }); toast(T("Réglage enregistré")); settings(); } catch (e) { toast(e.message); }
+  });
+  if ($("#n-test")) $("#n-test").onclick = async () => { try { await post("/notices/test", {}); toast(T("Envoyée")); } catch (e) { toast(e.message); } };
+  if ($("#n-unhide")) $("#n-unhide").onclick = async () => {  // 29/11 : les tuiles masquées de l'Accueil reviennent
+    try { for (const card of ["bc_home", "sync"]) await post("/home-ack", { card, keys: [] }); state.settings = await api("/settings"); toast(T("Les tuiles masquées reviennent sur l'Accueil")); settings(); } catch (e) { toast(e.message); }
+  };
+  $$("[data-nack], [data-ndis]").forEach((b) => b.onclick = async () => {
+    const ack = !!b.dataset.nack;
+    try { state.notices = await post(ack ? "/notices/ack" : "/notices/dismiss", { id: Number(ack ? b.dataset.nack : b.dataset.ndis) }); toast(ack ? T("Marquée comme vue") : T("Notification effacée")); settings(); } catch (e) { toast(e.message); }
+  });
+  if ($("#n-read")) $("#n-read").onclick = async () => { try { state.notices = await post("/notices/read", {}); toast(T("Tout est marqué comme vu")); settings(); } catch (e) { toast(e.message); } };
+  if ($("#n-clear")) $("#n-clear").onclick = async () => {
+    if (!await ask(T("Vider le journal des notifications ?"), "", T("Oui, vider"))) return;
+    try { state.notices = await post("/notices/clear", {}); toast(T("Journal vidé")); settings(); } catch (e) { toast(e.message); }
+  };
+}
+// ---- 2/12 : l'écran de départ commun aux deux applis (la télé : app/src/window_kit.hpp, first_screen) -----------------
+// Seulement si le moteur est né sans réglage (première installation) ; après une mise à jour, c'est « Quoi de neuf ». L'état
+// (écrans passés) est dans le moteur : PS5 Center ne repose pas ce qui est passé ici. Une étape qui mène ailleurs le laisse
+// attendre ; il revient au retour à l'Accueil (comme la télé).
+const FIRST_ALL = ["welcome", "essentials", "sister", "phone"];
+async function firstMaybe() {
+  if (state.firstAsked) return;
+  state.firstAsked = true;
+  let j;
+  try { j = await api("/start/screen?app=PPSA99950&look=1"); } catch (e) { return; }  // moteur d'avant : rien
+  if (!j || !j.open || !(j.left || []).length) return;
+  state.first = { data: j, list: j.left, i: 0, review: false, auto: true, hold: false };  // 2/12 (propriétaire) : activé par défaut, décochable
+  if (!state.startAt) await loadStart();
+  firstOpen();
+}
+function firstReview() {
+  state.first = { data: {}, list: FIRST_ALL.slice(), i: 0, review: true, auto: !!(state.settings || {}).update_auto_install, hold: false };
+  setTab("home");
+  firstOpen();
+}
+function firstClose() { const b = $("#first-box"); if (b) b.parentNode.removeChild(b); }
+// Une étape qui mène ailleurs : la fenêtre attend (elle revient sur l'Accueil).
+function firstHold() { if (state.first) state.first.hold = true; firstClose(); }
+function firstRows(f) {
+  const id = f.list[f.i], rows = [];  // [pastille, titre, aide, bouton, sorte (0 bouton, 1 principal, 2 fait, 3 aucun), action]
+  if (id === "welcome") {
+    const v = f.data.vaults || 0, n = f.data.fulls || 0;
+    if ((v || n) && !f.review) rows.push(["↺", T("Reprendre mes réglages"), v ? T("Un coffre est sur cette console : NAS, nuages, appareils, plans et réglages reviennent.") : T("Une sauvegarde complète est sur cette console : toute la PS5 peut revenir, dans le bon ordre."), T("Reprendre"), 1, () => { firstHold(); runStartStep(v ? "restore" : "full"); }]);
+    const l = (I18N.languages || []).find((x) => x.code === I18N.setting);
+    rows.push(["Aa", T("Langue"), I18N.setting === "auto" || !l ? T("Automatique (%s)", langLabel(I18N.languages.find((x) => x.code === I18N.auto) || { name: "English" })) : langLabel(l), T("Changer"), 0, () => { firstHold(); state.settingsSection = "general"; setTab("settings"); }]);
+  } else if (id === "essentials") {
+    const steps = (state.start || {}).steps || [];
+    ["places", "plans", "full"].forEach((w) => {
+      const x = steps.find((s) => s.id === w);
+      if (!x) return;
+      const [t, line] = startText(x), done = x.state === "done";
+      rows.push([w === "places" ? "↓" : w === "plans" ? "✓" : "■", t, line, done ? T("fait") : w === "places" ? T("Choisir") : w === "plans" ? T("Activer") : T("Voir"), done ? 2 : 0, () => { firstHold(); runStartStep(w); }]);
+    });
+  } else if (id === "sister") {
+    const cv = ((state.status || {}).suite || {}).PPSA99951;
+    rows.push(["C", cv ? "PS5 Center " + cv : T("Installer aussi PS5 Center"), T("Toutes vos PS5 sur un écran : jeux, santé, mises à jour. Le même moteur, rien à régler en plus."), cv ? T("installé") : T("Installer"), cv ? 2 : 1, async () => {
+      if (!await ask(T("Installer PS5 Center ?"), `<p class="hint">${esc(T("Jamais pendant une partie. Rien n'est changé dans Backup Center."))}</p>`, T("Confirmer"))) return;
+      try { await post("/apps/install", { tid: "PPSA99951" }); toast(T("PS5 Center : recherche puis installation…")); } catch (e) { toast(e.message); }
+    }]);
+    rows.push(["↻", T("Mettre à jour les deux applis toutes seules"), T("Jamais pendant une partie ni une copie."), f.auto ? T("Activé") : T("Désactivé"), 0, () => { f.auto = !f.auto; firstOpen(); }]);
+  } else {
+    const h = location.hostname;
+    rows.push(["@", T("Adresse de la page"), T("Backup Center : %s · PS5 Center : %s", `http://${h}:52370`, `http://${h}:52372`), "", 3, null]);
+    rows.push(["#", T("Code à 6 chiffres"), T("La première fois, la page demande le code à 6 chiffres affiché à la télé. Les appareils associés le restent."), "", 3, null]);
+  }
+  return rows;
+}
+// Un écran passé (« Plus tard » compris) : noté dans le moteur pour les deux applis ; sa tuile reste dans Commencer.
+// 3.2.60 : « Plus tard » (et Échap) ferme, comme ○ à la télé ; les écrans qui restent sont notés passés (« Revoir l'écran de
+// départ » les remontre). La case de mise à jour des deux applis n'est écrite que si son écran est affiché.
+async function firstLater() {
+  const f = state.first;
+  if (!f) return;
+  if (f.list[f.i] === "sister") { try { state.settings = await post("/settings", { update_auto_install: !!f.auto }); } catch (e) { toast(e.message); } }
+  if (!f.review) f.list.slice(f.i).forEach((id) => post("/start/screen", { app: "PPSA99950", seen: id }).catch(() => null));
+  state.first = null;
+  firstClose();
+}
+async function firstNext() {
+  const f = state.first;
+  if (!f) return;
+  const id = f.list[f.i];
+  if (id === "sister") { try { state.settings = await post("/settings", { update_auto_install: !!f.auto }); } catch (e) { toast(e.message); } }
+  if (!f.review) post("/start/screen", { app: "PPSA99950", seen: id }).catch(() => null);
+  if (++f.i >= f.list.length) { state.first = null; firstClose(); state.startAt = 0; return; }
+  firstOpen();
+}
+function firstOpen() {
+  const f = state.first;
+  if (!f) return;
+  f.hold = false;
+  const id = f.list[f.i], last = f.i + 1 >= f.list.length, rows = firstRows(f);
+  const title = id === "welcome" ? T("Bienvenue dans %s", "Backup Center") : id === "essentials" ? T("L'essentiel") : id === "sister" ? T("L'appli sœur") : T("Sur votre téléphone");
+  const sub = id === "welcome" ? T("Vos parties, jeux et réglages, gardés ailleurs que sur la console.") : id === "essentials" ? T("Ce qui protège vos parties dès aujourd'hui. Ce qui est passé reste dans la tuile « Commencer ».")
+    : id === "sister" ? T("Deux applis distinctes, le même moteur : ce qui est réglé ici sert aux deux.") : T("La page s'ouvre dans un navigateur du même réseau, sans rien installer.");
+  let box = $("#first-box");
+  if (!box) { box = document.createElement("div"); box.id = "first-box"; box.className = "modal"; box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); document.body.appendChild(box); }
+  box.setAttribute("aria-label", title);
+  const btn = (r, i) => r[4] === 3 || !r[3] ? "" : r[4] === 2 ? `<span class="first-done">✓ ${esc(r[3])}</span>` : `<button class="${r[4] === 1 ? "primary" : "secondary"} small" data-first-row="${i}">${esc(r[3])}</button>`;
+  box.innerHTML = `<div class="dialog first"><div class="first-top"><h2>${esc(title)}</h2><span class="hint">${esc(T("%d sur %d", f.i + 1, f.list.length))}</span><span class="first-dots">${f.list.map((x, i) => `<i class="${i === f.i ? "on" : ""}"></i>`).join("")}</span></div>
+    <p class="hint">${esc(sub)}</p><div class="first-rows">${rows.map((r, i) => `<div class="first-row"><span class="first-ic">${esc(r[0])}</span><div><b>${esc(r[1])}</b><small>${esc(r[2])}</small></div>${btn(r, i)}</div>`).join("")}</div>
+    <div class="actions">${last ? `<button class="primary" data-first="next">${esc(T("Commencer"))}</button>` : `<button class="secondary" data-first="later">${esc(T("Plus tard"))}</button><button class="primary" data-first="next">${esc(T("Suivant"))}</button>`}</div></div>`;
+  box.querySelectorAll("[data-first-row]").forEach((b) => b.onclick = () => { const r = rows[Number(b.dataset.firstRow)]; if (r && r[5]) r[5](); });
+  box.querySelectorAll("[data-first]").forEach((b) => b.onclick = () => (b.dataset.first === "later" ? firstLater() : firstNext()));
+  box.cancel = () => firstLater();  // Échap : « Plus tard » ferme, comme ○ à la télé
+  const fb = box.querySelector("[data-first-row], [data-first]");
+  if (fb) fb.focus({ preventScroll: true });
+}
+
+function startView() {
+  const sp = state.start;
+  if (!sp) return `<h2>${T("Commencer")}</h2><div class="loading small">${SPIN}${T("Lecture…")}</div>`;
+  const mark = (st) => (st === "done" || st === "skip" ? `<span class="tag ok">✓</span>` : st === "warn" ? `<span class="tag warn">!</span>` : st === "tip" ? `<span class="tag muted">·</span>` : `<span class="tag info">•</span>`);
+  const rows = (sp.steps || []).filter((x) => !startHidden(x)).map((x) => {
+    const [t, line] = startText(x);
+    const btn = x.id === "restore" && x.state === "skip" ? "" : x.id === "vault" || x.id === "restore" ? T("Voir à la télé") : x.state === "done" ? T("Voir") : T("Ouvrir");
+    return `<div class="row"><div><div class="t">${mark(x.state)} ${esc(t)}</div><div class="d ${x.state === "warn" ? "warn" : ""}">${esc(line)}</div><div class="d hint">${esc(startWhy(x.id))}</div></div>${btn ? `<span class="btns"><button data-start="${esc(x.id)}">${esc(btn)}</button></span>` : "<span></span>"}</div>`;
+  }).join("");
+  return `<h2>${T("Commencer")}</h2><p class="sub">${esc(T("%d étape(s) sur %d", sp.done || 0, sp.total || 0))}</p>
+    <div class="card"><div class="list">${rows}</div></div>
+    <p class="hint">${esc(T("Le coffre se crée et s'ouvre à la télé : son mot de passe ne passe jamais par cette page."))}</p>
+    <div class="actions"><button class="secondary" id="start-hide">${esc(sp.hidden ? T("Remettre la carte sur l'Accueil") : T("Ne plus afficher sur l'Accueil"))}</button><button class="secondary" id="first-review">${esc(T("Revoir l'écran de départ"))}</button></div>
+    <p class="hint">${esc(T("Les quatre écrans du premier lancement : langue, l'essentiel, l'appli sœur, le téléphone."))}</p>`;
 }
 async function loadArrivals() {
   state.arrivalsAt = Date.now();
@@ -5067,8 +5702,49 @@ function torrentRow(t) {
     <div class="bar"><span style="width:${Math.max(1, Math.round(f * 100))}%"></span></div>
     <div class="actions"><button class="primary" data-tor-open="${esc(t.id)}">${T("Voir la fiche")}</button><button class="secondary" data-tor-toggle="${esc(t.id)}" data-paused="${t.paused ? 1 : 0}">${t.paused ? T("Reprendre") : T("Mettre en pause")}</button><button class="secondary" data-tor-menu="${esc(t.id)}">${T("Actions")} ▾</button></div></div>`;
 }
+function bindTorrentButtons() {
+  $$("[data-tor-toggle]").forEach((b) => b.onclick = async () => {
+    const paused = b.dataset.paused === "1";
+    try { await post(`/torrents/${b.dataset.torToggle}/${paused ? "resume" : "pause"}`); toast(paused ? T("Reprise là où il s'était arrêté") : T("En pause : il reprendra là où il s'est arrêté")); await loadTorrents(); render(); } catch (e) { toast(e.message); }
+  });
+  $$("[data-tor-open]").forEach((b) => b.onclick = () => openTorDetail(b.dataset.torOpen));
+  $$("[data-tor-menu]").forEach((b) => b.onclick = () => { const t = ((state.torrents || {}).torrents || []).find((x) => x.id === b.dataset.torMenu); if (t) torMenu(b, t, false); });
+}
+// B14 : gestionnaire des téléchargements (comme la télé, □) : liens reçus et BitTorrent en quatre onglets.
+// Les deux vues de Téléchargements (comme la télé) : Vue d'ensemble · Gestionnaire (N), en pastilles sobres.
+function dlViewPills(active) {
+  const tors = (state.torrents && state.torrents.torrents) || [];
+  const n = dlTasks(true).length + tors.filter((t) => !["seeding", "complete", "error"].includes(t.state)).length;
+  return `<div class="pills" id="dl-views"><button data-dlview="0" class="${active === 0 ? "active" : ""}">${T("Vue d'ensemble")}</button><button data-dlview="1" class="${active === 1 ? "active" : ""}">${n ? T("Gestionnaire (%d)", n) : T("Gestionnaire")}</button></div>`;
+}
+function bindDlViews() { for (const b of document.querySelectorAll("#dl-views button")) b.onclick = () => { state.dlMgr = b.dataset.dlview === "1"; state.dlMgrTab = -1; render(); }; }
+function dlTabOfTor(st) { return st === "queued" ? 1 : st === "seeding" || st === "complete" ? 2 : st === "error" ? 3 : 0; }
+function dlTabOfTask(st) { return st === "queued" ? 1 : st === "done" || st === "cancelled" ? 2 : st === "failed" ? 3 : 0; }
+function dlMgrView() {
+  const tors = (state.torrents && state.torrents.torrents) || [], creating = (state.torrents && state.torrents.creating) || [];
+  const tasks = (state.tasks || []).filter((t) => t.origin === "download");
+  const list = (tab) => [...creating.filter((c) => (c.state === "error" ? 3 : 0) === tab).map((c) => ({ job: c })),
+    ...tors.filter((t) => dlTabOfTor(t.state) === tab).map((t) => ({ tor: t })), ...tasks.filter((t) => dlTabOfTask(t.state) === tab).map((t) => ({ task: t }))];
+  const counts = [0, 1, 2, 3].map((i) => list(i).length);
+  const tab = state.dlMgrTab >= 0 ? state.dlMgrTab : counts[0] ? 0 : counts[1] ? 1 : 2;
+  const none = [T("Rien ne télécharge en ce moment."), T("Rien en attente."), T("Aucun téléchargement terminé."), T("Aucun échec.")][tab];
+  const rowHtml = (e) => {
+    if (e.task) return taskRowHtml(e.task);
+    if (e.job) return `<div class="card dl-row"><div class="dl-top"><b>${esc(e.job.name || "")}</b><span class="${e.job.state === "error" ? "bad" : "hint"}">${esc(e.job.state === "error" ? e.job.error || "" : T("calcul des empreintes, rien n'est copié"))}</span></div></div>`;
+    return torrentRow(e.tor);
+  };
+  const L = list(tab);
+  $("#view").innerHTML = `<h1>${T("Téléchargements")}</h1>${dlViewPills(1)}
+    <div class="pills" id="dlm-tabs">${TR_TABS.map((l, i) => `<button data-tab="${i}" class="${tab === i ? "active" : ""}">${T(l, counts[i])}</button>`).join("")}</div>
+    <div class="list">${L.length ? L.map(rowHtml).join("") : `<div class="empty">${none}</div>`}</div>`;
+  bindDlViews();
+  for (const b of document.querySelectorAll("#dlm-tabs button")) b.onclick = () => { state.dlMgrTab = +b.dataset.tab; render(); };
+  bindTaskButtons();
+  bindTorrentButtons();
+}
 function downloadsView() {
   if (!state.torrents) { loadTorrents().then(() => { if (state.tab === "downloads") render(); }); }
+  if (state.dlMgr) { dlMgrView(); return; }
   const tors = (state.torrents && state.torrents.torrents) || [], creating = (state.torrents && state.torrents.creating) || [];
   const shares = (state.remotes || []).filter((r) => r.type === "share"), active = dlTasks(true), done = dlTasks(false);
   const card = (r) => { const c = r.config || {}; return `<div class="dev"><div class="dev-ico">${cloudIcon(c.host)}</div><div class="dev-body">
@@ -5088,48 +5764,53 @@ function downloadsView() {
   const doneRow = (t) => { const p = t.progress || {}, secs = Math.max(1, (t.finished || 0) - (t.started || 0));
     const right = t.state === "done" ? "✓ " + size(p.bytes_total || 0) + " · " + T("%s/s moyen", size((p.bytes_total || 0) / secs)) : t.state === "cancelled" ? T("annulé") : (t.error || T("en échec"));
     return `<div class="row"><div class="grow"><div class="t">${esc(t.title)}</div><div class="d">${esc(dlPlace(t.from_place))} → ${esc(dlPlace(t.place))}</div></div><span class="${t.state === "done" ? "ok" : t.state === "failed" ? "bad" : "hint"}">${esc(right)}</span><button class="secondary small" data-dl-remove="${esc(t.id)}">${T("Retirer de la liste")}</button></div>`; };
-  $("#view").innerHTML = `<h1>${T("Téléchargements")}</h1>
+  const expert = !!(state.settings && state.settings.transfers_expert);  // B14 : comme la télé, BitTorrent en mode expert
+  $("#view").innerHTML = `<h1>${T("Téléchargements")}</h1>${dlViewPills(0)}
     <p class="sub">${T("Ce qui arrive d'Internet : liens reçus, PS5 à distance.")}</p>
+    <div class="tr-label">${T("EN COURS · %d", active.length + tors.length + creating.length)}</div>
+    ${creating.map(creatingRow).join("")}${tors.map(torrentRow).join("")}${active.length ? active.map(row).join("") : tors.length || creating.length ? "" : `<p class="hint">${T("Rien en cours. Ouvrez un lien reçu, ou ajoutez un lien magnet ou un .torrent.")}</p>`}
     <div class="tr-label">${T("LIENS DE PARTAGE")} <span class="hint">${T("MEGA, Google Drive, Dropbox, OneDrive : s'ouvrent comme un disque")}</span></div>
-    <div class="devs">${shares.map(card).join("")}<button class="add" id="dl-add"><span class="dev-ico">${ICONS.cloud}</span><b>${T("+ Lien de partage")}</b><span class="hint">${T("MEGA, Google Drive, Dropbox, OneDrive")}</span></button></div>
-    <div class="tr-label">${T("BITTORRENT")} <span class="hint">${T("liens magnet et fichiers .torrent")}</span></div>
+    <div class="devs">${shares.map(card).join("")}<button class="add" id="dl-add"><span class="dev-ico">${ICONS.cloud}</span><b>${T("+ Ajouter")}</b><span class="hint">${T("lien de partage, lien magnet, fichier .torrent")}</span></button></div>
+    ${true ? `    <div class="tr-label">${T("BITTORRENT")} <span class="hint">${T("liens magnet et fichiers .torrent")}</span></div>
     <div class="devs devs-5"><button class="add" id="bt-magnet"><b>${T("+ Lien magnet")}</b><span class="hint">${T("magnet:?xt=… (clavier)")}</span></button>
       <button class="add" id="bt-file"><b>${T("+ Fichier .torrent")}</b><span class="hint">${T("sur l'interne ou une clé USB")}</span></button>
       <button class="add" id="bt-create"><b>${T("Partager…")}</b><span class="hint">${T("jeu, ROM, appli, sauvegarde")}</span></button>
       <button class="add" id="bt-links"><b>${T("Mes liens")}</b><span class="hint ${(state.links || []).some((l) => l.state === "preparing") ? "warn" : ""}">${esc((() => { const L = state.links || [], prep = L.filter((l) => l.state === "preparing").length;
         return prep ? T("%d en préparation", prep) : L.length ? T("%d lien(s) donné(s)", L.length) : T("aucun pour l'instant"); })())}</span></button>
-      <button class="add" id="bt-settings"><b>${T("Réglages BitTorrent")}</b><span class="hint">${T("ports, file, connexions, trackers")}</span></button></div>
+      <button class="add" id="bt-settings"><b>${T("Réglages BitTorrent")}</b><span class="hint">${T("ports, file, connexions, trackers")}</span></button></div>` : ""}
     ${(() => { const n = state.settings || {}, rate = (k) => (k <= 0 ? T("Illimité") : k >= 1024 ? T("%d Mo/s", Math.round(k / 1024)) : T("%d Ko/s", k));
       const pl = state.places.find((x) => n.dl_place && x.id === n.dl_place), where = (pl ? pl.label : T("Interne")) + " › " + T("Téléchargements");
       return `<button class="card both-bar" id="dl-both"><b class="accent">${T("POUR LES DEUX")}</b> <span>${esc(T("Rangés dans %s", where))} · ${esc(T("Débit : %s", rate(n.bt_rate_max ?? 0)))} · ${esc(T("Pendant une partie : %s", rate(n.bt_rate_game ?? 2048)))} ›</span></button>`; })()}
     ${appsDlPresent() ? `<button class="card both-bar" id="dl-apps"><b class="accent">${T("ORBIT ET BLACKBOX")}</b> <span class="${((state.appsDl || {}).items || []).some((x) => x.state === "missing") ? "warn" : ""}">${esc(appsDlSummary())} ›</span></button>` : ""}
-    <div class="tr-label">${T("EN COURS · %d", active.length + tors.length + creating.length)}</div>
-    ${creating.map(creatingRow).join("")}${tors.map(torrentRow).join("")}${active.length ? active.map(row).join("") : tors.length || creating.length ? "" : `<p class="hint">${T("Rien en cours. Ouvrez un lien reçu, ou ajoutez un lien magnet ou un .torrent.")}</p>`}
     <div class="tr-label">${T("TERMINÉS")}</div>
     ${done.length ? `<div class="list">${done.slice(0, 30).map(doneRow).join("")}</div>` : `<p class="hint">${T("Aucun téléchargement terminé pour l'instant.")}</p>`}`;
-  $("#dl-add").onclick = () => openShareEditor();
-  $("#bt-magnet").onclick = () => addMagnet();
-  $("#bt-file").onclick = () => addTorrentFile();
-  $("#bt-create").onclick = (ev) => shareHub(ev.currentTarget);  // quoi, où, puis la liste (comme la télé)
-  $("#bt-links").onclick = (ev) => myShares(ev.currentTarget);  // Mes liens : tous les liens donnés (comme la télé)
+  bindDlViews();
+  // B14 : un seul « + Ajouter » (comme la télé) ; en mode simple, le reste de BitTorrent est dans ce menu.
+  $("#dl-add").onclick = (ev) => {
+    const b = ev.currentTarget, items = [{ label: T("Lien de partage (MEGA, Google Drive, Dropbox, OneDrive)…"), run: () => openShareEditor() },
+      { label: T("Lien magnet…"), run: () => addMagnet() }, { label: T("Fichier .torrent…"), run: () => addTorrentFile() }];
+    if (false) items.push({ label: T("Partager…"), run: () => shareHub(b) }, { label: T("Mes liens"), run: () => myShares(b) },
+      { label: T("Réglages BitTorrent"), run: () => { state.settingsSection = "network"; setTab("settings"); } });
+    openMenu(b, items, "", T("+ Ajouter"));
+  };
+  if ($("#bt-magnet")) $("#bt-magnet").onclick = () => addMagnet();
+  if ($("#bt-file")) $("#bt-file").onclick = () => addTorrentFile();
+  if ($("#bt-create")) $("#bt-create").onclick = (ev) => shareHub(ev.currentTarget);  // quoi, où, puis la liste (comme la télé)
+  if ($("#bt-links")) $("#bt-links").onclick = (ev) => myShares(ev.currentTarget);  // Mes liens : tous les liens donnés (comme la télé)
   if (!state.linksAt || Date.now() - state.linksAt > 5000) {  // le nombre sur la carte « Mes liens »
     state.linksAt = Date.now();
     api("/links").then((r) => { const before = JSON.stringify(state.links || []); state.links = r.links || [];
       if (before !== JSON.stringify(state.links) && state.tab === "downloads" && $("#bt-links") && !document.querySelector(".modal, .popmenu")) render(); }).catch(() => {});
   }
   $$("[data-cl-cancel]").forEach((b) => b.onclick = () => cancelLink(b.dataset.clCancel, b.dataset.failed === "1"));
-  $("#bt-settings").onclick = $("#dl-both").onclick = () => { state.settingsSection = "network"; setTab("settings"); };
+  $("#dl-both").onclick = () => { state.settingsSection = "network"; setTab("settings"); };
+  if ($("#bt-settings")) $("#bt-settings").onclick = $("#dl-both").onclick;
   if ($("#dl-apps")) $("#dl-apps").onclick = (ev) => openAppsDl(ev.currentTarget);
   if (!state.appsDlAt || Date.now() - state.appsDlAt > 5000) {  // comme la télé : relu toutes les 5 s sur cet onglet
     const before = JSON.stringify(state.appsDl || null);
     loadAppsDl().then(() => { if (before !== JSON.stringify(state.appsDl) && state.tab === "downloads" && !document.querySelector(".modal, .popmenu")) render(); });
   }
-  $$("[data-tor-toggle]").forEach((b) => b.onclick = async () => {
-    const paused = b.dataset.paused === "1";
-    try { await post(`/torrents/${b.dataset.torToggle}/${paused ? "resume" : "pause"}`); toast(paused ? T("Reprise là où il s'était arrêté") : T("En pause : il reprendra là où il s'est arrêté")); await loadTorrents(); render(); } catch (e) { toast(e.message); }
-  });
-  $$("[data-tor-open]").forEach((b) => b.onclick = () => openTorDetail(b.dataset.torOpen));
-  $$("[data-tor-menu]").forEach((b) => b.onclick = () => { const t = ((state.torrents || {}).torrents || []).find((x) => x.id === b.dataset.torMenu); if (t) torMenu(b, t, false); });
+  bindTorrentButtons();
   $$("[data-dl-open]").forEach((b) => b.onclick = () => openShareFiles(b.dataset.dlOpen));
   $$("[data-share-keep]").forEach((b) => b.onclick = () => shareKeep(b.dataset.shareKeep));
   $$("[data-share-drop]").forEach((b) => b.onclick = () => shareDrop(b.dataset.shareDrop, b.dataset.name));
@@ -5151,11 +5832,11 @@ function trChoice() {
   const compress = tr.action === 2;
   if (compress) tr.cat = 0;
   const items = trItems(from);
-  const count = (k) => state.items.filter((it) => it.kind === k && (from.kind === "ps5" || it.place === from.id)).length;
+  const count = (k) => (k === "pkg" ? trPkgs().concat(state.items.filter((it) => it.image_type === NATIVE)) : state.items.filter((it) => it.kind === k)).filter((it) => from.kind === "ps5" || it.place === from.id).length;
   const imgs = state.images;
   const sub = (it) => {
     const g = imgs && imgs.get(it.key);
-    if (!g) return [placeLabel(it.place), it.image_type].filter(Boolean).join(" · ");
+    if (!g) return [placeLabel(it.place), it.image_type === NATIVE ? T("installé (.pkg)") : it.image_type].filter(Boolean).join(" · ");
     let disk = g.disk && g.disk.label ? T(g.disk.label) : placeLabel(it.place);
     let s = `${disk} · ${storageText(g)}`;
     if (g.container === "ffpfsc") s += " · " + T("déjà compressée");
@@ -5163,8 +5844,8 @@ function trChoice() {
     if (g.running) s += " · " + T("en cours de jeu"); else if (g.mounted) s += " · " + T("monté");
     return s;
   };
-  const chosen = state.items.filter((it) => tr.sel.has(it.key));
-  const total = chosen.reduce((a, it) => a + itemBytes(it, tr.saves), 0);
+  const chosen = state.items.concat(trPkgs()).filter((it) => tr.sel.has(it.key));
+  const total = chosen.reduce((a, it) => a + itemBytes(it, tr.saves || it.kind === "pkg"), 0);
   const tight = to.hasFree && total > to.free;
   tr.format = tr.format || "ffpfsc"; if (tr.pkgLevel === undefined) tr.pkgLevel = 1;
   const pkg = tr.format === "pkg";
@@ -5175,10 +5856,11 @@ function trChoice() {
     <h1>${compress ? T("Quels jeux compresser") : T("Quoi transférer")}</h1>
     <div class="filters"><div class="pills">${TR_CATS.filter((_, i) => !compress || !i).map(([k, n], i) => `<button data-cat="${i}" class="${tr.cat === i ? "active" : ""}">${n} · ${count(k)}</button>`).join("")}</div>
       <button class="secondary" id="tr-all" ${items.length ? "" : "disabled"}>${allOn ? T("Tout décocher") : T("Tout cocher")}</button>
+      <button class="secondary" id="tr-browse">${T("Parcourir les fichiers du disque…")}</button>
       ${imgs ? "" : `<span class="hint">${SPIN}${T("Lecture des images…")}</span>`}</div>
     <div class="tr-split">
       <div class="list">${items.length ? items.map((it) => `<label class="row pick ${tr.sel.has(it.key) ? "on" : ""}"><input type="checkbox" data-sel="${esc(it.key)}" ${tr.sel.has(it.key) ? "checked" : ""}>
-        <div class="thumb">${coverHtml(it, true)}</div><div><div class="t">${esc(it.title)}</div><div class="d">${esc(sub(it))}</div></div><div class="size">${size(itemBytes(it, tr.saves))}</div></label>`).join("")
+        <div class="thumb">${coverHtml(it, true)}</div><div><div class="t">${esc(it.title)}</div><div class="d">${esc(sub(it))}</div></div><div class="size">${size(itemBytes(it, tr.saves))}</div>${canUninstall(it) ? `<button class="secondary small" data-tr-uninstall="${esc(it.key)}">${T("Désinstaller…")}</button>` : ""}</label>`).join("")
         : `<div class="empty">${from.kind === "switch" ? T("Le contenu de cet appareil se choisit dans sa synchronisation (Transferts › Synchroniser).") : T("Rien de ce type sur cet appareil.")}</div>`}</div>
       <div><div class="tr-label">${T("OPTIONS")}</div>${opts.map(([k, n, t, on]) => `<label class="toggle-card"><span class="grow"><b>${n}</b><span class="hint">${t}</span></span>
         <input type="checkbox" class="switch" data-opt="${k}" ${on ? "checked" : ""} ${k === "compress" && compress ? "disabled" : ""}></label>`).join("")}
@@ -5191,9 +5873,12 @@ function trChoice() {
       <div class="hint ${tight ? "bad" : ""}">${tight ? T("Pas assez de place : %s libres", size(to.free)) : to.hasFree ? T("Place libre : %s", size(to.free)) : T("Place libre vérifiée par le moteur avant de commencer")}</div></div>
       <button class="primary" id="tr-go" ${chosen.length && !tight ? "" : "disabled"}>${compress ? T("Compresser") : T("Lancer le transfert")}</button></div>`;
   $("#tr-back").onclick = () => trBack();
+  if ($("#tr-browse")) $("#tr-browse").onclick = () => trBack("files");  // le propriétaire (28/11) : parcourir le disque aussi en mode simple
   $$("[data-cat]").forEach((b) => b.onclick = () => { tr.cat = +b.dataset.cat; trChoice(); });
   $("#tr-all").onclick = () => { if (allOn) items.forEach((it) => tr.sel.delete(it.key)); else items.forEach((it) => tr.sel.add(it.key)); trChoice(); };
   $$("[data-sel]").forEach((c) => c.onchange = () => { if (c.checked) tr.sel.add(c.dataset.sel); else tr.sel.delete(c.dataset.sel); trChoice(); });
+  // Un jeu ou une appli installés ici se désinstallent d'ici, comme dans la Bibliothèque (la télé : Options).
+  $$("[data-tr-uninstall]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const it = items.find((x) => x.key === b.dataset.trUninstall); if (it) uninstallGame("", "", it.title_id, it.title, it.image_type || ""); });
   $$("[data-opt]").forEach((c) => c.onchange = () => { tr[c.dataset.opt] = c.checked; trChoice(); });
   $$("[data-fmt]").forEach((b) => b.onclick = () => { tr.format = b.dataset.fmt; trChoice(); });
   const lv = $("[data-pkglvl]"); if (lv) lv.onchange = () => { tr.pkgLevel = +lv.value; };
@@ -5203,8 +5888,30 @@ async function trLaunch(to) {
   const tr = state.tr, keys = [...tr.sel];
   if (!keys.length) { toast(T("Cochez au moins un élément.")); return; }
   $("#tr-go").disabled = true;
-  let ok = 0;
+  let ok = 0, pkgs = 0;
+  const moving = [];  // Déplacer des jeux installés : une confirmation pour tous, plus bas
   for (const key of keys) {
+    // Un paquet .pkg d'un disque, ou un jeu installé par la console (son app.pkg) : vers un disque d'ici, copie (ou
+    // déplacement du paquet) vérifiée ; vers le NAS, le nuage ou une autre PS5, copie vérifiée, l'original reste.
+    const native = state.items.find((it) => it.key === key && it.image_type === NATIVE);
+    if (key.startsWith("pkg:") || native) {
+      const path = native ? "" : key.slice(4);
+      if (tr.action === 2) { toast(native ? T("Jeu installé par la console : il ne se compresse pas, il se copie en paquet .pkg.") : T("Un paquet .pkg est déjà compressé : copiez-le ou déplacez-le.")); continue; }
+      if (to.kind === "ps5") { toast(T("Choisissez un disque précis, le NAS, le nuage ou une autre PS5.")); continue; }
+      if (native && tr.action === 1) {  // Déplacer : copie vérifiée, puis désinstallé ici
+        if (to.kind === "internal" || to.kind === "usb") { toast(T("Pour changer de disque sur cette PS5 : Paramètres de la console › Stockage (elle déplace ses jeux elle-même).")); continue; }
+        moving.push(native);
+        continue;
+      }
+      try {
+        if (!native && (to.kind === "internal" || to.kind === "usb")) {
+          const p = state.places.find((x) => x.id === to.id) || {};
+          await post("/tasks", { type: "transfer", source: path, target_dir: (p.mount === "/user" ? "/data" : p.mount) + "/homebrew", mode: tr.action === 1 ? "move" : "copy" });
+        } else await post("/packages/send", native ? { installed: native.title_id, place: to.id } : { path, place: to.id });
+        ok++; pkgs++;
+      } catch (e) { toast(e.message); }
+      continue;
+    }
     let body;
     if ((to.kind === "ftp" || to.kind === "peer") && tr.action !== 2)  // vers le NAS ou une autre PS5 : une sauvegarde vérifiée, rangée comme les autres
       body = { type: "backup", item: key, parts: tr.saves ? [] : ["game", "update", "dlc", "app", "state", "config"], place: to.id };
@@ -5213,8 +5920,23 @@ async function trLaunch(to) {
       ...(tr.compress ? { format: tr.format || "ffpfsc", pkg_level: tr.pkgLevel ?? 1 } : {}) };
     try { await post("/tasks", body); ok++; } catch (e) { toast(e.message); }
   }
+  if (moving.length) {
+    const peer = to.kind === "peer";
+    const what = moving.length === 1 ? moving[0].title : T("%d jeux installés", moving.length);
+    const note = `<p>${esc(peer ? T("Copie vérifiée, installation là-bas, puis désinstallé ici.") : T("Copie vérifiée du .pkg, puis désinstallé ici pour être installé ailleurs."))}</p>` +
+      `<p>${esc(T("Vos parties sont sauvegardées d'abord et restent sur la console. Si une étape échoue, rien n'est désinstallé."))}</p>`;
+    window.__unOk = "";
+    const yes = await ask(T("Déplacer %s vers %s ?", what, to.name || ""), note + `<p>${esc(T("Tapez DESINSTALLER pour confirmer."))}</p><input class="input" autocomplete="off" oninput="window.__unOk=this.value">`, T("Déplacer"));
+    if (yes && (window.__unOk || "").trim().toUpperCase() === "DESINSTALLER") {
+      for (const n of moving) {
+        try { await post("/packages/send", { installed: n.title_id, place: to.id, move: true, install: peer, confirm: "DESINSTALLER" }); ok++; pkgs++; } catch (e) { toast(e.message); }
+      }
+      if (ok) toast(T("Déplacement lancé : suivez-le dans Tâches"));
+    } else toast(T("Déplacement annulé"));
+  }
   if (!ok) { $("#tr-go").disabled = false; return; }
   tr.sel.clear();
+  if (pkgs) { state.packagesAt = 0; toast(tr.action === 1 ? T("Paquets .pkg : déplacés vers un disque ; vers le NAS, le nuage ou une autre PS5, copiés (l'original reste).") : T("Paquets .pkg : copie vérifiée, l'original reste.")); refresh(true); trBack("progress"); return; }
   if (to.kind === "ftp" && tr.action === 1) toast(T("Vers le NAS : copie vérifiée, l'original reste sur la console."));
   if (to.kind === "peer") toast(T("Vers l'autre PS5 : copie vérifiée dans son « PBC Backup », l'original reste ici."));
   else toast(ok > 1 ? T("Transferts ajoutés à la file") : T("Transfert ajouté à la file"));
@@ -5281,10 +6003,10 @@ function taskRowHtml(t) {
   if (t.type === "install_job") return jobRowHtml(t);
   const p = t.progress || {}, pct = p.bytes_total ? Math.min(100, Math.round((p.bytes_done / p.bytes_total) * 100)) : t.state === "done" ? 100 : 0;
   const eta = t.state === "running" && t.bytes_per_second > 0 && p.bytes_total ? duration((p.bytes_total - p.bytes_done) / t.bytes_per_second) : "";
-  const btns = { running: ["pause", "cancel"], queued: ["pause", "cancel"], paused: ["resume", "cancel"], failed: ["resume", "details", "remove"], done: ["details", "remove"], cancelled: ["details", "remove"] }[t.state] || [];
+  const btns = { running: ["pause", "cancel"], queued: ["first", "pause", "cancel"], paused: ["resume", "cancel"], failed: ["resume", "details", "remove"], done: ["details", "remove"], cancelled: ["details", "remove"] }[t.state] || [];
   if ((t.type === "files_copy" || t.type === "files_move") && (t.state === "cancelled" || t.state === "failed") && !(t.report && (t.report.cleaned || t.report.cleaning))) btns.unshift("cleanup");
   if (t.state === "running" && (t.progress || {}).phase === "verify") btns.unshift("skip-verify");  // arrêter la vérification seule
-  const names = { pause: T("Pause"), resume: T("Reprendre"), cancel: T("Arrêter la tâche"), remove: T("Retirer de la liste"), cleanup: T("Retirer les fichiers copiés…"), details: T("Détails"), "skip-verify": T("Arrêter la vérification (garder la copie)") };
+  const names = { first: T("Passer en premier"), pause: T("Pause"), resume: T("Reprendre"), cancel: T("Arrêter la tâche"), remove: T("Retirer de la liste"), cleanup: T("Retirer les fichiers copiés…"), details: T("Détails"), "skip-verify": T("Arrêter la vérification (garder la copie)") };
   const sw = t.type === "import_switch" || t.type === "export_switch";
   const title = (t.title || "").split(" · ").pop();
   const it = state.items.find((i) => i.key === t.item || (t.title_id && i.title_id === t.title_id))
@@ -5304,7 +6026,7 @@ function taskRowHtml(t) {
   const by = (t.origin || "").startsWith("plan:") ? T("Plan « %s »", t.origin.slice(5)) : t.origin === "sync" ? T("Synchro") : t.origin === "download" ? T("Téléchargement") : "";
   // Téléchargement depuis un lien reçu : le logo de son service (MEGA, Drive…) à la place d'une jaquette inventée.
   const src = !t.item && t.from_place ? state.places.find((x) => x.id === t.from_place && x.readonly) : null;
-  const what = `${TASK_KINDS[t.type] || T("Tâche")} · ${ph ? `${esc(ph.text)} · ${T("%s sur %s", size(Math.min(ph.done, ph.total)), size(ph.total))}` : t.state === "running" && t.step ? esc(t.step) : STATES[t.state] || t.state}`;
+  const what = t.state === "running" && t.report && t.report.waiting === "folder" ? `${TASK_KINDS[t.type] || T("Tâche")} · ${esc(T("en attente : une autre écriture dans ce dossier"))}` : `${TASK_KINDS[t.type] || T("Tâche")} · ${ph ? `${esc(ph.text)} · ${T("%s sur %s", size(Math.min(ph.done, ph.total)), size(ph.total))}` : t.state === "running" && t.step ? esc(t.step) : STATES[t.state] || t.state}`;
   return `<div class="row"><div class="thumb">${coverHtml(it, true)}</div><div><div class="t">${esc(t.title || TASK_KINDS[t.type] || T("Tâche"))}<span class="state ${t.state}">${t.state === "running" ? SPIN : ""}${STATES[t.state] || t.state}</span></div>
     <div class="d">${what}${p.bytes_total ? ` · ${pct} % · ${T("%s sur %s", size(p.bytes_done), size(p.bytes_total))}` : ""}${p.files_total ? ` · ${T("%d/%d fichiers", p.files_done, p.files_total)}` : ""}${t.state === "running" && !ph && t.bytes_per_second > 0 ? ` · ${size(t.bytes_per_second)}/s${eta ? " · " + T("reste") + " " + eta : ""}` : ""}${t.error ? ` · <span class="bad">${esc(t.error)}</span>` : ""}${(t.type === "files_copy" || t.type === "files_move") && (t.state === "cancelled" || t.state === "failed") && !(t.report && (t.report.cleaned || t.report.cleaning)) ? ` · ${esc(T("Les fichiers déjà copiés sont restés à destination."))}` : ""}${t.state === "done" && t.report && t.report.mount_deferred ? ` · ${T("apparaît sur l'accueil une fois l'application fermée")}` : ""}${t.state === "done" && t.report && t.report.bytes_per_second && t.report.seconds ? ` · ${T("lecture %s/s", size(t.report.bytes_per_second))}${t.report.note ? " · " + T("jeu trop petit : mesure peu fiable") : ""}` : ""}</div>${route || by ? `<div class="d route">${route}${by ? `${route ? " · " : ""}${esc(by)}` : ""}</div>` : ""}</div>
     <div class="btns">${t.type === "link_send" && t.state === "done" && t.report && t.report.foreground && t.report.foreground.title_id ? `<button data-close-remote="${esc(t.id)}">${esc(T("Fermer « %s » là-bas", t.report.foreground.title || t.report.foreground.title_id))}</button>` : ""}${btns.map((a) => `<button data-id="${t.id}" data-a="${a}">${names[a]}</button>`).join("")}</div>
@@ -5339,24 +6061,38 @@ function bindTaskButtons() {
     b.disabled = true;
     try {
       await post(`/tasks/${b.dataset.id}/${b.dataset.a}`);
-      const done = { cancel: T("Tâche arrêtée"), remove: T("Retirée de la liste"), cleanup: T("Retrait en cours…"), "skip-verify": T("Vérification arrêtée : la copie est gardée, marquée non vérifiée") }[b.dataset.a];
+      const done = { first: T("Passe juste après celui en cours"), cancel: T("Tâche arrêtée"), remove: T("Retirée de la liste"), cleanup: T("Retrait en cours…"), "skip-verify": T("Vérification arrêtée : la copie est gardée, marquée non vérifiée") }[b.dataset.a];
       if (done) toast(done);
       refresh(true);
     } catch (e) { toast(e.message); b.disabled = false; }
   });
 }
+// Gestionnaire des transferts (B14, comme la télé) : quatre onglets ; En attente dans l'ordre où ils partiront.
+const TR_TABS = [N_("En cours (%d)"), N_("En attente (%d)"), N_("Terminés (%d)"), N_("Échecs (%d)")];
+function trTabOf(t) { return t.state === "running" || t.state === "paused" ? 0 : t.state === "queued" ? 1 : t.state === "failed" ? 3 : 2; }
 function trProgress() {
-  const act = state.tasks.filter((t) => activeState(t.state));
-  const rest = state.tasks.filter((t) => !activeState(t.state)).slice().reverse();
-  const list = [...act, ...rest].slice(0, Math.max(7, act.length));
-  const running = act.filter((t) => t.state === "running").length;
+  const tr = state.tr;
+  const count = [0, 0, 0, 0];
+  for (const t of state.tasks) count[trTabOf(t)]++;
+  const tab = tr.mgrTab >= 0 ? tr.mgrTab : count[0] ? 0 : count[1] ? 1 : 2;
+  let list = state.tasks.filter((t) => trTabOf(t) === tab);
+  if (tab === 1) list = list.map((t, i) => [t, i]).sort((a, b) => (b[0].first || 0) - (a[0].first || 0) || a[1] - b[1]).map((x) => x[0]);
+  else if (tab >= 2) list = list.slice().reverse();
+  const none = [T("Rien ne tourne en ce moment."), T("Rien en attente."), T("Aucun transfert terminé."), T("Aucun échec.")][tab];
+  const pause = state.tasks.filter((t) => t.state === "running" || t.state === "queued"), resume = state.tasks.filter((t) => t.state === "paused");
+  const finished = count[2] + count[3];
   $("#view").innerHTML = `<div class="eyebrow tr-crumb"><button class="link" id="tr-back">‹ ${T("Retour")}</button> ${T("TRANSFERTS")}</div><h1>${T("Transferts en cours")}</h1>
-    <p class="sub">${T("%d en cours", running)} · ${T("%d en attente", act.length - running)} · ${T("ils continuent même si l'app est fermée")}</p>
-    ${rest.length ? `<div class="actions"><button class="secondary" id="tr-clear-done">${T("Vider les terminés (%d)", rest.length)}</button></div>` : ""}
-    <div class="list">${list.length ? list.map(taskRowHtml).join("") : `<div class="empty">${T("Aucun transfert pour l'instant.")}</div>`}</div>
+    <p class="sub">${T("Ils continuent même si l'app est fermée.")}</p>
+    <div class="pills" id="tr-tabs">${TR_TABS.map((l, i) => `<button data-tab="${i}" class="${tab === i ? "active" : ""}">${T(l, count[i])}</button>`).join("")}</div>
+    <div class="actions">${pause.length ? `<button class="secondary" id="tr-pause-all">${T("Tout mettre en pause (%d)", pause.length)}</button>` : ""}${resume.length ? `<button class="secondary" id="tr-resume-all">${T("Tout reprendre (%d)", resume.length)}</button>` : ""}${finished ? `<button class="secondary" id="tr-clear-done">${T("Vider les terminés (%d)", finished)}</button>` : ""}</div>
+    <div class="list">${list.length ? list.map((t, i) => (tab === 1 ? `<div class="hint">${i + 1}.${t.first ? " " + T("passe en premier") : ""}</div>` : "") + taskRowHtml(t)).join("") : `<div class="empty">${none}</div>`}</div>
     <p><button class="link" id="tr-all-tasks">${T("Tout l'historique dans Tâches ›")}</button></p>`;
   $("#tr-back").onclick = () => trBack();
   $("#tr-all-tasks").onclick = () => setTab("tasks");
+  for (const b of document.querySelectorAll("#tr-tabs button")) b.onclick = () => { tr.mgrTab = +b.dataset.tab; render(); };
+  const all = async (ids, what, msg) => { try { for (const t of ids) await post(`/tasks/${t.id}/${what}`); toast(msg); refresh(true); } catch (e) { toast(e.message); } };
+  if ($("#tr-pause-all")) $("#tr-pause-all").onclick = () => all(pause, "pause", T("Transferts en pause"));
+  if ($("#tr-resume-all")) $("#tr-resume-all").onclick = () => all(resume, "resume", T("Transferts repris"));
   if ($("#tr-clear-done")) $("#tr-clear-done").onclick = async () => {
     if (!await ask(T("Vider les transferts terminés ?"), `<p class="hint">${esc(T("Seulement la liste : rien n'est retiré des disques. Les transferts en cours ne sont pas touchés."))}</p>`, T("Oui, vider la liste"))) return;
     try { for (const st of ["done", "failed", "cancelled"]) await post("/tasks/clear", { state: st }); toast(T("Transferts terminés retirés de la liste")); refresh(true); }
@@ -5366,6 +6102,36 @@ function trProgress() {
 }
 
 // Sauvegarde complète : cases à cocher par catégorie, tailles calculées par le moteur.
+// Fiches de récupération (comme la télé) : pour Jelly5, Mortalfin, RetroArch, Crux2, ce qu'il faut garder, ce qui est là,
+// et par où ça revient (sauvegarde complète ou coffre). Lecture seule.
+const CARD_TEXTS = [N_("Appli"), N_("Données de l'appli (/user/download)"), N_("l'appli s'ouvre comme avant"), N_("Compte et serveurs"), N_("lisible seulement appli ouverte ; remis en entier"), N_("la bibliothèque du bon serveur s'affiche"),
+  N_("Serveur"), N_("Utilisateur"), N_("Identifiant d'utilisateur"), N_("Identifiant de l'appareil"), N_("Session (jeton)"), N_("sans coffre : se reconnecter"),
+  N_("le compte est accepté sans se reconnecter"), N_("Réglages"), N_("Réglages par cœur"), N_("Listes de jeux"), N_("Cœurs"),
+  N_("les listes de jeux s'affichent et un jeu démarre"), N_("remis à leur place exacte"), N_("un jeu PS2 démarre avec son BIOS")];
+// B6 : les fiches de récupération des applis, fichier par fichier, dans CETTE archive (comme la télé).
+function fullCardsHtml(rep) {
+  const all = (rep && rep.cards) || [];
+  if (!all.length) return "";
+  const autoOk = all.filter((c) => c.auto && !c.missing).length, cards = all.filter((c) => !(c.auto && !c.missing));  // B18 : complètes, comptées
+  const st = { in: [T("dans l'archive"), "ok"], vault: [T("par le coffre"), "ok"], no_vault: [T("coffre absent : à refaire"), "warn"], missing: [T("absent de l'archive"), "bad"] };
+  return `<h3>${T("Fiches de récupération")}</h3><div class="full-grid">${cards.map((c) => `<div class="card"><b>${esc(c.name)}</b> <span class="hint">· ${esc(T("%d sur %d", c.ok, c.ok + c.missing))}</span>
+    <ul class="hint">${c.files.map((f) => `<li>${esc(T(f.label))} · <span class="${st[f.state][1]}">${esc(st[f.state][0])}</span></li>`).join("")}</ul></div>`).join("")}</div>${autoOk ? `<p class="hint">${esc(T("%d autre(s) appli(s) : tout est dans l'archive", autoOk))}</p>` : ""}`;
+}
+async function recoveryCards() {
+  let j;
+  try { j = await api("/recovery-cards"); } catch (e) { toast(e.message); return; }
+  if (j.error) { toast(j.error); return; }
+  const line = (f) => {
+    const how = f.via === "vault" ? (j.vault ? T("par le coffre") : T("coffre absent : à refaire")) : T("par la sauvegarde complète");
+    const st = f.present ? (f.via === "vault" || f.bytes == null ? T("présent") : T("présent · %s", size(f.bytes || 0))) : T("absent sur cette console");
+    return `<li><b>${esc(T(f.label))}</b> · ${esc(st)} · <span class="hint">${esc(how)}${f.note ? " · " + esc(T(f.note)) : ""}</span></li>`;
+  };
+  const autoOk = (j.cards || []).filter((c) => c.auto && !c.missing).length;  // B18 : tout est là, seulement comptées
+  const html = (j.cards || []).filter((c) => !(c.auto && !c.missing)).map((c) => `<h3>${esc(c.name)} ${c.installed || c.files.some((f) => f.present) ? "" : `<span class="hint">· ${esc(T("pas sur cette console"))}</span>`}</h3>
+    ${c.files.length ? `<ul>${c.files.map(line).join("")}</ul>` : ""}
+    <p class="hint">${esc(T("Après la remise : %s", T(c.check)))}</p>`).join("") + (autoOk ? `<p class="hint">${esc(T("%d autre(s) appli(s) : tout est présent", autoOk))}</p>` : "");
+  await ask(T("Fiches de récupération des applis"), `<p class="hint">${esc(T("Ce qu'il faut garder pour que ces applis reviennent comme avant, et par où ça revient. Les secrets ne sont jamais lus ni montrés."))}</p>${html}`, T("Fermer"), "");
+}
 function trFull() {
   const tr = state.tr;
   if (!tr.fullLoading && (!tr.full || Date.now() - tr.fullAt > (tr.full.computing ? 3000 : 60000))) {
@@ -5378,32 +6144,384 @@ function trFull() {
   if (!dests.some((d) => d.id === tr.fullTo)) tr.fullTo = dests.length ? dests[0].id : "";
   const dest = dests.find((d) => d.id === tr.fullTo);
   let total = 0, checked = 0;
-  for (const [id] of FULL_CATS) if (!tr.fullOff.has(id)) { checked++; if (info[id]) total += info[id].bytes || 0; }
+  tr.fullExcl = tr.fullExcl || new Map();  // dossiers de /data écartés (→ taille)
+  const exclBytes = [...tr.fullExcl.values()].reduce((n, b) => n + b, 0);
+  const exclOf = (id) => [...tr.fullExcl.entries()].filter(([k]) => id === "homebrew" ? k.startsWith("/") : k.startsWith(id + ":"));  // B21
+  for (const [id] of FULL_CATS) if (!tr.fullOff.has(id)) { checked++; if (info[id]) total += Math.max(0, (info[id].bytes || 0) - exclOf(id).reduce((n, [, b]) => n + b, 0)); }
   const modes = [T("Sauvegarder"), T("Restaurer"), T("Vers une autre PS5")];
   const tight = dest && dest.hasFree && total > dest.free;
-  $("#view").innerHTML = `<div class="eyebrow tr-crumb"><button class="link" id="tr-back">‹ ${T("Retour")}</button> ${T("TRANSFERTS")} · ${T("SAUVEGARDE COMPLÈTE")}</div>
+  if (tr.fullMode === 1) { trFullRestore(modes); return; }
+  $("#view").innerHTML = `<div class="eyebrow tr-crumb"><button class="link" id="tr-back">‹ ${T("Retour")}</button> ${tr.fromBackups ? T("SAUVEGARDES") : T("TRANSFERTS")} · ${T("SAUVEGARDE COMPLÈTE")}</div>
     <h1>${T("Tout ce qui est à vous sur cette PS5")}</h1>
     <p class="sub">${T("Cochez ce que vous voulez garder. Après une remise à zéro, rouvrez l'app : tout revient dans le bon ordre.")}</p>
-    <div class="filters"><div class="pills">${modes.map((m, i) => `<button data-mode="${i}" class="${tr.fullMode === i ? "active" : ""}">${m}</button>`).join("")}</div></div>
+    <div class="filters"><div class="pills">${modes.map((m, i) => `<button data-mode="${i}" class="${tr.fullMode === i ? "active" : ""}">${m}</button>`).join("")}</div>
+      <button class="secondary" id="full-cards">${T("Fiches de récupération des applis")}</button></div>
     <div class="full-grid">${FULL_CATS.map(([id, name, text, expert]) => {
       const c = info[id], on = !tr.fullOff.has(id);
       return `<label class="toggle-card ${on ? "on" : ""}"><input type="checkbox" data-full="${id}" ${on ? "checked" : ""}><span class="grow"><b>${name}</b>
-        <span class="hint ${expert ? "warn" : ""}">${esc(c && c.detail ? c.detail : text)}</span></span><span class="size">${c ? size(c.bytes) : ""}${!c || computing ? SPIN : ""}</span></label>`;
+        <button class="link" data-fdet="${id}">${["homebrew", "images", "saves", "captures", "accounts"].includes(id) ? T("Choisir les éléments…") : T("Détails")}</button>
+        <span class="hint ${expert ? "warn" : ""}">${esc((exclOf(id).length ? T("%d élément(s) décoché(s)", exclOf(id).length) + " · " : "") + (id === "images" && c && c.where ? T("%d jeu(x) · interne %s · disques externes %s · installés par la console %s · paquets .pkg %s", c.count || 0, size(c.where.internal || 0), size(c.where.usb || 0), size(c.where.installed || 0), size(c.where.pkg || 0)) : c && c.detail ? c.detail : text)
+          + (id === "homebrew" && !tr.fullExcl.size && c && (c.big || []).length ? " · " + T("le plus gros : %s (%s)", c.big[0].id, size(c.big[0].bytes)) : "")
+          + (c && c.secrets ? " · " + T("%d identifiant(s) non copié(s)", c.secrets) : ""))}</span></span><span class="size">${c ? size(c.bytes) : ""}${!c || computing ? SPIN : ""}</span></label>`;
     }).join("")}</div>
     <div class="summary"><div class="grow"><b>${checked > 1 ? T("%d catégories", checked) : T("%d catégorie", checked)} · ${total ? size(total) : T("taille en calcul")} → ${esc(dest ? dest.name : "?")} / PBC Backup / ${T("Cette PS5")}</b>
-      <div class="hint ${tight ? "bad" : ""}">${tight ? T("Pas assez de place : %s libres", size(dest.free)) : T("Une seule sauvegarde datée, vérifiée fichier par fichier.")}</div></div>
+      <div class="hint ${tight ? "bad" : ""}">${tight ? T("Pas assez de place : %s libres", size(dest.free))
+        : (total ? T("≈ %s", duration(total / (((tr.full || {}).speeds || {})[dest && dest.id] > 1e5 ? tr.full.speeds[dest.id] : 30e6))) + " · " : "") + (tr.full && tr.full.vault ? T("Avec le coffre : connexions gardées.") + " " : tr.full && tr.full.vault === false ? T("Sans coffre : connexions pas gardées.") + " " : "") + T("Une seule sauvegarde datée, vérifiée fichier par fichier.")}</div></div>
       <select id="full-dest">${dests.length ? dests.map((d) => `<option value="${esc(d.id)}" ${d.id === tr.fullTo ? "selected" : ""}>${esc(d.name)}${d.hasFree ? " · " + T("%s libres", size(d.free)) : " · " + T("réseau")}</option>`).join("") : `<option value="">${T("Aucun disque USB ni NAS")}</option>`}</select>
       <button class="primary" id="full-go" ${checked && dest ? "" : "disabled"}>${[T("Tout sauvegarder"), T("Restaurer"), T("Transférer")][tr.fullMode]}</button></div>`;
   $("#tr-back").onclick = () => trBack();
   $$("[data-mode]").forEach((b) => b.onclick = () => { tr.fullMode = +b.dataset.mode; trFull(); });
+  $("#full-cards").onclick = () => recoveryCards();
+  $$("[data-fdet]").forEach((b) => b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); fullDetails(b.dataset.fdet); });
   $$("[data-full]").forEach((c) => c.onchange = () => { if (c.checked) tr.fullOff.delete(c.dataset.full); else tr.fullOff.add(c.dataset.full); trFull(); });
   $("#full-dest").onchange = (e) => { tr.fullTo = e.target.value; trFull(); };
   $("#full-go").onclick = async () => {
-    if (tr.fullMode !== 0) { toast(tr.fullMode === 1 ? T("Restaurer : choisissez la sauvegarde complète dans l'onglet Sauvegardes (bientôt).") : T("Vers une autre PS5 : jumelez-la (Appareils › PlayStation 5), puis choisissez un de ses disques comme destination.")); return; }
+    if (tr.fullMode !== 0) { toast(T("Vers une autre PS5 : jumelez-la (Appareils › PlayStation 5), puis choisissez un de ses disques comme destination.")); return; }
     if (!dest) { toast(T("Choisissez une destination (disque USB, NAS ou autre PS5).")); return; }
+    if (tr.full && tr.full.vault === false && !(await ask(T("Les connexions ne seront pas gardées"), `<p>${esc(T("Aucun coffre ici : vos NAS, Switch, nuages et PS5 jumelées devront être reconnectés à la main après une réinitialisation. Un coffre les garde, chiffrés, dans cette sauvegarde."))} ${esc(T("À la télé : Paramètres › Coffre."))}</p>`, T("Sauvegarder sans les connexions")))) return;
     try {
-      await post("/tasks", { type: "full_backup", categories: FULL_CATS.map(([id]) => id).filter((id) => !tr.fullOff.has(id)), place: dest.id });
-      toast(T("Sauvegarde complète lancée")); refresh(true); trBack("progress");
+      const r = await post("/tasks", { type: "full_backup", categories: FULL_CATS.map(([id]) => id).filter((id) => !tr.fullOff.has(id)), place: dest.id, exclude: [...tr.fullExcl.keys()] });
+      toast(r && r.vault ? T("Sauvegarde complète lancée, avec le coffre") : T("Sauvegarde complète lancée")); refresh(true); trBack("progress");
+    } catch (e) { toast(e.message); }
+  };
+}
+
+// Sauvegarde complète › Restaurer : l'archive (disques, NAS), son bilan, le plan en lecture seule, puis la restauration.
+const FR_STEPS = { settings: T("Réglages et démarrage"), accounts: T("Comptes"), saves: T("Sauvegardes de jeux"), homebrew: T("Applications homebrew et leurs données"),
+  games: T("Jeux"), images: T("Images des jeux"), captures: T("Captures et vidéos"), system: T("Système (expert)") };
+// △ Détails d'une catégorie (comme la télé) : une ligne par jeu, appli, compte ou dossier.
+async function fullDetails(cat, arc) {
+  let q = "/fullbackup/details?cat=" + encodeURIComponent(cat);
+  if (arc) q += "&place=" + encodeURIComponent(arc.place) + "&bundle=" + encodeURIComponent(arc.bundle) + (state.tr.frOn ? "&on=" + encodeURIComponent(state.tr.frOn) : "");
+  let j;
+  try { j = await api(q); } catch (e) { toast(e.message); return; }
+  if (j.computing && !(j.entries || []).length) { toast(T("Calcul des détails… réessayez dans un instant.")); return; }
+  const devs = trDevices(), name = (FULL_CATS.find(([id]) => id === cat) || [])[1] || FR_STEPS[cat] || cat;
+  const rows = (j.entries || []).map((x) => {
+    let line = x.label;
+    if (arc) line += (x.state === "manual" ? " · " + T("à la main") : " · " + T("%d déjà là (même taille, même date) · %d à remettre", x.same || 0, x.restore || 0) + (x.newer_here ? " · " + T("%d plus récent(s) ici, gardé(s)", x.newer_here) : ""))
+      + (x.to_check ? " · " + T("à voir") + " : " + (x.to_check === "no_image" ? T("pas d'image dans l'archive") : x.to_check === "empty" ? T("image vide") : T("non vérifiée")) : "");
+    else {
+      line += " · " + size(x.bytes || 0);
+      if (x.state === "elsewhere") line += " · " + T("déjà sur %s, pas recopiée", (devs.find((d) => d.id === x.place) || { name: x.place }).name);
+      else if (x.state === "copy") line += " · " + T("copiée (seulement sur l'interne)");
+    }
+    if (!arc && ["homebrew", "images", "saves", "captures", "accounts"].includes(cat)) {  // B21 : mode sélection, décoché = écarté de cette sauvegarde
+      const p = cat === "homebrew" ? (x.id.startsWith("user/") ? "/" : "/data/") + x.id : cat + ":" + x.id, excl = state.tr.fullExcl || new Map();
+      return `<li><label><input type="checkbox" data-fx="${esc(p)}" data-sz="${x.bytes || 0}" ${excl.has(p) ? "" : "checked"}> ${esc(line + (excl.has(p) ? " · " + T("écarté") : ""))}</label></li>`;
+    }
+    return `<li>${esc(line)}</li>`;
+  });
+  if (!arc && ["homebrew", "images", "saves", "captures", "accounts"].includes(cat) && rows.length) {
+    const tr = state.tr;
+    const shown = ask(name, `<p class="hint">${T("Décochez ce que vous ne voulez pas dans cette sauvegarde ; tout est coché au départ.")}</p><ul class="hint" style="max-height:60vh;overflow:auto;list-style:none;padding:0">${rows.join("")}</ul>`, T("Fermer"), "");
+    document.querySelectorAll("[data-fx]").forEach((c) => c.onchange = () => toast(c.checked ? T("Remis dans la sauvegarde") : T("Écarté de cette sauvegarde")));
+    await shown;
+    const keepOthers = [...tr.fullExcl.entries()].filter(([k]) => !(cat === "homebrew" ? k.startsWith("/") : k.startsWith(cat + ":")));  // les autres catégories gardent leurs choix
+    tr.fullExcl = new Map(keepOthers);
+    document.querySelectorAll("[data-fx]").forEach((c) => { if (!c.checked) tr.fullExcl.set(c.dataset.fx, +c.dataset.sz || 0); });
+    trFull();
+    return;
+  }
+  const newer = arc ? (j.entries || []).reduce((n, x) => n + (x.newer_here || 0), 0) : 0;
+  const body = rows.length ? `<ul class="hint" style="max-height:60vh;overflow:auto">${rows.join("")}</ul>` : `<p class="hint">${T("Rien dans cette catégorie.")}</p>`;
+  if (!newer) { await ask(name, body, T("Fermer"), ""); return; }
+  // « Remplacer quand même » : les plus récents ici sont aussi remis (leur état actuel d'abord mis de côté sur la console).
+  const tr = state.tr, on = tr.frForce && tr.frForce.has(cat);
+  if (await ask(name, body, on ? T("Garder les %d plus récent(s) ici", newer) : T("Remplacer quand même les %d plus récent(s) ici", newer), T("Fermer"))) {
+    if (!tr.frForce) tr.frForce = new Set();
+    if (on) tr.frForce.delete(cat); else tr.frForce.add(cat);
+    toast(on ? T("Les plus récents ici seront gardés") : T("Ils seront remplacés ; leur état actuel est d'abord mis de côté sur la console"));
+    trFull();
+  }
+}
+// Le plan de l'archive choisie, vu par cette PS5 ou par la PS5 jumelée qui restaurera (tr.frOn).
+function frLoadPlan() {
+  const tr = state.tr, x = tr.frPick;
+  tr.frPlan = null; tr.frMap = null; tr.frPeer = null; tr.frPeerLive = false;
+  const q = "?place=" + encodeURIComponent(x.place) + "&bundle=" + encodeURIComponent(x.bundle) + (tr.frOn ? "&on=" + encodeURIComponent(tr.frOn) : "");
+  api("/fullbackup/restore-plan" + q).then((j) => { tr.frPlan = j; }).catch((e) => { tr.frPlan = { error: e.message }; }).finally(() => { if (state.tab === "transfers") trFull(); });
+}
+function frPollPeer() {  // sa restauration, suivie d'ici toutes les 2 s tant qu'elle tourne
+  const tr = state.tr;
+  if (tr.frPeerPoll || !tr.frOn || !tr.frPeerLive) return;
+  tr.frPeerPoll = setTimeout(async () => {
+    tr.frPeerPoll = null;
+    if (state.tab !== "transfers" || tr.screen !== "full" || !tr.frOn) return;
+    try { tr.frPeer = await api("/fullbackup/peer-restore"); } catch (e) { tr.frPeer = { error: e.message }; }
+    if ((tr.frPeer.tasks || []).length && !tr.frPeer.active) tr.frPeerLive = false;
+    trFull();
+  }, 2000);
+}
+// Système (expert), comme la télé : licences manquantes ajoutées (jamais remplacées) ; bases et registre à la main.
+async function frSystem(a, st) {
+  const tr = state.tr, add = st.licenses_add || 0, fa = st.firmware_archive || "", fh = st.firmware_here || "";
+  const why = !(tr.frPlan || {}).same_console ? T("propres à l'autre PS5 : jamais remis ici") : !fa ? T("version du système inconnue (archive trop ancienne)")
+    : fa === fh ? T("même système (%s)", fa) : T("système différent : archive %s, ici %s", fa, fh);
+  const lic = (add ? T("Licences des jeux · %d à ajouter", add) : T("Licences des jeux · toutes déjà là")) + (st.licenses_skipped ? " · " + T("%d licence(s) PSN d'une autre PS5, non remise(s)", st.licenses_skipped) : "");
+  const later = T("Pas encore par l'assistant : il faut d'abord prouver sur une console que le système garde ce qui est remis.");
+  const html = `<div class="card"><b>${esc(lic)}</b>${add ? ` <button class="primary" data-syslic>${T("Ajouter")}</button>` : ""}</div>
+    <div class="card"><b>${esc(T("Bases des applis · à la main"))}</b><div class="hint">${esc(why)} · ${esc(later)}</div></div>
+    <div class="card"><b>${esc(T("Registre système · à la main"))}</b><div class="hint">${esc(why)} · ${esc(later)}</div></div>`;
+  const shown = ask(T("Système (expert)"), html, T("Fermer"), "");
+  const btn = document.querySelector("[data-syslic]");
+  if (btn) btn.onclick = async () => {
+    if (!await holdAsk(T("Ajouter %d licence(s) ?", add), esc(T("Seules celles qui manquent sont copiées et vérifiées ; aucune licence déjà là n'est remplacée. Si un jeu ne se lance pas ensuite, redémarrez la PS5.")), T("Maintenir 5 s pour confirmer"))) return;
+    try {
+      const r = await post("/fullbackup/licenses", { place: a.place, bundle: a.bundle, ...(tr.frOn ? { on: tr.frOn } : {}) });
+      toast(T("%d licence(s) ajoutée(s)", r.added || 0) + (r.failed ? " · " + T("%d en échec", r.failed) : ""));
+      frLoadPlan();
+    } catch (e) { toast(e.message); }
+  };
+  await shown;
+}
+// B8 : trophées de l'archive (profil d'origine choisi) vers un profil de cette console (choisi), comme la télé.
+async function frTrophies(a, from = "", to = "", sel = new Set(), journal = "") {
+  const q = "?place=" + encodeURIComponent(a.place) + "&bundle=" + encodeURIComponent(a.bundle) + (from ? "&from=" + encodeURIComponent(from) : "") + (to ? "&to=" + encodeURIComponent(to) : "");
+  let j;
+  try { j = await api("/fullbackup/trophies" + q); } catch (e) { toast(e.message); return; }
+  const opts = (list, cur) => list.map((p) => `<option value="${esc(p.uid)}" ${p.uid === cur ? "selected" : ""}>${esc(p.name)}${p.sets != null ? " · " + esc(T("%d liste(s)", p.sets)) : ""}</option>`).join("");
+  const what = { missing: T("absente ici : à remettre"), ahead: T("plus avancée dans l'archive"), same: T("identique"), keep: T("plus avancée ici : jamais touchée"), bad: T("abîmée dans l'archive : écartée") };
+  const sets = j.sets || [], can = sets.filter((s) => s.state === "missing" || s.state === "ahead");
+  const rows = sets.map((s) => `<label class="card"><input type="checkbox" data-trset="${esc(s.id)}" ${s.state === "missing" || s.state === "ahead" ? "" : "disabled"} ${sel.has(s.id) ? "checked" : ""}> <b>${esc(s.id)}</b> · ${esc(what[s.state] || s.state)}${s.earned_archive >= 0 ? " · " + esc(T("%d trophée(s) dans l'archive", s.earned_archive)) : ""}${s.earned_here >= 0 ? " · " + esc(T("%d ici", s.earned_here)) : ""}</label>`).join("");
+  const html = `<p>${T("Profil d'origine")} <select id="tro-from">${opts(j.from_profiles || [], j.from)}</select> → ${T("Vers quel profil ?")} <select id="tro-to">${opts(j.to_profiles || [], j.to)}</select></p>
+    ${j.console_ready ? "" : `<p class="warn">${esc(T("La console n'a pas encore créé ses dossiers de trophées : lancez une fois un jeu qui a des trophées, puis revenez ici"))}</p>`}
+    ${j.same_console ? "" : `<p class="hint">${esc(j.same_account ? T("Autre PS5, même compte : ses trophées peuvent venir ici") : T("Autre PS5 et autre compte : rien ne sera remis sur ce profil"))}</p>`}
+    ${j.has_conf ? "" : `<p class="hint">${esc(T("Sauvegarde d'avant le 26/11 : sans les définitions, la console devra les retrouver en lançant chaque jeu"))}</p>`}
+    ${rows || `<p class="hint">${esc(T("Aucun trophée de ce profil dans l'archive"))}</p>`}
+    ${journal ? `<p><button class="secondary" id="tro-undo">${T("Revenir à avant (dernière remise)")}</button></p>` : ""}`;
+  const shown = ask(T("Trophées · %d liste(s) à remettre", can.length), html, j.console_ready && j.to ? T("Remettre la sélection…") : T("Fermer"), T("Fermer"));
+  const closeAsk = () => { const m = [...document.querySelectorAll(".modal")].pop(); if (m && m.cancel) m.cancel(); };
+  const reload = () => { const f = $("#tro-from").value, t = $("#tro-to").value; closeAsk(); frTrophies(a, f, t, new Set(), journal); };
+  $("#tro-from").onchange = reload;
+  $("#tro-to").onchange = reload;
+  document.querySelectorAll("[data-trset]").forEach((c) => (c.onchange = () => { if (c.checked) sel.add(c.dataset.trset); else sel.delete(c.dataset.trset); }));
+  if ($("#tro-undo")) $("#tro-undo").onclick = async () => {
+    closeAsk();
+    if (!await holdAsk(T("Revenir à avant la dernière remise de trophées ?"), esc(T("Les fichiers ajoutés sont retirés, les fichiers remplacés remis à l'identique.")), T("Maintenir 5 s pour confirmer"))) return;
+    try { await post("/fullbackup/trophies/undo", { journal }); toast(T("Revenu à avant : redémarrez la PS5")); frTrophies(a, j.from, j.to); } catch (e) { toast(e.message); }
+  };
+  if (!await shown || !j.console_ready || !j.to) return;
+  if (!sel.size) { toast(T("Rien à remettre pour cette liste")); return; }
+  if (!await holdAsk(T("Remettre %d liste(s) de trophées ?", sel.size), esc(T("L'état actuel est copié avant. Chaque fichier est relu ; au moindre écart, tout revient comme avant. Redémarrez ensuite la PS5 et regardez le jeu.")), T("Maintenir 5 s pour confirmer"))) return;
+  try {
+    const r = await post("/fullbackup/trophies/restore", { place: a.place, bundle: a.bundle, from: j.from, to: j.to, sets: [...sel] });
+    const res = r.sets || [], bad = res.filter((x) => x.result === "failed").length;
+    toast(bad ? T("Une relecture a échoué : tout est revenu comme avant") : T("%d liste(s) remise(s) : redémarrez la PS5 puis regardez le jeu", res.filter((x) => x.result === "restored").length));
+    frTrophies(a, j.from, j.to, new Set(), r.journal || "");
+  } catch (e) { toast(e.message); }
+}
+// « À faire vous-même » (comme la télé) : chaque étape dit quoi faire ; Vérifier relit l'état sur la console qui restaure.
+async function frTodo(a) {
+  const tr = state.tr, on = tr.frOn ? "&on=" + encodeURIComponent(tr.frOn) : "";
+  let j;
+  try { j = await api("/fullbackup/todo?place=" + encodeURIComponent(a.place) + "&bundle=" + encodeURIComponent(a.bundle) + on); } catch (e) { toast(e.message); return; }
+  const steps = j.steps || [], counted = steps.filter((s) => s.state !== "info");
+  const who = tr.frOn ? ((state.linkPeers || []).find((p) => p.instance === tr.frOn) || {}).name || tr.frOn : T("cette PS5");
+  const rows = steps.map((s, i) => {
+    let name, detail, extra = "";
+    if (s.id === "boot") {
+      name = T("Chaîne de démarrage");
+      detail = s.state === "done" ? T("en place sur cette console") : !s.data_here ? T("pas encore remise : restaurez « Réglages et démarrage »") : T("sur la clé USB : %s · à copier", (s.usb_names || []).join(", "));
+      if (s.usb_files && !s.usb_here) extra = (s.usbs || []).length ? `<select data-tdusb>${s.usbs.map((u) => `<option value="${esc(u.id)}">${esc(u.label)}${u.has_chain ? " · " + T("déjà en place") : ""}</option>`).join("")}</select> <button class="primary" data-tdcopy>${T("Copier sur la clé USB")}</button>`
+        : `<span class="hint">${T("Branchez une clé USB sur la console qui restaure, puis réessayez")}</span>`;
+    } else if (s.id === "activation") { name = T("Activation hors ligne"); detail = s.todo ? T("%d identifiant(s) à réactiver : étape « Comptes »", s.todo) : T("rien à refaire"); }
+    else if (s.id === "video") { name = T("Sortie vidéo et mode repos"); detail = T("pas dans la sauvegarde : à régler dans Paramètres de la PS5 (Écran et vidéo, Économie d'énergie)"); }
+    else if (s.id === "name") { name = T("Nom de la console"); detail = s.state === "done" ? T("« %s », comme dans la sauvegarde", s.expected) : s.state === "todo" ? T("ici « %s », la sauvegarde dit « %s » : Paramètres › Système › Logiciel système › Informations sur la console", s.here, s.expected) : T("pas de nom dans cette sauvegarde"); }  // B5
+    else if (s.id === "apps") { name = T("Applis et leurs données"); detail = s.state === "done" ? T("fiches de récupération complètes") : s.state === "todo" ? T("à revoir : %s (≡ Fiches de récupération)", (s.missing || []).join(", ")) : T("fiches pas encore lues : Vérifier"); }
+    else if (s.id === "saves") { name = T("Parties"); detail = s.state === "done" ? T("déjà sur cette console") : s.state === "todo" ? T("à remettre : étape « Sauvegardes de jeux »") : T("rien à remettre de cette sauvegarde"); }
+    else if (s.id === "captures") {  // B7
+      name = T("Captures et vidéos");
+      detail = s.state === "done" ? T("déjà dans la galerie") : s.state === "todo" ? T("%d fichier(s) à remettre", s.restore || 0) : T("pas de captures dans cette sauvegarde");
+      if (s.state === "todo") extra = `<button class="primary" data-tdcap="${s.restore || 0}">${T("Remettre seulement les captures")}</button>`;
+    }
+    else if (s.id === "connections") { name = T("Connexions (NAS, Switch, nuages)"); detail = s.state === "done" ? T("%d connexion(s) revenue(s) avec le coffre", s.count) : !s.vault ? T("coffre absent : remettez les réglages de Backup Center de cette sauvegarde") : T("aucune connexion enregistrée ici"); }
+    else if (s.id === "devices") { name = T("Appareils de jeu à distance"); detail = T("Switch et Mac : refaites l'association dans PS5 Center › Switch › Configurer pour jouer à distance"); }
+    else if (s.id === "sony") { name = T("Sauvegarde Sony sur clé USB"); detail = s.state === "done" ? T("faite il y a moins de 3 mois") : T("conseil : Commencer › Sauvegarde Sony sur clé USB"); }
+    else if (s.id === "nanodns") { name = "NanoDNS"; detail = s.resolves ? T("répond : un vrai nom a été résolu") : s.in_archive ? T("ne répond pas : relancez-le avec la chaîne de démarrage, puis Vérifier") : T("pas utilisé dans cette sauvegarde"); }
+    else { name = T("Lecture à distance"); detail = s.listening ? T("activée ; réassociez chaque appareil depuis lui (code à 8 chiffres)") : T("pas activée : Paramètres › Système › Lecture à distance, puis Vérifier"); }
+    const tag = s.state === "done" ? `<span class="tag ok">${T("vérifié")}</span>` : s.state === "todo" ? `<span class="tag warn">${T("à faire")}</span>` : `<span class="tag muted">${T("consignes")}</span>`;
+    return `<div class="card">${tag} <b>${i + 1} · ${esc(name)}</b><div class="hint">${esc(detail)}</div>${extra}</div>`;
+  }).join("");
+  const shown = ask(T("À faire vous-même · %s (%d / %d)", who, counted.filter((s) => s.state === "done").length, counted.length), rows, T("Vérifier"), T("Fermer"));
+  const btn = document.querySelector("[data-tdcopy]");
+  if (btn) btn.onclick = async () => {
+    const sel = document.querySelector("[data-tdusb]"), label = sel.options[sel.selectedIndex].text;
+    if (!await holdAsk(T("Copier la chaîne de démarrage sur %s ?", label), esc(T("Les fichiers de la clé de l'archive y sont copiés et vérifiés. Ce qui y est déjà est renommé (mis de côté), jamais effacé.")), T("Maintenir 5 s pour confirmer"))) return;
+    try {
+      const r = await post("/fullbackup/todo/usb", { place: a.place, bundle: a.bundle, usb: sel.value, ...(tr.frOn ? { on: tr.frOn } : {}) });
+      toast(T("%d fichier(s) copié(s) sur %s", r.copied || 0, label) + (r.failed ? " · " + T("%d en échec", r.failed) : "") + ((r.set_aside || []).length ? " · " + T("l'ancien contenu est mis de côté") : ""));
+    } catch (e) { toast(e.message); }
+  };
+  const cap = document.querySelector("[data-tdcap]");
+  if (cap) cap.onclick = async () => {  // B7 : la galerie seule
+    if (!await holdAsk(T("Remettre %d capture(s) et vidéo(s) dans la galerie ?", +cap.dataset.tdcap), esc(T("Seules les captures et vidéos de cette sauvegarde reviennent ; rien d'autre n'est touché. Ce qui est déjà dans la galerie est gardé.")), T("Maintenir 5 s pour confirmer"))) return;
+    try { await post("/tasks", { type: "full_restore", place: a.place, bundle: a.bundle, categories: ["captures"], profiles: {}, force_newer: [], ...(tr.frOn ? { on: tr.frOn } : {}) }); toast(T("Remise des captures lancée : suivez-la dans Tâches")); } catch (e) { toast(e.message); }
+  };
+  if (await shown) frTodo(a);  // Vérifier : relire
+}
+function frShow(place, bundle) {
+  const tr = state.tr;
+  tr.frArchives = null; tr.frPick = { place, bundle }; tr.frReport = null; tr.frPlan = null; tr.frOff = new Set(); tr.frMap = null; tr.frForce = new Set(); tr.frOn = "";
+  tr.screen = "full"; tr.fullMode = 1;
+  const q = "?place=" + encodeURIComponent(place) + "&bundle=" + encodeURIComponent(bundle);
+  api("/fullbackup/report" + q).then((j) => { tr.frReport = j; }).catch((e) => { tr.frReport = { error: e.message }; }).finally(() => { if (state.tab === "transfers") trFull(); });
+  api("/fullbackup/restore-plan" + q).then((j) => { tr.frPlan = j; }).catch((e) => { tr.frPlan = { error: e.message }; }).finally(() => { if (state.tab === "transfers") trFull(); });
+  setTab("transfers");
+}
+function frCheckWarn(c) { return !!c && ((c.state === "done" && (c.missing || 0) + (c.bad || 0) > 0) || c.state === "failed"); }
+function frCheckText(c) {
+  if (!c || !c.state) return "";
+  if (c.state === "running") return " · " + T("Vérification en cours : %s", (c.bytes_total ? Math.floor(100 * (c.bytes_done || 0) / c.bytes_total) : 0) + " %");
+  if (c.state === "done") { const n = (c.missing || 0) + (c.bad || 0); return " · " + (n ? T("Relue : %s fichier(s) manquant(s) ou abîmé(s)", String(n)) : T("Relue : tout est intact")); }
+  if (c.state === "stopped") return " · " + T("Vérification arrêtée");
+  return " · " + T("Vérification impossible : %s", c.error || "");
+}
+function trFullRestore(modes) {
+  const tr = state.tr;
+  tr.frOff = tr.frOff || new Set();
+  if (!tr.frArchives && !tr.frLoading) {
+    tr.frLoading = true;
+    api("/fullbackup/archives").then((j) => { tr.frArchives = j.archives || []; }).catch(() => { tr.frArchives = []; })
+      .finally(() => { tr.frLoading = false; if (state.tab === "transfers" && tr.screen === "full") trFull(); });
+  }
+  const devs = trDevices(), placeName = (id) => (devs.find((d) => d.id === id) || { name: id }).name;
+  const head = `<div class="eyebrow tr-crumb"><button class="link" id="tr-back">‹ ${T("Retour")}</button> ${tr.fromBackups ? T("SAUVEGARDES") : T("TRANSFERTS")} · ${T("SAUVEGARDE COMPLÈTE")}</div>
+    <h1>${T("Tout ce qui est à vous sur cette PS5")}</h1>
+    <div class="filters"><div class="pills">${modes.map((m, i) => `<button data-mode="${i}" class="${tr.fullMode === i ? "active" : ""}">${m}</button>`).join("")}</div></div>`;
+  const bind = () => { $("#tr-back").onclick = () => trBack(); $$("[data-mode]").forEach((b) => b.onclick = () => { tr.fullMode = +b.dataset.mode; trFull(); }); };
+  const a = tr.frPick && ((tr.frArchives || []).find((x) => x.place === tr.frPick.place && x.bundle === tr.frPick.bundle)
+    || (tr.frReport && !tr.frReport.error ? { ...tr.frPick, created_unix: tr.frReport.created_unix, console: tr.frReport.console } : null));
+  if (!a) {
+    const list = tr.frArchives || [];
+    $("#view").innerHTML = head + `<p class="sub">${T("Quelle sauvegarde complète ? Trouvées sur l'interne, vos disques, vos NAS et vos nuages.")}</p>
+      ${!tr.frArchives ? loading(T("Recherche des sauvegardes complètes…")) : !list.length ? `<p class="hint">${T("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder ».")}</p>`
+        : list.map((x, i) => `<button class="card row-card" data-arc="${i}"><span class="grow"><b>${esc((x.console && x.console.name) || "PS5")} · ${mgDate(x.created_unix)}</b>
+          <span class="hint ${frCheckWarn(x.check) ? "warn" : ""}">${esc(placeName(x.place))} · ${size(x.bytes || 0)}${esc(frCheckText(x.check))} · <span class="link" data-fv="${i}">${x.check && x.check.state === "running" ? T("Arrêter la vérification") : T("Vérifier l'archive")}</span></span></span>${x.state === "partial" ? `<span class="tag warn">${T("partielle")}</span>` : x.state === "legacy" ? `<span class="tag warn">${T("ancienne version : lue en partie")}</span>` : `<span class="tag ok">${T("complète")}</span>`}</button>`).join("")}`;
+    bind();
+    $$("[data-fv]").forEach((b) => b.onclick = async (ev) => {  // relire chaque fichier de l'archive, ou arrêter
+      ev.preventDefault(); ev.stopPropagation();
+      const x = list[+b.dataset.fv], running = x.check && x.check.state === "running";
+      try { await post("/fullbackup/verify", { place: x.place, bundle: x.bundle, cancel: running }); toast(running ? T("Vérification arrêtée") : T("Vérification lancée : chaque fichier est relu")); }
+      catch (e) { toast(e.message); }
+      tr.frArchives = null; trFull();
+    });
+    if (list.some((x) => x.check && x.check.state === "running") && !tr.frPoll)  // une relecture en cours : la liste se relit toutes les 2 s
+      tr.frPoll = setTimeout(() => { tr.frPoll = null; if (state.tab === "transfers" && tr.screen === "full" && tr.fullMode === 1 && !tr.frPick) { tr.frArchives = null; trFull(); } }, 2000);
+    $$("[data-arc]").forEach((b) => b.onclick = () => {
+      const x = list[+b.dataset.arc];
+      tr.frPick = { place: x.place, bundle: x.bundle }; tr.frReport = null; tr.frOff = new Set(); tr.frForce = new Set(); tr.frOn = "";
+      const q = "?place=" + encodeURIComponent(x.place) + "&bundle=" + encodeURIComponent(x.bundle);
+      api("/fullbackup/report" + q).then((j) => { tr.frReport = j; }).catch((e) => { tr.frReport = { error: e.message }; }).finally(() => trFull());
+      frLoadPlan();
+      if (!state.linkPeers) mgLoadPeers().then(() => { if (state.tab === "transfers" && tr.screen === "full") trFull(); });
+      trFull();
+    });
+    return;
+  }
+  const rep = tr.frReport || {}, plan = tr.frPlan, lost = rep.lost_games || [];
+  const manual = (rep.manual || []).map((m) => m === "boot" ? T("la chaîne de démarrage") : m === "accounts" ? T("les comptes") : T("les réglages de démarrage")).join(", ");
+  const steps = (plan && plan.steps) || [];
+  const rows = steps.map((st, i) => {
+    const man = st.state === "manual", on = !man && !tr.frOff.has(st.id);
+    const todo = ((plan && plan.activations) || []).filter((x) => !x.same).length;
+    const sub = man ? (st.id === "system" ? (st.licenses_add ? T("%d licence(s) à ajouter · bases et registre : à la main", st.licenses_add) : T("licences déjà là · bases et registre : à la main")) : st.id === "accounts" && todo ? T("%d identifiant(s) à réactiver", todo) : T("à faire vous-même : « Détails » pour être guidé"))
+      : st.id === "games" && st.games_found !== undefined ? T("%d déjà là · %d retrouvé(s) sur leurs disques · %d introuvable(s)", st.games_here || 0, st.games_found || 0, st.games_missing || 0)
+        + (st.games_reinstall ? " · " + T("%d à réinstaller (Store, disque)", st.games_reinstall) : "")
+      : T("%d déjà là (même taille, même date) · %d à remettre", st.same || 0, st.restore || 0) + (st.id === "saves" && st.to_check ? " · " + T("%d partie(s) à voir", st.to_check) : "") + (st.newer_here ? " · " + (tr.frForce && tr.frForce.has(st.id) ? T("%d plus récent(s) ici, remplacé(s)", st.newer_here) : T("%d plus récent(s) ici, gardé(s)", st.newer_here)) : "")
+        + (st.backup_center && st.backup_center.plans ? " · " + T("Backup Center : %d plan(s) à ajouter", st.backup_center.plans) : "")
+        + (st.backup_center && (st.backup_center.reconnect || []).length ? " · " + T("à reconnecter : %s", st.backup_center.reconnect.join(", ")) : "")
+        + (st.by_hand ? " · " + T("%d sur clé USB : à remettre à la main", st.by_hand) : "");
+    const tag = man ? `<span class="tag muted">${T("à la main")}</span>` : st.restore ? `<span class="tag info">${size(st.bytes || 0)}</span>` : `<span class="tag ok">${T("déjà là")}</span>`;
+    return `<label class="toggle-card ${on ? "on" : ""}"><button class="link" data-frdet="${esc(st.id)}" style="order:9">${T("Détails")}</button><input type="checkbox" data-fr="${esc(st.id)}" ${on ? "checked" : ""} ${man ? "disabled" : ""}><span class="grow"><b>${i + 1} · ${esc(FR_STEPS[st.id] || st.id)}</b>
+      <span class="hint">${esc(sub)}</span></span>${tag}</label>`;
+  }).join("");
+  const picked = steps.filter((st) => st.state !== "manual" && !tr.frOff.has(st.id) && st.restore);
+  const profs = (plan && plan.profiles) || [], locals = (plan && plan.local_profiles) || [];
+  if (plan && !tr.frMap) {  // association par défaut : même console = même profil ; autre = même nom
+    tr.frMap = {};
+    for (const p of profs) tr.frMap[p.uid] = p.suggest || "";  // même numéro ici, sinon un seul profil du même nom ; plusieurs : à choisir
+  }
+  const acts = ((plan && plan.activations) || []).filter((x) => !x.same);
+  const actHtml = acts.length ? `<div class="card"><b>${T("Identifiants de compte")}</b>${acts.map((x, i) => `<div class="row-line"><span class="grow">${esc(x.name)}${x.ambiguous ? " · " + T("plusieurs profils de ce nom : renommez-en un") : x.user_id ? "" : " · " + T("aucun profil de ce nom ici")}</span>
+    <button class="secondary" data-fact="${i}" ${x.user_id ? "" : "disabled"}>${T("Réactiver l'identifiant de « %s »", x.name)}</button></div>`).join("")}</div>` : "";
+  const profHtml = profs.length ? `<div class="card"><b>${T("Associer les profils")}</b>${profs.map((p) => `<div class="row-line"><span class="grow">${T("Parties de « %s » vers…", p.name)}${p.ambiguous ? ` <span class="warn">${T("plusieurs profils de ce nom ici : choisissez")}</span>` : ""}</span>
+    <select data-fmap="${esc(p.uid)}">${locals.map((l) => `<option value="${esc(l.uid)}" ${tr.frMap[p.uid] === l.uid ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
+    <option value="" ${!tr.frMap[p.uid] ? "selected" : ""}>${T("Ne pas remettre ses parties")}</option></select></div>`).join("")}</div>` : "";
+  const peers = (state.linkPeers || []).filter((p) => p.paired), onName = (peers.find((p) => p.instance === tr.frOn) || {}).name || tr.frOn;
+  const whereHtml = peers.length ? `<div class="filters"><span class="hint">${T("Où la remettre ?")}</span> <div class="pills"><button data-fon="" class="${!tr.frOn ? "active" : ""}">${T("Sur cette PS5")}</button>${peers.map((p) => {
+    const cap = (p.caps || []).includes("full_restore"), nm = p.name || p.instance;
+    return `<button data-fon="${esc(p.instance)}" data-fok="${p.online && cap ? 1 : 0}" data-fnm="${esc(nm)}" data-fwhy="${!p.online ? "off" : cap ? "" : "old"}" class="${tr.frOn === p.instance ? "active" : ""}">${esc(T("Sur %s", nm))} · ${!p.online ? T("injoignable") : !cap ? T("à mettre à jour d'abord") : T("c'est elle qui restaure")}</button>`;
+  }).join("")}</div></div>` : "";
+  const pt = (tr.frOn && tr.frPeer && tr.frPeer.tasks) || [];
+  let peerLine = "";
+  if (tr.frOn && pt.length) {
+    const done = pt.filter((t) => t.state === "done").length, failed = pt.filter((t) => t.state === "failed" || t.state === "cancelled").length;
+    const cur = pt.find((t) => t.state === "running"), pg = cur && cur.progress || {};
+    peerLine = T("%s restaure : %d / %d terminée(s)", onName, done, pt.length) + (failed ? " · " + T("%d en échec ou annulée(s)", failed) : "")
+      + (cur ? " · " + cur.title + (pg.bytes_total ? " · " + Math.floor(100 * (pg.bytes_done || 0) / pg.bytes_total) + " %" : "") : "");
+  } else if (tr.frOn && tr.frPeer && tr.frPeer.error) peerLine = T("%s ne répond pas : %s", onName, tr.frPeer.error);
+  frPollPeer();
+  const frSkip = (rep.skipped || []).map((id) => T((rep.categories && rep.categories[id] && rep.categories[id].label) || id));  // archive partielle : jamais « Tout revient »
+  const frPart = frSkip.length ? T("Seulement ce qui a été choisi. Pas dans cette archive : %s.", frSkip.join(", ")) : "";
+  $("#view").innerHTML = head + `<p class="sub"><button class="link" id="fr-back">‹ ${T("Autre sauvegarde")}</button> ${esc((a.console && a.console.name) || "PS5")} · ${mgDate(a.created_unix)} · ${esc(placeName(a.place))}</p>${whereHtml}
+    <div class="full-grid">
+      <div class="card" style="border-color:var(--ok)"><b class="ok">${T("Si votre SSD est intact")}</b><div class="hint">${tr.frReport && frPart ? esc(frPart) : tr.frReport ? T("Tout revient. Les jeux sont déjà sur leurs disques : il suffit de les réinscrire.") : T("Lecture du bilan…")}</div></div>
+      <div class="card" style="border-color:var(--warn)"><b class="warn">${T("Si votre SSD est perdu")}</b><div class="hint">${esc((frPart ? frPart : lost.length ? T("Tout revient sauf %d jeu(x) resté(s) seulement sur l'interne.", lost.length) : T("Tout revient.")) + " " + T("À refaire à la main : %s.", manual) + (rep.vault === true ? " " + T("Coffre joint : connexions à reprendre avec son mot de passe.") + " " + T("Ouvrez-le à la télé : Paramètres › Coffre › Reprendre mes réglages.") : rep.vault === false ? " " + T("Pas de coffre : connexions à refaire.") : "") + ((rep.left_out || []).length ? " " + T("%d identifiant(s) à ressaisir (jamais copiés)", rep.left_out.length) : "") + ((rep.changed || []).length ? " " + T("%d fichier(s) changé(s) pendant la copie, pas dans l'archive", rep.changed.length) : "") + ((rep.unreadable || []).length ? " " + T("%d fichier(s) illisible(s) sur la console, pas dans l'archive", rep.unreadable.length) : ""))}</div>${lost.length ? `<button class="secondary" id="fr-copy" style="margin-top:8px">${T("Copier ces jeux…")}</button>` : ""}</div>
+    </div>
+    ${fullCardsHtml(rep)}
+    ${!plan ? loading(T("Comparaison avec la console, sans rien toucher…")) : plan.error ? `<p class="hint bad">${esc(plan.error)}</p>` : `<div class="full-grid">${rows}</div>${profHtml}${actHtml}`}
+    <div class="summary"><div class="grow"><b>${esc(tr.frOn ? T("Sur %s : c'est elle qui lit l'archive et restaure ; son état actuel est mis de côté chez elle.", onName) : plan && plan.same_console === false ? T("Venant d'une autre PS5 : les parties vont sur les profils associés ; les jeux se réinstallent.") : T("Sur cette PS5. Avant d'écrire, l'état actuel est mis de côté sur la console."))}</b>
+      <div class="hint ${peerLine && tr.frPeer && (tr.frPeer.error || pt.some((t) => t.state === "failed" || t.state === "cancelled")) ? "warn" : ""}">${esc(peerLine || T("Jamais pendant une partie. Un fichier plus récent ici est gardé."))}</div></div>
+      ${tr.frPeer && tr.frPeer.active ? `<button class="secondary" id="fr-stop">${T("Arrêter chez elle")}</button>` : ""}
+      ${plan && !plan.error ? `<button class="secondary" id="fr-todo">${T("À faire vous-même")}</button>` : ""}
+      ${plan && !plan.error ? `<button class="secondary" id="fr-tro">${T("Trophées (remise guidée)")}</button>` : ""}
+      <button class="primary" id="fr-go" ${picked.length ? "" : "disabled"}>${T("Restaurer")}</button></div>`;
+  $$("[data-fon]").forEach((b) => b.onclick = () => {
+    if (b.dataset.fon && b.dataset.fok !== "1") { toast(b.dataset.fwhy === "off" ? T("%s ne répond pas : allumez-la, puis réessayez", b.dataset.fnm) : T("Mettez %s à jour pour qu'elle puisse restaurer", b.dataset.fnm)); return; }
+    tr.frOn = b.dataset.fon; frLoadPlan(); trFull();
+  });
+  if ($("#fr-stop")) $("#fr-stop").onclick = async () => {
+    if (!await ask(T("Arrêter la restauration sur %s ?", onName), `<p class="hint">${esc(T("Ce qui est déjà remis reste remis ; le reste n'est pas touché."))}</p>`, T("Arrêter chez elle"))) return;
+    try { await post("/fullbackup/peer-restore", { cancel: true }); toast(T("Arrêtée chez elle")); tr.frPeerLive = true; frPollPeer(); } catch (e) { toast(e.message); }
+  };
+  bind();
+  $("#fr-back").onclick = () => { tr.frPick = null; tr.frArchives = null; trFull(); };
+  if ($("#fr-copy")) $("#fr-copy").onclick = async () => {
+    if (!await ask(T("Copier %d jeu(x) restés seulement sur l'interne ?", lost.length), `<p class="hint">${esc(T("Une copie vérifiée de chaque jeu, à côté de la sauvegarde complète. L'original reste sur la console."))}</p>
+      <ul class="hint">${lost.map((g) => `<li>${esc(g.title)}</li>`).join("")}</ul>`, T("Copier"))) return;
+    try { for (const g of lost.filter((x) => x.key)) await post("/tasks", { type: "backup", item: g.key, parts: ["app"], place: a.place }); toast(T("Copies lancées : suivez-les dans Tâches")); refresh(true); }
+    catch (e) { toast(e.message); }
+  };
+  $$("[data-frdet]").forEach((b) => b.onclick = (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    const st = steps.find((x) => x.id === b.dataset.frdet);
+    if (st && st.state === "manual" && st.id === "system") frSystem(a, st); else if (st && st.state === "manual") frTodo(a); else fullDetails(b.dataset.frdet, a);
+  });
+  if ($("#fr-todo")) $("#fr-todo").onclick = () => frTodo(a);
+  if ($("#fr-tro")) $("#fr-tro").onclick = () => frTrophies(a);
+  $$("[data-fmap]").forEach((c) => c.onchange = () => { tr.frMap[c.dataset.fmap] = c.value; });
+  $$("[data-fact]").forEach((b) => b.onclick = async () => {
+    const x = acts[+b.dataset.fact];
+    if (!(await holdAsk(T("Réactiver l'identifiant de « %s » ?", x.name), T("L'identifiant que ce profil avait dans la sauvegarde est réécrit (comme OffAct). L'état d'avant est gardé sur la console. Les parties faites depuis sous l'identifiant actuel deviendront étrangères. Redémarrez la PS5 ensuite."), T("Maintenir 5 s pour confirmer")))) return;
+    try { await post("/fullbackup/activate", { place: a.place, bundle: a.bundle, name: x.name, confirm: true, ...(tr.frOn ? { on: tr.frOn } : {}) }); toast(T("Identifiant réactivé : redémarrez la PS5 pour finaliser")); }
+    catch (e) { toast(e.message); }
+  });
+  $$("[data-fr]").forEach((c) => c.onchange = () => { if (c.checked) tr.frOff.delete(c.dataset.fr); else tr.frOff.add(c.dataset.fr); trFull(); });
+  $("#fr-go").onclick = async () => {
+    if (!picked.length) { toast(T("Rien à remettre : tout est déjà là.")); return; }
+    if (tr.frOn) {  // chez elle : suivie ici, sur cet écran
+      if (!await ask(T("Restaurer la sauvegarde complète du %s sur %s ?", mgDate(a.created_unix), onName), `<p class="hint">${esc(T("C'est elle qui lit l'archive et restaure. Son état actuel est d'abord mis de côté chez elle. Un fichier plus récent chez elle est gardé."))}</p>`, T("Restaurer"))) return;
+      try {
+        await post("/tasks", { type: "full_restore", on: tr.frOn, place: a.place, bundle: a.bundle, categories: picked.map((st) => st.id), profiles: tr.frMap || {}, force_newer: [...(tr.frForce || [])] });
+        toast(T("Restauration lancée sur %s : suivie ici", onName)); tr.frPeerLive = true; frPollPeer();
+      } catch (e) { toast(e.message); }
+      return;
+    }
+    if (!await ask(T("Restaurer la sauvegarde complète du %s ?", mgDate(a.created_unix)), `<p class="hint">${esc(T("L'état actuel de ce qui sera remplacé est d'abord mis de côté sur la console. Un fichier plus récent ici est gardé."))}</p>`, T("Restaurer"))) return;
+    try {
+      await post("/tasks", { type: "full_restore", place: a.place, bundle: a.bundle, categories: picked.map((st) => st.id), profiles: tr.frMap || {}, force_newer: [...(tr.frForce || [])] });
+      toast(T("Restauration lancée : suivez-la dans Tâches")); refresh(true); trBack("progress");
     } catch (e) { toast(e.message); }
   };
 }
@@ -5412,6 +6530,7 @@ function trFull() {
 if (!linkPage()) refresh(true);
 document.getElementById("support-btn").onclick = () => { state.settingsSection = "support"; setTab("settings"); };
 setTimeout(() => { if (state.token) whatsNew(); }, 1500);
+setTimeout(() => { if (state.token) firstMaybe(); }, 1500);  // 2/12 : l'écran de départ (première installation seulement)
 setTimeout(autoCheckUpdates, 2000);  // ouverture de la page
 // Ouverte depuis le code QR de la télé (« …/#cloud ») : directement l'ajout d'un stockage dans le nuage, dès que
 // l'appareil est associé (un téléphone qui scanne pour la première fois saisit d'abord le code).
@@ -5428,6 +6547,16 @@ if (location.hash.startsWith("#torrent=")) {
     await loadTorrents();
     const t = ((state.torrents || {}).torrents || []).find((x) => x.id === tid) || { id: tid, name: "lien" };
     if (await ask(T("Télécharger le .torrent"), `<p>${esc(t.name)}.torrent</p>`, T("Enregistrer"))) downloadTorrentFile(t);
+  }, 1000);
+}
+if (location.hash === "#devices") {  // depuis PS5 Center (Switch) : l'onglet Appareils, une fois connecté
+  let tries = 0;
+  const wait = setInterval(() => {
+    if (++tries > 600) { clearInterval(wait); return; }
+    if (!state.token || !state.remotes) return;
+    clearInterval(wait);
+    history.replaceState(null, "", location.pathname);
+    setTab("devices");
   }, 1000);
 }
 if (location.hash === "#cloud" || location.hash === "#share" || location.hash === "#magnet") {

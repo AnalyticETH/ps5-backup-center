@@ -1,4 +1,4 @@
-// Restauration d'une sauvegarde PS5 depuis un backup, sur un compte de la console, avec le cœur de
+// Restauration d'une sauvegarde PS5 ou PS4 (image + clé scellée <dossier>.bin) depuis un backup, sur un compte de la console, avec le cœur de
 // Garlic SaveMgr compilé dans le moteur (saves/garlic_core.h : aucun processus ni port externe),
 // selon la procédure validée le 4 novembre (007 First Light) :
 //   - refus si le compte cible n'a pas d'identifiant (le jeu verrait une sauvegarde corrompue) ;

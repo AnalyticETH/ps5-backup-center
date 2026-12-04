@@ -1,4 +1,5 @@
 #include "core/zip.hpp"
+#include "core/util.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -85,10 +86,10 @@ bool read(const std::string& path, const Entry& en, std::string& out, std::strin
     if (!f) { err = "archive illisible"; return false; }
     unsigned char lh[30];
     std::fseek(f, static_cast<long>(en.header), SEEK_SET);
-    if (std::fread(lh, 1, 30, f) != 30 || u32(lh) != 0x04034b50) { std::fclose(f); err = "entrée abîmée : " + en.name; return false; }
+    if (std::fread(lh, 1, 30, f) != 30 || u32(lh) != 0x04034b50) { std::fclose(f); err = msgf("entrée abîmée : %s", en.name); return false; }
     std::fseek(f, static_cast<long>(en.header + 30 + u16(lh + 26) + u16(lh + 28)), SEEK_SET);
     std::string packed(static_cast<std::size_t>(en.packed), '\0');
-    if (std::fread(packed.data(), 1, packed.size(), f) != packed.size()) { std::fclose(f); err = "entrée tronquée : " + en.name; return false; }
+    if (std::fread(packed.data(), 1, packed.size(), f) != packed.size()) { std::fclose(f); err = msgf("entrée tronquée : %s", en.name); return false; }
     std::fclose(f);
     if (en.method == 0) out = std::move(packed);
     else if (en.method == 8) {
@@ -103,10 +104,10 @@ bool read(const std::string& path, const Entry& en, std::string& out, std::strin
         zs.avail_out = static_cast<uInt>(out.size());
         const int rc = inflate(&zs, Z_FINISH);
         inflateEnd(&zs);
-        if (rc != Z_STREAM_END || zs.total_out != en.size) { err = "décompression échouée : " + en.name; return false; }
-    } else { err = "méthode de compression non prise en charge : " + en.name; return false; }
+        if (rc != Z_STREAM_END || zs.total_out != en.size) { err = msgf("décompression échouée : %s", en.name); return false; }
+    } else { err = msgf("méthode de compression non prise en charge : %s", en.name); return false; }
     // La copie doit être exacte.
-    if (crc32(out) != en.crc) { err = "contrôle CRC faux : " + en.name; return false; }
+    if (crc32(out) != en.crc) { err = msgf("contrôle CRC faux : %s", en.name); return false; }
     return true;
 }
 

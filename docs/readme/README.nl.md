@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- Onze ingebouwde ShadowMount (ShadowMountPlus 1.7, door ons gebouwd): als de geïnstalleerde ShadowMountPlus niet draait, worden game-images en -mappen toch gekoppeld en geregistreerd — zonder ingreep in het systeem, zonder poort; de geïnstalleerde gaat voor zodra die draait (Instellingen › Games koppelen). De instellingen ervan worden nooit gewijzigd.
-- ‘Installeren…’ voor een game die ergens anders staat (NAS, cloud, andere PS5), vanuit Bestanden: kies de doel-PS5 en de schijf; gecontroleerde kopie, daarna koppelen of installeren via de console. NAS en cloud zijn bronnen, nooit doelen.
-- Web: ‘Installeren vanaf deze pc…’ (Bestanden) — een gamebestand van de pc (.pkg of image) in delen naar de gekozen PS5 en schijf verstuurd, hervat na een onderbreking, daarna gekoppeld of via de console geïnstalleerd.
-- Instellingen › Consoletools: de payloads van Payload Manager en de actieve — hier starten of stoppen (kstuff en onze engine beschermd, ShadowMountPlus netjes gestopt), en Payload Manager openen; de console hoeft niet meer opnieuw op te starten om een tool te herstarten.
-- Gamebibliotheken: een map op de NAS, in een cloud, op een USB-schijf of op de andere PS5, aangewezen via Bestanden; de niet-geïnstalleerde games verschijnen in Start en Bibliotheek („Te installeren”), klaar om te installeren op de gekozen PS5 en schijf. Op de achtergrond gelezen, daar wordt niets gewijzigd. Elk .pkg wordt herkend aan zijn header: spel, update of DLC (nooit voor het spel aangezien: eronder gezet, via de console te installeren zodra het spel geïnstalleerd is), PS4 of PS5, fake PKG of officieel pakket; Kraken wordt alleen aangeboden voor een PS5-spel als fake PKG, anders wordt de reden gegeven.
-- „Installeren…” van elders: kies het formaat (de image, het .pkg van het spel, gestart door Kraken of geïnstalleerd door de console, of de image omgezet naar .pkg en dan geïnstalleerd), met de geschatte tijd; daarna één taak met genummerde stappen (kopie, controle, conversie, installatie), elk met balk, snelheid en resterende tijd. Bij elke stap te stoppen.
-- In Downloads accepteert „+ Link toevoegen” ook een magnetlink of een .torrent-bestand: je kiest de schijf (die uit Instellingen › Netwerk eerst), volgt de voortgang (bronnen, snelheid, resterende tijd) en pauzeert, hervat of verwijdert (tv en web).
-- Downloads › Mijn links: alle links die de console gaf (BitTorrent, console-.zip, MEGA, OneDrive), met QR-code, adres en een manier om ze te stoppen. MEGA- en OneDrive-links worden daar bewaard.
-- Plannen: een save of game die al op de bestemming staat (zelfde inhoud, door welke PS5 ook gekopieerd) wordt niet opnieuw gekopieerd; het overzicht zegt „al bijgewerkt”. Er wordt niets opnieuw gelezen om dat te weten.
-- Downloads › „ORBIT EN BLACKBOX”: wat Orbit en BlackBox op de console hebben gedownload (status, schijf, grootte, bestand niet gevonden) en hun tijdelijke bestanden (bewaard archief, download bezig, rest), bij hen gelezen zonder iets te wijzigen.
-- ‘Installeren…’ in de tools van een game, .pkg-pakketten en Downloads › Orbit en BlackBox: koppelen waar hij staat (in de gamemap van zijn schijf gezet, geen kopie, gekoppeld door ShadowMount), of installeren op een andere schijf of andere PS5 (gecontroleerde kopie, origineel behouden of verwijderd).
-- ‘Installeren… › Koppelen waar hij staat’ voor een Kraken-.pkg: de game wordt bij de console aangemeld en start vanuit zijn pakket, zonder iets uit te pakken — door Kraken Mount als die geïnstalleerd is, anders door onze ingebouwde versie (het werk van Kraken Mount in onze engine, met ampr-emu-ng, pgo_stub en dlc_emu door ons gebouwd; vereist kstuff). Een game die ShadowMount al heeft of die de console heeft geïnstalleerd, blijft ongemoeid. Eerste versie, om te proberen.
-
-De productiegoedkeuring van Dropbox is in behandeling. Automatische synchronisatie tussen PS5’s en installatie op een andere console zijn eerste versies waarvoor consoletests nog lopen.
+- Back-ups: een kaart Volledige back-up (laatste archief, Back-up maken, Terugzetten, plan, archieven per console); de Prullenbak gaat naar ≡ Acties.
+- Volledige back-up: games aanvinken neemt alle games (intern, externe schijven, door de console geïnstalleerd, .pkg-pakketten), met het echte totaal.
+- Overdrachten › Volledige back-up › Herstellen: kies een volledige back-up (schijven, NAS), bekijk het verslag — ‘als je SSD intact is’ en ‘als je SSD verloren is’ — en daarna een plan dat elke categorie met de console vergelijkt zonder iets aan te raken.
+- Herstel in een veilige volgorde (instellingen, opslagbestanden, apps, games, opnamen): een nieuwer bestand op de console blijft, wat vervangen wordt gaat eerst opzij, nooit tijdens een spel. Accounts en systeem: later begeleid.
+- Volledige back-up › Herstellen: opslagbestanden worden één voor één teruggezet via de gecontroleerde import (game gesloten, veiligheidskopie, eindcontrole), op het gekozen profiel; van een andere PS5 wordt elk profiel uit de back-up gekoppeld aan een profiel hier (Options op de tv, menu's op het web), met nieuwe ondertekening.
+- Herstellen: 'Archief controleren' leest elk bestand van een volledige back-up opnieuw (vingerafdrukken van het manifest) en noemt ontbrekende of beschadigde bestanden, voordat er iets wordt hersteld.
+- Volledige back-up: de Backup Center-instellingen (plannen, emulators, synchronisatievoorkeuren, apparaten zonder wachtwoorden) staan in het archief; bij herstellen komen ontbrekende plannen terug en worden opnieuw te verbinden apparaten genoemd.
+- Volledige back-up › verslag › Zelf doen: de hervattingslijst op volgorde (consolenaam, opstarten, account-ID's, apps, opgeslagen spellen, verbindingen, Remote Play, apparaten, Sony-back-up), elke stap op de console gecontroleerd.
+- Plannen: ‘Na elke sessie’ maakt 1 min na het sluiten een back-up van de opslag van die game, naar de bestemming van het plan.
+- Sony-back-up: gekopieerd naar de interne opslag, een andere stick, een NAS, een cloud of de andere PS5, en terug op een USB-stick gezet om te herstellen.
+- Beginnen › Sony-back-up op usb-stick: begeleiding tot het Sony-scherm, nieuwe back-up herkend bij terugkomst, bevestiging, daarna een gecontroleerde kopie naar de NAS of een cloud.
+- Volledige back-up › verslag › Trofeeën: begeleid terugzetten, bron- en doelprofiel naar keuze, kopie vooraf en ongedaan maken; van een andere PS5 alleen met hetzelfde account.
+- Overdrachten: standaard eenvoudige modus (Kopiëren of Verplaatsen); ≡ Acties › Expertmodus voor Comprimeren, Synchroniseren, de volledige back-up en bestanden.
+- Lopende overdrachten wordt een beheerder: Bezig, Wachtend, Klaar, Mislukt; pauze, hervatten, ‘Naar voren’, alles pauzeren.
+- Overdrachten › .pkg-pakketten: games die de console heeft geïnstalleerd verschijnen en kunnen worden gekopieerd, verplaatst (één bevestiging) en verwijderd; ook vanaf de gamekaart (Driehoek › Verzenden naar… / Verwijderen).
+- Overdrachten: van de ene NAS naar de andere, via Bestanden (gecontroleerde kopie).
+- Prullenbak: ‘Alles terugzetten’ zet in één keer alles terug wat er op dezelfde dag in terechtkwam.
+- Naar een NAS gaan kleine bestanden via drie verbindingen tegelijk: een volledige back-up gaat sneller.
+- PS5 op afstand: de PS5 opent zelf haar poort op de router (UPnP, NAT-PMP) en zegt wat blokkeert.
+- Nieuwe apparaten: NAS via SFTP (wachtwoord of sleutel; de sleutel van de NAS wordt bij elke verbinding gecontroleerd) en via NFS (share wordt vanzelf gevonden), op tv en web.
+- Stuur een opslag of een spel naar een vriend, altijd pas na ‘Accepteren’ op zijn tv: zijn opslag wordt eerst bewaard, en de gegeven toegang dient alleen voor die zending.
+- PS4-opslagen: ze worden net als PS5-opslagen op de console teruggezet (image en sleutel van de opslag), vanuit een kopie of een volledige back-up, met dezelfde veiligheidskopie en dezelfde controle.
+- Bij de eerste installatie vier schermen: Welkom, Het belangrijkste, De zus-app, Telefoon. Nooit na een update.
+- Instellingen: 11 rubrieken met de namen en volgorde van PS5 Center; elke instelling houdt haar plek, □ (of de pillen op het web) gaat tussen de delen van een rubriek.
+- Meldingen: elke melding is als gezien te markeren of te verwijderen; de nieuwste bovenaan; ‘Alles markeren als gezien’.
+- PS5 Center, de zus-app om al je consoles te beheren: deelt de engine van Backup Center, heeft een eigen webpagina (poort 52372) en wordt vanuit Backup Center geïnstalleerd.
 
 <p align="center">
   <img src="../assets/screenshots/en-oled-home.png" alt="PS5 Backup Center — Startscherm" width="88%">
@@ -31,7 +43,7 @@ De productiegoedkeuring van Dropbox is in behandeling. Automatische synchronisat
 
 **Download, installeer en verplaats je games.** Ontvang games van een gekoppelde PS5 op je lokale netwerk. Maak back-ups, vergelijk, synchroniseer en herstel je saves tussen PS5-consoles, USB-schijven, NAS en cloudopslag via de tv of browser. Beheer PS5-apps en DLC en saves van Switch en compatibele emulators.
 
-[Nieuw 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Nieuw 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 **Je collectie. Je voortgang. Je back-ups.**
 

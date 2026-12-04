@@ -22,6 +22,7 @@
 #include "core/util.hpp"
 #include "engine.hpp"
 #include "images/identify.hpp"
+#include "scan/recognizers/title_dir.hpp"
 #include "sync_parties.hpp"
 
 namespace pbc {
@@ -166,7 +167,7 @@ bool Engine::app_config_receive(const Json& body, std::string& error) {
     // Tout est vérifié avant d'écrire quoi que ce soit.
     for (const auto& f : body["files"].items()) {
         const std::string rel = f["rel"].as_string(), data = f["data"].as_string();
-        if (!wanted(pr, rel, data.size()) || !text_ok(data)) { error = "fichier refusé (hors réglages) : " + rel; return false; }
+        if (!wanted(pr, rel, data.size()) || !text_ok(data)) { error = msgf("fichier refusé (hors réglages) : %s", rel); return false; }
     }
     const std::string safety = fs::join(fs::join(dir_, "config-safety/" + tid), iso_time(now_unix()).substr(0, 19));
     for (const auto& f : body["files"].items()) {  // copie de sécurité des fichiers remplacés
@@ -175,7 +176,7 @@ bool Engine::app_config_receive(const Json& body, std::string& error) {
         if (fs::read(fs::host(cur), old, max_file) && !fs::write_atomic(fs::host(fs::join(safety, rel)), old)) { error = "copie de sécurité impossible : rien n'a été modifié"; return false; }
     }
     for (const auto& f : body["files"].items())
-        if (!fs::write_atomic(fs::host(fs::join(folder, f["rel"].as_string())), f["data"].as_string())) { error = "écriture impossible : " + f["rel"].as_string() + " (copie de sécurité : " + safety + ")"; return false; }
+        if (!fs::write_atomic(fs::host(fs::join(folder, f["rel"].as_string())), f["data"].as_string())) { error = msgf("écriture impossible : %s (copie de sécurité : %s)", f["rel"].as_string(), safety); return false; }
     log("config: %s ← %d fichier(s) (sécurité : %s)", tid.c_str(), static_cast<int>(body["files"].size()), safety.c_str());
     return true;
 }
@@ -269,8 +270,15 @@ Json Engine::dlc_list() {
     for (const auto& t : installed.items()) {
         const std::string tid = t.as_string();
         if (tid.size() != 9 || !(tid.rfind("PPSA", 0) == 0 || tid.rfind("CUSA", 0) == 0)) continue;
-        const Json id = images::identify("/user/app/" + tid);
-        if (!id["version"].as_string().empty()) versions.set(tid, id["version"]);
+        // Interne, stockage étendu (/mnt/ext0) ou M.2 (/mnt/ext1) ; posé par un .pkg : sa fiche dans /user/appmeta (lot 81).
+        std::string v;
+        for (const char* b : {"", "/mnt/ext0", "/mnt/ext1"}) {
+            if (!v.empty()) break;
+            const std::string d = std::string(b) + "/user/app/" + tid;
+            if (fs::is_dir(fs::host(d))) v = images::identify(d)["version"].as_string();
+        }
+        if (v.empty()) v = scan::installed_version(tid);
+        if (!v.empty()) versions.set(tid, v);
     }
     // Où pourraient être rangés les paquets (étape suivante) : une clé USB sur la console ou un NAS
     Json stores = Json::array();
@@ -438,7 +446,7 @@ Json Engine::dlc_start(const Json& body, std::string& error) {
         Json b = Json::object(), out;
         b.set("peer", link_id_); b.set("direction", "here"); b.set("title_ids", body["title_ids"]);
         std::string err;
-        if (!link_->call(peer, "POST", "/api/v2/sync/dlc/start", b, out, err, 60)) { error = "autre PS5 : " + err; return Json(); }
+        if (!link_->call(peer, "POST", "/api/v2/sync/dlc/start", b, out, err, 60)) { error = msgf("autre PS5 : %s", msg_text(err)); return Json(); }
         Json r = out.is_object() ? out : Json::object();
         r.set("remote", true);
         return r;
@@ -449,7 +457,7 @@ Json Engine::dlc_start(const Json& body, std::string& error) {
     if (fg == "PPSA99008") { error = "Eden est ouvert : fermez-le d'abord (rien n'a été copié)"; return Json(); }
     Json there;
     std::string err;
-    if (!link_->call(peer, "GET", "/api/v2/dlc/list", Json(), there, err, 60) || !there.is_object()) { error = "autre PS5 injoignable : " + err; return Json(); }
+    if (!link_->call(peer, "GET", "/api/v2/dlc/list", Json(), there, err, 60) || !there.is_object()) { error = msgf("autre PS5 injoignable : %s", msg_text(err)); return Json(); }
     const Json here = dlc_list();
     const Json cmp = dlc_compare(here, there);
     struct Job { std::string tid, title, id, file, dir; std::int64_t bytes = 0; };
@@ -482,7 +490,7 @@ Json Engine::dlc_start(const Json& body, std::string& error) {
     for (const auto& j : jobs) per_dir[j.dir] += j.bytes;
     for (const auto& [d, b] : per_dir) {
         fs::Space sp;
-        if (fs::space(fs::host(d), sp) && static_cast<std::int64_t>(sp.free) < b + (1ll << 30)) { error = "pas assez de place pour " + std::string(fs::basename(d)) + " : " + std::to_string(b >> 20) + " Mo nécessaires"; return Json(); }
+        if (fs::space(fs::host(d), sp) && static_cast<std::int64_t>(sp.free) < b + (1ll << 30)) { error = msgf("pas assez de place pour %s : %d Mo nécessaires", std::string(fs::basename(d)), b >> 20); return Json(); }
     }
     if (parties_running_.exchange(true)) { error = "une mise à niveau est déjà en cours"; return Json(); }
     {

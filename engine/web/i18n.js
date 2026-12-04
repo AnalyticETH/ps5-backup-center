@@ -15,7 +15,7 @@ function T(key, ...args) {
     if (type === "%") return "%";
     const v = args[pos ? +pos - 1 : i++];
     return v === undefined ? "" : String(v);
-  });
+  }).replace(/(^|[^\d.,])1 PS5(?:'s|s)(?![A-Za-z0-9])/g, "$11 PS5");  // 4/12 : « 1 PS5s » (en), « 1 PS5's » (nl) : pas de pluriel
 }
 
 // Nom d'une langue dans la langue affichée (« russe » en français) ; vide s'il répète le nom natif.
@@ -79,6 +79,6 @@ function i18nPage(root = document) {
   document.documentElement.dir = I18N.rtl ? "rtl" : "ltr";
   i18nPage();
   const s = document.createElement("script");
-  s.src = "/app.js";
+  s.src = window.PBC_APP || "/app.js";  // /center (PS5 Center) pose window.PBC_APP avant ce fichier
   document.body.appendChild(s);
 })();

@@ -180,13 +180,16 @@ std::string Fetcher::lookup(const std::string& key, const std::string& platform,
 bool Fetcher::names_for(const std::string& system, std::vector<std::string>& out) {
     auto c = lists_.find(system);
     if (c != lists_.end()) { out = c->second; return true; }
+    // 1/12 : une liste qui échoue (ex. 404 sur Dreamcast et PSP) n'est pas redemandée avant 6 h ; avant, chaque relevé
+    // (toutes les minutes) refaisait une requête par ROM sans jaquette.
+    if (auto f = list_failed_.find(system); f != list_failed_.end() && now_unix() - f->second < 6 * 3600) return false;
     const std::string cache = fs::join(fs::join(dir_, "covers-dl/lists"), safe_name(system) + ".txt");
     fs::Entry e;
     std::string text;
     if (!(fs::stat(fs::host(cache), e) && now_unix() - e.mtime < 30 * 86400 && fs::read(fs::host(cache), text, 16u << 20))) {
         std::string html;
         const auto r = http::get_text(base_url + url_encode(system) + "/Named_Boxarts/", html, 16u << 20);
-        if (!r.error.empty()) { log("covers list failed system=%s error=%s", system.c_str(), r.error.c_str()); return false; }
+        if (!r.error.empty()) { list_failed_[system] = now_unix(); log("covers list failed system=%s error=%s", system.c_str(), r.error.c_str()); return false; }
         text.clear();
         for (std::size_t p = 0; (p = html.find("href=\"", p)) != std::string::npos;) {
             p += 6;
@@ -307,7 +310,8 @@ void Fetcher::loop() {
         {
             std::lock_guard<std::mutex> l(mu_);
             if (!path.empty()) { found_[w.key] = path; missed_.erase(w.key); }
-            else if (listed) missed_[w.key] = now_unix();  // liste injoignable : on réessaiera au prochain scan
+            else if (listed) missed_[w.key] = now_unix();
+            else missed_[w.key] = now_unix() - 6 * 86400;  // liste injoignable : on réessaiera dans un jour (pas à chaque relevé)
         }
         log("covers %s title=%s match=%s", path.empty() ? "miss" : "found", w.title.c_str(), match.c_str());
         if (!path.empty()) { ++fresh; if (on_found) on_found(); }

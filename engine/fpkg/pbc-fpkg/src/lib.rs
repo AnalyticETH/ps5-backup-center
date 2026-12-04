@@ -207,20 +207,47 @@ pub unsafe extern "C" fn pbc_fpkg_info(path: *const c_char, info: *mut c_char, i
     };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String, String> {
         use ps5upload_fpkg::{cnt, fih, PkgFile};
+        // 3.2.63 (mémoire, PS5-02) : seulement ce qu'il faut pour le nom. `cnt::read` chargeait toute la zone de
+        // métadonnées du paquet (icônes, images, jusqu'à 1 Gio permis) pour chaque .pkg listé ; ici : l'en-tête FIH,
+        // l'en-tête CNT (4 Kio), la table des entrées et le seul param.json (1 Mio au plus).
+        let be32 = |b: &[u8], o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let mut file = PkgFile::open(&path).map_err(|e| e.to_string())?;
-        let head = file.read_at(0, ps5upload_fpkg::BLOCK as usize).map_err(|e| e.to_string())?;
+        let head = file.read_at(0, fih::HEADER_LEN).map_err(|e| e.to_string())?;
         let f = fih::parse(&head).map_err(|e| e.to_string())?;
-        let c = cnt::read(&mut file, f.cnt_offset).map_err(|e| e.to_string())?;
-        let mut title = String::new();
-        if let Some(e) = c.entry(cnt::ids::PARAM_JSON) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(c.payload(e)) {
-                let lp = &v["localizedParameters"];
-                let lang = lp["defaultLanguage"].as_str().unwrap_or("en-US");
-                title = lp[lang]["titleName"].as_str().or_else(|| lp["en-US"]["titleName"].as_str()).unwrap_or("").to_string();
-            }
+        let ch = file.read_at(f.cnt_offset, 0x1000).map_err(|e| e.to_string())?;
+        if be32(&ch, 0) != 0x7F43_4E54 {
+            return Err("en-tête CNT absent".into());
         }
-        let tid = if c.content_id.len() >= 16 { c.content_id[7..16].to_string() } else { String::new() };
-        Ok(serde_json::json!({"content_id": c.content_id, "title_id": tid, "title": title}).to_string())
+        let content_id = String::from_utf8_lossy(&ch[0x40..0x64]).trim_end_matches('\0').to_string();
+        let count = be32(&ch, 0x10) as usize;
+        if count > cnt::MAX_ENTRIES {
+            return Err("table CNT trop grande".into());
+        }
+        let table_at = f.cnt_offset.checked_add(u64::from(be32(&ch, 0x18))).ok_or("table CNT hors du paquet")?;
+        let tb = file.read_at(table_at, count * 0x20).map_err(|e| e.to_string())?;
+        let mut title = String::new();
+        for i in 0..count {
+            let o = i * 0x20;
+            if be32(&tb, o) != cnt::ids::PARAM_JSON {
+                continue;
+            }
+            let (off, size) = (u64::from(be32(&tb, o + 16)), be32(&tb, o + 20) as usize);
+            if size == 0 || size > (1 << 20) {
+                break;
+            }
+            let at = f.cnt_offset.checked_add(off).ok_or("param.json hors du paquet")?;
+            if let Ok(bytes) = file.read_at(at, size) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    let lp = &v["localizedParameters"];
+                    let lang = lp["defaultLanguage"].as_str().unwrap_or("en-US");
+                    title = lp[lang]["titleName"].as_str().or_else(|| lp["en-US"]["titleName"].as_str()).unwrap_or("").to_string();
+                }
+            }
+            break;
+        }
+        // 3.2.63 : jamais un découpage qui panique (un identifiant illisible peut contenir un caractère sur plusieurs octets).
+        let tid = content_id.get(7..16).unwrap_or("").to_string();
+        Ok(serde_json::json!({"content_id": content_id, "title_id": tid, "title": title}).to_string())
     }));
     match r {
         Ok(Ok(j)) => { put(info, info_len, &j); PBC_FPKG_OK }

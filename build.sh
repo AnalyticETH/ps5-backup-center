@@ -1,5 +1,5 @@
 #!/bin/sh
-# Public macOS build for the frozen 3.2.0 sources. See BUILDING.md.
+# Public macOS build for the frozen 3.3.0 sources. See BUILDING.md.
 set -eu
 cd "$(dirname "$0")"
 : "${SDK:?set SDK}" "${LLVM:?set LLVM}" "${PS5_NATIVE_TOOL:?set PS5_NATIVE_TOOL}"

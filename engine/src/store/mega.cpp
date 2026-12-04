@@ -258,9 +258,9 @@ public:
             c.headers = {{"Content-Type", "application/json"}};
             c.timeout_s = 60;
             const http::Reply r = http::call(c, list.dump());
-            if (!r.error.empty()) { err = "MEGA injoignable : " + r.error; return Json(); }
+            if (!r.error.empty()) { err = msgf("MEGA injoignable : %s", msg_text(r.error)); return Json(); }
             Json j;
-            if (!Json::parse(r.body, j)) { err = "réponse MEGA illisible (HTTP " + std::to_string(r.status) + ")"; return Json(); }
+            if (!Json::parse(r.body, j)) { err = msgf("réponse MEGA illisible (HTTP %d)", r.status); return Json(); }
             const Json one = j.is_array() && j.size() ? j[0] : j;
             if (one.is_number() && one.as_int() < 0) {
                 const long code = static_cast<long>(one.as_int());
@@ -441,7 +441,7 @@ public:
             std::string e2;
             api(cmd, e2);
             if (e2.empty()) { Keys check; if (keys_load(check, err) && keys_share(check, handle) == sharekey) return true; if (err.empty()) err = "coffre relu sans la clé"; return false; }
-            err = "MEGA a refusé le coffre : " + e2;  // version plus récente ailleurs : on relit une fois
+            err = msgf("MEGA a refusé le coffre : %s", msg_text(e2));  // version plus récente ailleurs : on relit une fois
         }
         return false;
     }
@@ -917,7 +917,7 @@ std::unique_ptr<Reader> Mega::open_at(const std::string& path, std::uint64_t off
     c.url = offset ? url + "/" + std::to_string(offset) + "-" : url;
     c.timeout_s = 120;
     http::Reply head;
-    if (!rd->dl.begin(c, head)) { err = "lecture refusée par MEGA (HTTP " + std::to_string(head.status) + ")"; return nullptr; }
+    if (!rd->dl.begin(c, head)) { err = msgf("lecture refusée par MEGA (HTTP %d)", head.status); return nullptr; }
     return rd;
 }
 
@@ -1043,7 +1043,7 @@ public:
         c.url = offset ? url + "/" + std::to_string(offset) + "-" : url;
         c.timeout_s = 120;
         http::Reply head;
-        if (!rd->dl.begin(c, head)) { err = "lecture refusée par MEGA (HTTP " + std::to_string(head.status) + ")"; return nullptr; }
+        if (!rd->dl.begin(c, head)) { err = msgf("lecture refusée par MEGA (HTTP %d)", head.status); return nullptr; }
         return rd;
     }
     bool read_small(const std::string& path, std::string& out, std::uint64_t limit) override {
@@ -1099,9 +1099,9 @@ private:
             c.headers = {{"Content-Type", "application/json"}};
             c.timeout_s = 60;
             const http::Reply r = http::call(c, list.dump());
-            if (!r.error.empty()) { err = "MEGA injoignable : " + r.error; return Json(); }
+            if (!r.error.empty()) { err = msgf("MEGA injoignable : %s", msg_text(r.error)); return Json(); }
             Json j;
-            if (!Json::parse(r.body, j)) { err = "réponse MEGA illisible (HTTP " + std::to_string(r.status) + ")"; return Json(); }
+            if (!Json::parse(r.body, j)) { err = msgf("réponse MEGA illisible (HTTP %d)", r.status); return Json(); }
             const Json one = j.is_array() && j.size() ? j[0] : j;
             if (one.is_number() && one.as_int() < 0) {
                 const long code = static_cast<long>(one.as_int());

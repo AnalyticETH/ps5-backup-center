@@ -1,5 +1,10 @@
 #include "update/autostart.hpp"
+#include "core/ours.hpp"
 #include "engine.hpp"
+#include <mutex>
+#include <memory>
+#include <deque>
+#include "core/listener.hpp"
 #include "store/peer.hpp"
 #include "core/memory.hpp"
 #include "store/smb.hpp"
@@ -7,11 +12,15 @@
 #include "store/drives.hpp"
 #include "store/s3.hpp"
 #include "store/webdav.hpp"
+#include "store/sftp.hpp"
 
 #include <algorithm>
 #include <strings.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <cerrno>
 #include <arpa/inet.h>
 #include <cctype>
 #include <chrono>
@@ -28,6 +37,7 @@
 #include <unistd.h>
 
 #include "accounts/accounts.hpp"
+#include "accounts/activation.hpp"
 #include "backup/backup.hpp"
 #include "backup/full.hpp"
 #include "saves/garlic_core.h"
@@ -69,6 +79,11 @@ struct SlowLock { std::string where; std::int64_t ms = 0, at = 0; };
 std::vector<SlowLock> g_slow;  // les 10 dernières
 }  // namespace
 
+// 2/12 : les écrans de départ connus (welcome, sister, phone ; essentials:<appli>), rien d'autre dans les réglages.
+static bool first_screen_id(const std::string& id) {
+    return id == "welcome" || id == "sister" || id == "phone" || id == std::string("essentials:") + kBackupCenterTid || id == std::string("essentials:") + kPs5CenterTid;
+}
+
 void note_slow_lock(const char* file, int line, std::int64_t ms) {
     const char* base = std::strrchr(file, '/');
     const std::string where = std::string(base ? base + 1 : file) + ":" + std::to_string(line);
@@ -99,10 +114,25 @@ Json Settings::to_json() const {
     j.set("default_place", default_place);
     j.set("send_place", send_place);
     j.set("ask_where", ask_where);
+    j.set("transfers_expert", transfers_expert);
     j.set("custom_folder", custom_folder);
     j.set("update_source", update_source);
     j.set("update_auto_check", update_auto_check);
     j.set("update_auto_install", update_auto_install);
+    j.set("center_start_tab", center_start_tab);
+    j.set("center_show_offline", center_show_offline);
+    j.set("center_covers", center_covers);
+    j.set("center_compact", center_compact);
+    j.set("center_games_list", center_games_list);
+    j.set("center_refresh", static_cast<std::int64_t>(center_refresh));
+    j.set("center_task_toast", center_task_toast);
+    j.set("center_showcase", static_cast<std::int64_t>(center_showcase));
+    j.set("center_play_q", static_cast<std::int64_t>(center_play_q));
+    j.set("center_ingame_alerts", center_ingame_alerts);
+    j.set("center_ingame_heat", static_cast<std::int64_t>(center_ingame_heat));
+    j.set("center_ingame_fan", center_ingame_fan);
+    j.set("center_ingame_minutes", static_cast<std::int64_t>(center_ingame_minutes));
+    j.set("suite_suggest_off", suite_suggest_off);
     j.set("update_channel", update_channel);
     j.set("covers_online", covers_online);
     j.set("tv_seen_version", tv_seen_version);
@@ -124,6 +154,7 @@ Json Settings::to_json() const {
     j.set("wan_enabled", wan_enabled);
     j.set("wan_port", static_cast<std::int64_t>(wan_port));
     j.set("wan_public_host", wan_public_host);
+    j.set("wan_upnp", wan_upnp);
     j.set("bt_proto", bt_proto);
     j.set("bt_port_from", static_cast<std::int64_t>(bt_port_from));
     j.set("bt_port_to", static_cast<std::int64_t>(bt_port_to));
@@ -161,17 +192,57 @@ Json Settings::to_json() const {
     Json ack = Json::object();
     for (const auto& [card, keys] : home_ack) { Json a = Json::array(); for (const auto& k : keys) a.push(k); ack.set(card, a); }
     j.set("home_ack", ack);
+    j.set("center_console_names", center_console_names);
+    j.set("center_console_groups", center_console_groups);
+    j.set("center_welcome_seen", center_welcome_seen);
+    j.set("center_seen_version", center_seen_version);
+    j.set("first_screen", first_screen);
+    Json fs1 = Json::array();
+    for (const auto& id : first_seen) fs1.push(id);
+    j.set("first_seen", fs1);
     return j;
 }
+// Lot 77 : les options de PS5 Center › Paramètres n'acceptent que leurs valeurs (une autre est refusée par
+// /api/v2/settings). Les autres clés (center_console_names, center_console_groups…) ne sont pas concernées : vrai.
+bool Settings::center_valid(const std::string& key, const Json& v) {
+    if (key == "center_start_tab") return v.is_string() && (v.as_string() == "consoles" || v.as_string() == "games");
+    if (key == "center_seen_version")  // un numéro de version (« 0.5.8 », « 1.0.0-beta1 »), vide permis
+        return v.is_string() && v.as_string().size() <= 24 && v.as_string().find_first_not_of("0123456789.abcdefghijklmnopqrstuvwxyz-") == std::string::npos;
+    if (key == "center_refresh") return v.is_number() && (v.as_int() == 15 || v.as_int() == 60);
+    if (key == "center_showcase") return v.is_number() && (v.as_int() == 0 || v.as_int() == 3 || v.as_int() == 10);
+    if (key == "center_play_q") return v.is_number() && (v.as_int() == 1080 || v.as_int() == 720 || v.as_int() == 540);
+    if (key == "center_ingame_heat") return v.is_number() && (v.as_int() == 0 || v.as_int() == 80 || v.as_int() == 85 || v.as_int() == 90);
+    if (key == "center_ingame_minutes") return v.is_number() && (v.as_int() == 0 || v.as_int() == 60 || v.as_int() == 90 || v.as_int() == 120 || v.as_int() == 180);
+    if (key == "center_ingame_alerts" || key == "center_ingame_fan") return v.as_bool(true) == v.as_bool(false);
+    if (key == "center_show_offline" || key == "center_covers" || key == "center_compact" || key == "center_games_list" || key == "center_task_toast" || key == "suite_suggest_off")
+        return v.as_bool(true) == v.as_bool(false);  // vrai ou faux, pas autre chose
+    return true;
+}
+
 Settings Settings::from_json(const Json& j) {
     Settings s;
     if (!j["default_place"].as_string().empty()) s.default_place = j["default_place"].as_string();
     s.send_place = j["send_place"].as_string();
     s.ask_where = j["ask_where"].as_bool(true);
+    s.transfers_expert = j["transfers_expert"].as_bool(false);
     s.custom_folder = j["custom_folder"].as_string();
     s.update_source = j["update_source"].as_string();
     s.update_auto_check = j["update_auto_check"].as_bool(true);
     s.update_auto_install = j["update_auto_install"].as_bool(false);
+    if (center_valid("center_start_tab", j["center_start_tab"])) s.center_start_tab = j["center_start_tab"].as_string();
+    s.center_show_offline = j["center_show_offline"].as_bool(true);
+    s.center_covers = j["center_covers"].as_bool(true);
+    s.center_compact = j["center_compact"].as_bool(false);
+    s.center_games_list = j["center_games_list"].as_bool(false);
+    if (center_valid("center_refresh", j["center_refresh"])) s.center_refresh = static_cast<int>(j["center_refresh"].as_int());
+    s.center_task_toast = j["center_task_toast"].as_bool(true);
+    if (center_valid("center_showcase", j["center_showcase"])) s.center_showcase = static_cast<int>(j["center_showcase"].as_int());
+    if (center_valid("center_play_q", j["center_play_q"])) s.center_play_q = static_cast<int>(j["center_play_q"].as_int());
+    s.center_ingame_alerts = j["center_ingame_alerts"].as_bool(false);
+    if (center_valid("center_ingame_heat", j["center_ingame_heat"])) s.center_ingame_heat = static_cast<int>(j["center_ingame_heat"].as_int());
+    s.center_ingame_fan = j["center_ingame_fan"].as_bool(true);
+    if (center_valid("center_ingame_minutes", j["center_ingame_minutes"])) s.center_ingame_minutes = static_cast<int>(j["center_ingame_minutes"].as_int());
+    s.suite_suggest_off = j["suite_suggest_off"].as_bool(false);
     s.update_channel = j["update_channel"].as_string() == "beta" ? "beta" : "stable";
     s.covers_online = j["covers_online"].as_bool(true);
     s.tv_seen_version = j["tv_seen_version"].as_string();
@@ -193,6 +264,7 @@ Settings Settings::from_json(const Json& j) {
     for (const auto& [k, v] : j["account_names"].members())
         if (k.size() <= 16 && v.is_string() && !v.as_string().empty() && v.as_string().size() <= 64) s.account_names[k] = v.as_string();
     s.wan_enabled = j["wan_enabled"].as_bool(false);
+    s.wan_upnp = j["wan_upnp"].as_bool(true);
     s.wan_port = static_cast<int>(std::clamp<std::int64_t>(j["wan_port"].as_int(52373), 1024, 65535));
     if (const std::string& h = j["wan_public_host"].as_string(); h.size() <= 120 && h.find_first_of(" /:@") == std::string::npos) s.wan_public_host = h;
     if (const std::string& p = j["bt_proto"].as_string(); p == "both" || p == "tcp" || p == "udp") s.bt_proto = p;
@@ -234,6 +306,51 @@ Settings Settings::from_json(const Json& j) {
     if (const std::string& m = j["pkg_mount"].as_string(); m == "theirs" || m == "ours") s.pkg_mount = m;
     if (j["img_mount"].as_string() == "theirs") s.img_mount = "theirs";  // sinon « auto » (on n'arrête jamais le sien)
     if (j.has("launchers") && j["launchers"].is_array()) s.launchers = autostart::clean_order(j["launchers"]);
+    {   // PS5 Center : 64 consoles au plus, nom de 40 caractères au plus, couleur parmi celles de l'appli.
+        static const char* colors[] = {"violet", "blue", "green", "orange", "pink", "grey", ""};
+        Json names = Json::object();
+        int n = 0;
+        for (const auto& [id, v] : j["center_console_names"].members()) {
+            if (id.empty() || id.size() > 64 || !v.is_object() || ++n > 64) continue;
+            const std::string name = v["name"].as_string(), color = v["color"].as_string();
+            bool ok_color = false;
+            for (const char* c : colors) if (color == c) ok_color = true;
+            if (name.size() > 40 || !ok_color || (name.empty() && color.empty())) continue;
+            Json x = Json::object();
+            x.set("name", name);
+            x.set("color", color);
+            names.set(id, x);
+        }
+        s.center_console_names = names;
+    }
+    {   // Groupes : 16 au plus (nom de 1 à 24 caractères, id de 1 à 16), 64 consoles ; ce qui ne va pas est écarté.
+        const Json& g = j["center_console_groups"];
+        Json groups = Json::array(), members = Json::object(), out = Json::object();
+        std::vector<std::string> ids;
+        for (const auto& x : g["groups"].items()) {
+            const std::string id = x["id"].as_string(), name = x["name"].as_string();
+            if (id.empty() || id.size() > 16 || name.empty() || name.size() > 24 || ids.size() >= 16 || std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
+            ids.push_back(id);
+            Json y = Json::object();
+            y.set("id", id);
+            y.set("name", name);
+            groups.push(y);
+        }
+        int n = 0;
+        for (const auto& [console, gid] : g["members"].members()) {
+            if (console.empty() || console.size() > 64 || ++n > 64 || std::find(ids.begin(), ids.end(), gid.as_string()) == ids.end()) continue;
+            members.set(console, gid.as_string());
+        }
+        out.set("groups", groups);
+        out.set("members", members);
+        s.center_console_groups = out;
+    }
+    s.center_welcome_seen = j["center_welcome_seen"].as_bool(false);
+    if (center_valid("center_seen_version", j["center_seen_version"])) s.center_seen_version = j["center_seen_version"].as_string();
+    s.first_screen = j["first_screen"].as_bool(false);  // absent : un moteur d'avant (mise à jour), jamais l'écran de départ
+    for (const auto& x : j["first_seen"].items())
+        if (x.is_string() && first_screen_id(x.as_string()) && s.first_seen.size() < 8 && std::find(s.first_seen.begin(), s.first_seen.end(), x.as_string()) == s.first_seen.end())
+            s.first_seen.push_back(x.as_string());
     for (const auto& [card, keys] : j["home_ack"].members()) {  // quelques cartes, quelques centaines de lignes au plus
         if (card.empty() || card.size() > 32 || !keys.is_array() || s.home_ack.size() >= 16) continue;
         auto& v = s.home_ack[card];
@@ -245,13 +362,28 @@ Settings Settings::from_json(const Json& j) {
 
 Engine::Engine(std::string state_dir, std::string app_dir) : dir_(std::move(state_dir)) {
     app_dir_ = app_dir;
+    // Dès la construction : le service HTTP ouvre avant start(), et /status ne doit jamais montrer 0 puis une autre date
+    // (l'appli croirait à un nouveau moteur, et deux lectures ne se disputent pas la valeur).
+    started_at_ = now_unix();
     titles::set_app_dir(app_dir);
-    updater_ = std::make_unique<Updater>(dir_, std::move(app_dir), engine_version);
+    {   // Chaque appli a sa mise à jour, attachée à SON dossier (jamais Backup Center dans celui de PS5 Center).
+        const std::string base(fs::dirname(app_dir));
+        const std::string bc_dir = fs::basename(app_dir) == kPs5CenterTid ? fs::join(base, kBackupCenterTid) : app_dir;
+        const std::string pc_dir = fs::join(base, kPs5CenterTid);
+        std::string text, pc_version;
+        Json v;
+        if (fs::read(fs::host(fs::join(pc_dir, "version.json")), text, 65536) && Json::parse(text, v)) pc_version = v["version"].as_string();
+        updater_ = std::make_unique<Updater>(dir_, bc_dir, engine_version);
+        fs::mkdirs(fs::host(fs::join(dir_, "center")));
+        center_updater_ = std::make_unique<Updater>(fs::join(dir_, "center"), pc_dir, pc_version.empty() ? std::string("0.0.0") : pc_version);
+        center_updater_->set_product("center");
+    }
     fetcher_ = std::make_unique<covers::Fetcher>(dir_);
     remotes_ = std::make_unique<store::Remotes>(fs::host(fs::join(dir_, "remotes.json")));
     store::set_share_cache(fs::host(fs::join(dir_, "share-cache")));  // archives des dossiers Dropbox partagés
     store::set_kept_dir(fs::host(fs::join(dir_, "upload-sessions")));  // envois vers le nuage arrêtés : sessions gardées pour la reprise
     plans_ = std::make_unique<plans::Store>(fs::host(fs::join(dir_, "plans.json")));
+    notices_start();  // journal des notifications (aucune lecture avant la première)
     playtime_ = std::make_unique<progress::Tracker>(fs::host(fs::join(dir_, "playtime.json")));
     identities_ = std::make_unique<accounts::Identities>(fs::host(fs::join(dir_, "identities.json")));
     queue_ = std::make_unique<tasks::Queue>(fs::host(fs::join(dir_, "tasks")));
@@ -263,7 +395,7 @@ Engine::Engine(std::string state_dir, std::string app_dir) : dir_(std::move(stat
     scanner_.add(std::move(roms));
 }
 
-Engine::~Engine() { stop(); store::cloud::set_rotation_hook(nullptr); }
+Engine::~Engine() { notify::set_filter(nullptr); stop(); store::cloud::set_rotation_hook(nullptr); }
 
 bool Engine::start() {
     {   // Démarrage : fichier des chargeurs pour l'appli ; copie chez Payload Manager à jour si l'option est active.
@@ -285,7 +417,7 @@ bool Engine::start() {
                                   static_cast<long long>(now_unix() - g_engine_op_since.load()));
         }
     }).detach();
-    started_at_ = now_unix();
+    vault_recover();
     instance_ = random_id(4);
     if (!fs::mkdirs(fs::host(dir_))) { log("engine state dir unavailable dir=%s errno=%d uid=%d", dir_.c_str(), fs::last_error(), static_cast<int>(::getuid())); return false; }
     // Dossiers de travail d'une comparaison coupée en route (arrêt, redémarrage) : rien à garder, on vide.
@@ -305,6 +437,7 @@ bool Engine::start() {
 #else
     if (const char* n = std::getenv("PBC_CONSOLE_NAME")) { std::lock_guard<std::mutex> l(console_name_mu_); console_name_ = n; console_name_system_ = true; }  // banc de test
 #endif
+    vault_init();  // coffre : identité remise à la demande (avant la liaison), clé du coffre s'il existe
     // Liaison entre consoles : identifiant stable, annonce sur le réseau local, pairs jumelés.
     if (fs::read(fs::host(fs::join(dir_, "link-id")), text, 64) && text.size() >= 16) link_id_ = text.substr(0, 16);
     else { link_id_ = random_id(8); fs::write_atomic(fs::host(fs::join(dir_, "link-id")), link_id_); }
@@ -316,10 +449,10 @@ bool Engine::start() {
         self.instance = link_id_;
         self.port = http_port_;
         self.caps = Json::array();
-        for (const char* c : {"backups", "saves", "games", "tasks"}) self.caps.push(c);
+        for (const char* c : {"backups", "saves", "games", "tasks", "full_restore"}) self.caps.push(c);
         // Nom de la console : noté par la boucle de relevé (qui lit déjà les comptes) ; jamais d'appel aux services
         // système des comptes depuis le fil de l'annonce (ils ne sont pas faits pour être appelés en parallèle).
-        self.name = [this] { std::lock_guard<std::mutex> l(console_name_mu_); return console_name_.empty() ? std::string("PS5") : console_name_; };
+        self.name = [this] { return console_name(); };
         self.mint_token = [this](const std::string& peer) { return issue_device_token(peer + " (console jumelée)"); };
         self.issued_tokens = [this] {  // seulement ceux délivrés à d'autres consoles (jamais ceux des navigateurs)
             std::vector<std::string> t;
@@ -328,12 +461,12 @@ bool Engine::start() {
             return t;
         };
         const char* lp = std::getenv("PBC_LINK_PORT");  // tests : un autre port pour ne pas gêner une vraie console
-        link_ = std::make_unique<link::Link>(dir_, std::move(self), lp ? static_cast<std::uint16_t>(std::atoi(lp)) : link::kDiscoveryPort);
+        link_ = std::make_shared<link::Link>(dir_, std::move(self), lp ? static_cast<std::uint16_t>(std::atoi(lp)) : link::kDiscoveryPort);
         link_->start();
     }
     if (fs::read(fs::host(fs::join(dir_, "settings.json")), text) && Json::parse(text, j)) {  // liaison par Internet, si activée
         const Settings s0 = Settings::from_json(j);
-        link_->wan_configure(s0.wan_enabled, static_cast<std::uint16_t>(s0.wan_port), s0.wan_public_host);
+        link_->wan_configure(s0.wan_enabled, static_cast<std::uint16_t>(s0.wan_port), s0.wan_public_host, s0.wan_upnp);
     }
     {   // BitTorrent : la session reprend les torrents connus (données de reprise dans <état>/bt).
         bt_ = std::make_unique<bt::Session>();
@@ -360,6 +493,7 @@ bool Engine::start() {
     plans_->load();
     plans_->refresh_next(now_unix(), utc_offset());
     queue_->open_place = [this](const std::string& id, std::string& err) { return open_files_place(id, err); };
+    queue_->folder_mu = [this](const std::string& place) { return &folder_write_mu(place); };  // 3.2.66
     queue_->open_remote = [this](const std::string& id, std::string& err) -> std::unique_ptr<store::Store> {
         std::string inst, place;
         if (store::parse_peer_id(id, inst, place)) {  // une autre PS5 jumelée
@@ -387,8 +521,26 @@ bool Engine::start() {
                     for (const auto& x : t.request["parts"].items()) if (x.as_string() == part) w = true;
                     if (w && seen.insert(part).second) ps.push(part);
                 }
-                apply_retention_at(place, t.request["item"]["key"].as_string(), static_cast<int>(t.request["keep"].as_int()), ps);
+                apply_retention_at(place, t.request["item"]["key"].as_string(), static_cast<int>(t.request["keep"].as_int()), ps, t.request["item"]["title_id"].as_string());
             }
+        }
+        // Sauvegarde complète terminée : le bilan en notification (« si votre SSD est perdu… »), lu dans son manifeste.
+        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["item"]["key"].as_string() == "system:full-backup") {
+            const std::int64_t noted = full_last_note(t);  // « vérifiée » : faux jusqu'au bilan, lu juste en dessous
+            const std::string place = !t.request["remote"].as_string().empty() ? t.request["remote"].as_string() : t.request["disk_id"].as_string();
+            const std::string bundle = t.bundle.substr(t.bundle.rfind('/') + 1);
+            std::thread([this, place, bundle, noted] {
+                std::string err;
+                const Json rep = full_report(place, bundle, err);
+                if (!err.empty()) return;  // bilan illisible : « vérifiée » reste faux
+                if (noted) full_last_verified(noted, rep["verified"].as_bool());
+                full_write_report(place, bundle, rep);
+                const int lost = static_cast<int>(rep["lost_games"].size());
+                const std::string detail = lost ? ui_text("Si votre SSD est perdu : %s jeu(x) seulement sur l'interne. Tâches › Détails › Voir le bilan", std::to_string(lost))
+                                                : ui_text("Si votre SSD est perdu, tout revient. Tâches › Détails › Voir le bilan");
+                if (rep["verified"].as_bool()) notify::send(ui_text("Sauvegarde complète vérifiée"), detail);
+                else notify::send_urgent(ui_text("Sauvegarde complète incomplète"), detail);  // alerte grave : passe le silencieux (règle « alertes graves »)
+            }).detach();
         }
         ++revision_;
         if (t.state == tasks::State::done && (t.type == tasks::Type::backup || t.type == tasks::Type::restore_save || t.type == tasks::Type::inspect_save))
@@ -408,6 +560,7 @@ bool Engine::start() {
     summary_memo_load();
     restored_load();
     if (!queue_->load()) return false;
+    full_last_load();
     // Restaurations déjà faites (avant que l'heure en soit notée) : reprises de l'historique des tâches.
     for (const auto& t : queue_->list()) {
         if (t.type != tasks::Type::restore_save || t.state != tasks::State::done || t.request["check_only"].as_bool() || !t.finished) continue;
@@ -440,28 +593,53 @@ bool Engine::start() {
     plans_thread_ = std::thread([this] { plans_loop(); });
     gamelib_load();
     install_jobs_resume();  // installations par étapes interrompues par un redémarrage : elles reprennent
+    shop_recover();  // boutique : un échange de dossiers coupé net est défait
+    deploy_load();
+    vault_start();  // aucun fil s'il n'y a pas de coffre
+    deploy_thread_ = std::thread([this] { deploy_loop(); });  // déploiements : repris après un redémarrage
     gamelib_thread_ = std::thread([this] { gamelib_loop(); });  // bibliothèques de jeux : lues en fond
     kraken_start();  // jeux lancés depuis leur .pkg : la surveillance reprend
+    fan_native_start();  // C39 : seulement si un seuil a été choisi (sinon aucun fil)
+    health_history_start();  // C41 : une mesure par minute, seulement si « Lire les capteurs » est allumé
     updater_->set_channel(settings_.update_channel == "beta");
     updater_->set_source(settings_.update_source);
+    center_updater_->set_channel(settings_.update_channel == "beta");
+    center_updater_->set_source(settings_.update_source);
     // Mise à jour trouvée : notification système dans la langue de l'interface (même si l'appli est fermée).
     updater_->on_available = [this](const std::string& v) {
+        notices_tag_update(kBackupCenterTid, v);  // 2/12 : vue d'elle-même une fois installée (ou dépassée)
         notify::send(ui_text("Backup Center : mise à jour %s disponible", v),
                      settings().update_auto_install ? ui_text("Installation automatique, jamais pendant une partie") : ui_text("Accueil de Backup Center : Croix pour l'installer"));
+        notices_tag_update("", "");  // jamais reportée sur une autre notification de ce fil
     };
-    if (settings_.update_auto_check) updater_->check_auto(0);  // source réglée ou trouvée seule
+    // 1/12 : PS5 Center aussi (comme Backup Center) : une notification système, une fois par version trouvée.
+    center_updater_->on_available = [this](const std::string& v) {
+        notices_tag_update(kPs5CenterTid, v);  // 2/12 : vue d'elle-même une fois installée (ou dépassée)
+        notify::send(ui_text("PS5 Center : mise à jour %s disponible", v),
+                     settings().update_auto_install ? ui_text("Installation automatique, jamais pendant une partie") : ui_text("Accueil de PS5 Center : Croix pour l'installer"));
+        notices_tag_update("", "");  // jamais reportée sur une autre notification de ce fil
+    };
+    if (settings_.update_auto_check) {
+        updater_->check_auto(0);  // source réglée ou trouvée seule
+        if (!center_updater_->installed_version().empty()) center_updater_->check_auto(0);  // lot 77 : PS5 Center aussi, s'il est installé
+    }
     log("engine started version=%s items=%zu places=%zu", engine_version, items_.size(), places_.size());
     return true;
 }
 
 void Engine::stop() {
     if (quit_.exchange(true)) return;
+    notify::set_filter(nullptr);
+    writer_->stop();
     if (fetcher_) fetcher_->stop();
     if (link_) link_->stop();
     if (bt_) bt_->stop();
     if (scan_thread_.joinable()) scan_thread_.join();
     if (plans_thread_.joinable()) plans_thread_.join();
     if (gamelib_thread_.joinable()) gamelib_thread_.join();
+    vault_stop();
+    if (deploy_thread_.joinable()) deploy_thread_.join();
+    if (shop_thread_.joinable()) shop_thread_.join();
     queue_->stop();
     { std::lock_guard<std::mutex> l(playtime_mu_); playtime_->save(); }
     // Aucune image de sauvegarde ne reste montée après nous (montages de Garlic intégré).
@@ -474,21 +652,51 @@ void Engine::request_scan() { scan_requested_ = true; }
 
 // Un texte de l'interface dans la langue réglée (« auto » : celle de la console), d'après les traductions du web
 // incluses dans le moteur ; le premier %s est remplacé par `arg`. Pour les notifications système.
-std::string Engine::ui_text(const std::string& fr, const std::string& arg) const {
+namespace {
+std::mutex g_ui_mu;
+std::map<std::string, std::unique_ptr<Json>> g_ui_cat;                    // 4/12 : un catalogue lu une fois par langue
+std::map<std::string, std::pair<std::string, std::string>> g_ui_src;      // texte montré → (français, argument), 512 au plus
+std::deque<std::string> g_ui_src_order;
+}  // namespace
+
+const Json* Engine::ui_catalog(const std::string& code) {
+    if (code.empty() || code == "fr") return nullptr;
+    std::lock_guard<std::mutex> l(g_ui_mu);
+    if (auto it = g_ui_cat.find(code); it != g_ui_cat.end()) return it->second.get();
+    auto j = std::make_unique<Json>();
+    const std::string path = "/i18n/" + code + ".json";
+    for (unsigned i = 0; i < web::asset_count; ++i)
+        if (path == web::assets[i].path) { (void)Json::parse(std::string(reinterpret_cast<const char*>(web::assets[i].data), web::assets[i].size), *j); break; }
+    if (!j->is_object()) j = nullptr;
+    const Json* out = j.get();
+    g_ui_cat[code] = std::move(j);  // nul aussi gardé : une langue sans catalogue n'est pas recherchée à chaque fois
+    return out;
+}
+
+std::string Engine::ui_code() const {
     const Settings s = settings();
-    const std::string code = s.language == "auto" ? s.system_language : s.language;
+    return s.language == "auto" ? s.system_language : s.language;
+}
+
+bool Engine::ui_source(const std::string& shown, std::string& fr, std::string& arg) {
+    std::lock_guard<std::mutex> l(g_ui_mu);
+    const auto it = g_ui_src.find(shown);
+    if (it == g_ui_src.end()) return false;
+    fr = it->second.first; arg = it->second.second;
+    return true;
+}
+
+std::string Engine::ui_text(const std::string& fr, const std::string& arg) const {
     std::string t = fr;
-    if (!code.empty() && code != "fr") {
-        const std::string path = "/i18n/" + code + ".json";
-        for (unsigned i = 0; i < web::asset_count; ++i) {
-            if (path != web::assets[i].path) continue;
-            Json j;
-            if (Json::parse(std::string(reinterpret_cast<const char*>(web::assets[i].data), web::assets[i].size), j) && j[fr].is_string() && !j[fr].as_string().empty())
-                t = j[fr].as_string();
-            break;
+    if (const Json* j = ui_catalog(ui_code()); j && (*j)[fr].is_string() && !(*j)[fr].as_string().empty()) t = (*j)[fr].as_string();
+    if (const auto p = t.find("%s"); p != std::string::npos) t.replace(p, 2, arg);
+    {   // 4/12 : le français d'origine, pour la notification qui va porter ce texte (traduite ensuite dans la langue affichée)
+        std::lock_guard<std::mutex> l(g_ui_mu);
+        if (g_ui_src.emplace(t, std::make_pair(fr, arg)).second) {
+            g_ui_src_order.push_back(t);
+            if (g_ui_src_order.size() > 512) { g_ui_src.erase(g_ui_src_order.front()); g_ui_src_order.pop_front(); }
         }
     }
-    if (const auto p = t.find("%s"); p != std::string::npos) t.replace(p, 2, arg);
     return t;
 }
 
@@ -906,8 +1114,8 @@ namespace {
 bool copy_tree(store::Store& src, const std::string& from, store::Store& dst, const std::string& to, std::atomic<std::int64_t>& done,
                const std::atomic<bool>& stop, std::string& err) {
     std::vector<fs::Entry> es;
-    if (!src.list(from, es)) { err = "lecture impossible : " + from; return false; }
-    if (!dst.mkdirs(to)) { err = "écriture impossible : " + to; return false; }
+    if (!src.list(from, es)) { err = msgf("lecture impossible : %s", from); return false; }
+    if (!dst.mkdirs(to)) { err = msgf("écriture impossible : %s", to); return false; }
     std::stable_sort(es.begin(), es.end(), [](const fs::Entry& a, const fs::Entry& b) { return (a.name == "complete") < (b.name == "complete"); });
     for (const auto& e : es) {
         if (stop) { err = "arrêtée"; return false; }
@@ -922,9 +1130,9 @@ bool copy_tree(store::Store& src, const std::string& from, store::Store& dst, co
         for (;;) {
             if (stop) { w->abort(); err = "arrêtée"; return false; }
             const long n = r->read(buf.data(), buf.size());
-            if (n < 0) { w->abort(); err = "lecture interrompue : " + a; return false; }
+            if (n < 0) { w->abort(); err = msgf("lecture interrompue : %s", a); return false; }
             if (n == 0) break;
-            if (!w->write(buf.data(), static_cast<std::size_t>(n))) { w->abort(); err = "écriture interrompue : " + b; return false; }
+            if (!w->write(buf.data(), static_cast<std::size_t>(n))) { w->abort(); err = msgf("écriture interrompue : %s", b); return false; }
             done += n;
         }
         if (!w->commit(err)) return false;
@@ -1241,6 +1449,7 @@ void Engine::scan_loop() {
     using namespace std::chrono;
     auto last = steady_clock::now();
     while (!quit_) {
+        if (quiet_) { ::usleep(300 * 1000); continue; }  // la console se ferme ou se met en veille : aucun relevé, aucune tâche de plan
         // Disques des PS5 jumelées : toutes les 30 s, et tout de suite quand l'une d'elles apparaît ou disparaît
         // (démarrage, autre console rallumée) — Appareils la montre avec son stockage sans attendre.
         {
@@ -1253,9 +1462,14 @@ void Engine::scan_loop() {
             if (changed || now_unix() - peer_backups_at_ >= 600) refresh_peer_backups();
         }
         // Rescan à la demande, ou toutes les 60 s (le cache rend un scan sans changement quasi gratuit).
-        if (scan_requested_.exchange(false) || steady_clock::now() - last > seconds(60)) {
-            { MuGuard l(mu_, __FILE__, __LINE__); scanning_ = true; }
-            ++revision_;
+        const bool asked = scan_requested_.exchange(false);
+        static const int scan_period = [] { const char* e = std::getenv("PBC_SCAN_PERIOD"); return e && std::atoi(e) > 0 ? std::atoi(e) : 60; }();  // Mac (essais) seulement
+        if (asked || steady_clock::now() - last > seconds(scan_period)) {
+            // 2/12 (passe de performance) : le relevé de chaque minute est silencieux. Avant, il montrait « Actualisation… »
+            // et changeait la révision deux fois, même sans aucun changement : la télé et chaque page ouverte relisaient
+            // toute la collection chaque minute. Seul un relevé demandé se montre ; la révision ne bouge que si le
+            // résultat a changé (la place libre compte au Go près, comme pour les disques des autres PS5).
+            if (asked) { { MuGuard l(mu_, __FILE__, __LINE__); scanning_ = true; } ++revision_; }
             OpMark op_places("détection des disques");
             auto places = places::detect();
             // Émulateurs installés et leurs dossiers de jeux (réglages d'abord, défauts ensuite).
@@ -1283,7 +1497,10 @@ void Engine::scan_loop() {
                 // Titre installé mais type « application » dans la base système (YouTube, Netflix…) : pas un jeu.
                 for (auto& it : items) {
                     auto a = apps.find(it.title_id);
-                    if (it.kind == Kind::game_ps5 && a != apps.end() && a->second.is_app()) it.kind = Kind::app;
+                    // …sauf un jeu dont la fiche dit « jeu du commerce » : installé par un outil homebrew, la base le
+                    // range en APP_TYPE 5 (vu : Beast of Reincarnation sur la PS5-02). Lu seulement pour ces rares titres.
+                    if (it.kind == Kind::game_ps5 && a != apps.end() && a->second.is_app()
+                        && !scan::is_retail(scan::installed_meta(it.title_id) + "/param.json")) it.kind = Kind::app;
                 }
                 const auto accs_now = accounts::list();
                 saves::attach(items, accs_now, apps);
@@ -1312,6 +1529,12 @@ void Engine::scan_loop() {
                 for (auto& it : items) if (it.kind == Kind::rom && it.cover.empty()) it.cover = fetcher_->lookup(it.key, it.platform, it.title);
                 for (auto& it : items) official_cover(it);
             }
+            static std::string scan_sig;
+            std::string sig;
+            for (const auto& pl : places) sig += pl.id + "|" + pl.mount + "|" + pl.label + "|" + std::to_string(pl.total) + "|" + std::to_string(pl.free >> 30) + "\n";
+            for (const auto& it : items) sig += it.to_json().dump() + "\n";
+            const bool same = sig == scan_sig;
+            scan_sig = std::move(sig);
             {
                 MuGuard l(mu_, __FILE__, __LINE__);
                 places_ = std::move(places);
@@ -1320,8 +1543,8 @@ void Engine::scan_loop() {
                 scanned_at_ = now_unix();
                 scanning_ = false;
             }
-            save_items();
-            ++revision_;
+            if (!same) save_items();
+            if (!same || asked) ++revision_;
             last = steady_clock::now();
         }
         // Plans dus : on crée leurs tâches (au plus une fois par minute de vérification).
@@ -1331,29 +1554,57 @@ void Engine::scan_loop() {
         if (!last_update_check) last_update_check = now;  // celle du démarrage compte pour la première
         if (now - last_update_check >= 3600) {
             last_update_check = now;
-            if (settings().update_auto_check) updater_->check_auto(600);
+            if (settings().update_auto_check) {
+                updater_->check_auto(600);
+                if (!center_updater_->installed_version().empty()) center_updater_->check_auto(600);  // lot 77
+            }
         }
-        // Temps de jeu : le jeu en cours, toutes les 30 s (sessions additionnées par jeu).
-        if (now - last_play_tick >= 30) {
+        // « Démarrer avec la console » : notre entrée chez Payload Manager, posée d'elle-même (après un premier relevé réussi, puis
+        // toutes les 10 min : il peut être installé plus tard). Dans un fil à part, qui ne garde rien du moteur.
+        static std::int64_t last_pm_check = 0;
+        if (scanned_at_ > 0 && now - last_pm_check >= 600) {
+            last_pm_check = now;
+            std::thread([app = app_dir_, dir = dir_, done = ui_text("Ajouté au démarrage de Payload Manager")] {
+                static std::mutex one;
+                std::unique_lock<std::mutex> l(one, std::try_to_lock);
+                if (l.owns_lock() && autostart::ensure_pldmgr(app, dir)) notify::send(done);
+            }).detach();
+        }
+        // 29/11 : un jeu bloqué par le contrôle parental, fermé tout de suite (relevé toutes les 2 s, seulement s'il y en a un).
+        static std::int64_t last_block_watch = 0;
+        if (now - last_block_watch >= 2) { last_block_watch = now; family_block_watch(now); }
+        // Temps de jeu : le jeu en cours, toutes les 30 s (sessions additionnées par jeu). Mac (essais) : PBC_PLAY_TICK secondes.
+        static const std::int64_t play_tick = [] { const char* e = std::getenv("PBC_PLAY_TICK"); return e && std::atoi(e) > 0 ? std::atoi(e) : 30; }();
+        if (now - last_play_tick >= play_tick) {
             last_play_tick = now;
-            const std::string run = images::running_title();
+            const std::string run = images::running_title_soon();
             {
                 std::lock_guard<std::mutex> l(playtime_mu_);
-                playtime_->tick(run, now);
+                playtime_->tick(run == "?" ? std::string() : run, now, run == "?" ? std::string() : foreground_user_hex());
             }
+            if (!run.empty() && run != "?" && !pbc::is_ours(run)) family_tick(now, run);  // rappels de temps de jeu (PS5 Center › Joueurs)
+            if (run != "?") ingame_tick(run, now);  // C39b : la partie en cours, et les alertes en jeu si elles sont allumées
             const bool was = game_running_;
-            game_running_ = !run.empty() && run != "PPSA99950";
+            game_running_ = !run.empty() && !pbc::is_ours(run);
+            *in_game_ = game_running_.load();
             const bool was_night = night_;
             night_ = night_now(settings());
             if (bt_ && (was != game_running_ || was_night != night_)) bt_->configure(bt_config(settings()));  // pendant une partie, la nuit
             // Jamais pendant une partie ; Backup Center lui-même au premier plan n'est pas une partie.
-            if ((run.empty() || run == "PPSA99950") && settings().update_auto_install) auto_install_step();
+            if ((run.empty() || pbc::is_ours(run)) && settings().update_auto_install) auto_install_step();
+            events_tick(run, now);      // règles « quand… alors… » (PS5 Center) : de la mémoire seulement
+            if (now - last_uptime_ >= std::min<std::int64_t>(60, 2 * play_tick)) { last_uptime_ = now; uptime_tick(now); }  // « allumée quand » : un repère par minute (Mac, PBC_PLAY_TICK court : plus souvent)
             parties_auto_tick(run, now);  // synchro automatique des parties : à la fermeture d'un jeu, la nuit
+            plans_after_game_tick(run, now);  // B25 : plans « aussi après chaque partie »
+            if (const unsigned ne = net_epoch().load(); ne != net_seen_) { net_seen_ = ne; if (bt_) bt_->network_changed(); }
             smp_tick(run);  // images et dossiers : notre ShadowMount intégré quand le ShadowMountPlus installé n'est pas là
         }
+        ingame_due(now);  // C39b : un bandeau demandé avec un délai (mémoire seule)
+        launch_save_tick();  // C29g : la copie d'avant le lancement (mémoire seule, une fois par seconde au plus)
         if (now - last_plan_check >= 20) {
             last_plan_check = now;
             for (const auto& p : plans_->due(now)) {
+                if (p.kind == "maintenance") { maintenance_step(p, now); continue; }  // automatisations : leurs propres règles
                 std::string err, holder;
                 // L'un après l'autre : si une autre PS5 fait déjà ce plan vers la même destination, on attend (10 min),
                 // puis le contrôle « déjà à jour » ne refait que ce qui manque.
@@ -1392,13 +1643,20 @@ bool Engine::power(const std::string& action, bool force, std::string& error) {
     // Le mode repos plante les consoles débridées (réseau coupé, console à rallumer à la main).
     if (action == "rest") { error = "mode repos désactivé : il peut planter une console débridée (redémarrer ou éteindre)"; return false; }
     if (!force) {
-        const std::string run = images::running_title();
-        if (!run.empty() && run != "PPSA99950") { error = "une partie est en cours (" + run + ")"; return false; }
+        const std::string run = images::running_title_soon();
+        if (!run.empty() && !pbc::is_ours(run)) { error = msgf("une partie est en cours (%s)", run); return false; }
         if (std::string tid, ttl; queue_->running(tid, ttl)) { error = "une copie est en cours"; return false; }
-        for (const auto& [id, s] : link_sends().members()) if (s["state"].as_string() == "running") { error = "un envoi est en cours"; return false; }
+        const Json sends = link_sends();  // gardé : le parcours lit dedans
+        for (const auto& [id, s] : sends.members()) if (s["state"].as_string() == "running") { error = "un envoi est en cours"; return false; }
     }
+    // Une seule demande à la fois : Backup Center et PS5 Center (télé, web) peuvent la demander presque ensemble.
+    static std::atomic<std::int64_t> last{0};
+    const std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    if (now - last.load() < 20) { error = "un redémarrage ou un arrêt est déjà demandé"; return false; }
     log("power request action=%s force=%d", action.c_str(), force ? 1 : 0);
-    return power::request(action, 1500, error);
+    if (!power::request(action, 1500, error)) return false;
+    last = now;
+    return true;
 }
 
 // ---- « Fichiers » : copier / déplacer n'importe quels fichiers ou dossiers (files/files.hpp) ----------------------
@@ -1476,7 +1734,7 @@ bool Engine::files_list(const std::string& place, const std::string& path, Json&
     auto st = open_files_place(place, error);
     if (!st) return false;
     std::vector<fs::Entry> es;
-    if (!st->list(path, es)) { error = "dossier illisible"; return false; }
+    if (!st->list(path, es)) { const std::string why = st->list_error(); error = why.empty() ? std::string("dossier illisible") : why; return false; }
     std::sort(es.begin(), es.end(), [](const fs::Entry& a, const fs::Entry& b) { return a.dir != b.dir ? a.dir : a.name < b.name; });
     Json a = Json::array();
     for (const auto& e : es) {
@@ -1528,11 +1786,11 @@ std::string Engine::files_delete(const Json& b, std::string& error) {
     for (const auto& n : b["names"].items()) {
         if (!files::safe_name(n.as_string())) { error = "nom invalide"; return ""; }
         const std::string path = fs::join(dir, n.as_string());
-        if (here && delete_protected_local(path, mounts)) { error = "élément protégé : " + path; return ""; }
-        if (!here && path.find('/', 1) == std::string::npos && dir == "/") { error = "élément protégé (racine du partage) : " + path; return ""; }
+        if (here && delete_protected_local(path, mounts)) { error = msgf("élément protégé : %s", path); return ""; }
+        if (!here && path.find('/', 1) == std::string::npos && dir == "/") { error = msgf("élément protégé (racine du partage) : %s", path); return ""; }
     }
     std::string e1;
-    if (!open_files_place(place, e1)) { error = "endroit injoignable : " + e1; return ""; }
+    if (!open_files_place(place, e1)) { error = msgf("endroit injoignable : %s", e1); return ""; }
     Json r = Json::object();
     r.set("op", "delete");
     r.set("place", place);
@@ -1607,7 +1865,7 @@ bool Engine::uninstall_game(const Json& body, std::string& error) {
     const bool delete_source = body["delete_source"].as_bool();
     if (body["confirm"].as_string() != "DESINSTALLER") { error = "confirmation manquante"; return false; }
     if (tid.size() != 9 || (tid.rfind("PPSA", 0) != 0 && tid.rfind("CUSA", 0) != 0)) { error = "numéro de jeu invalide"; return false; }
-    if (tid == "PPSA99950") { error = "Backup Center ne se désinstalle pas lui-même"; return false; }
+    if (pbc::is_ours(tid)) { error = tid == kBackupCenterTid ? "Backup Center ne se désinstalle pas lui-même" : "PS5 Center ne se désinstalle pas d'ici"; return false; }
     if (images::running_title() == tid) { error = "le jeu est ouvert : fermez-le d'abord"; return false; }
     // Ce qu'on sait du jeu ici : son contenu (image ou dossier) et ses sauvegardes sur la console.
     Item game, saves_item;
@@ -1631,7 +1889,7 @@ bool Engine::uninstall_game(const Json& body, std::string& error) {
             if (c.part == Part::game)
                 for (const auto& s : c.sources)
                     if (std::find(sources.begin(), sources.end(), s.source) == sources.end()) sources.push_back(s.source);
-    if (!has_game && sources.empty() && !fs::is_dir(fs::host("/user/app/" + tid))) { error = "jeu introuvable sur cette PS5"; return false; }
+    if (!has_game && sources.empty() && !fs::is_dir(fs::host("/user/app/" + tid)) && scan::installed_pkg(tid).empty()) { error = "jeu introuvable sur cette PS5"; return false; }  // stockage étendu aussi
     {
         std::lock_guard<std::mutex> l(uninstall_mu_);
         if (uninstall_running_) { error = "une désinstallation est déjà en cours"; return false; }
@@ -1736,7 +1994,38 @@ bool Engine::uninstall_game(const Json& body, std::string& error) {
     return true;
 }
 
-std::string Engine::files_copy(const Json& b, std::string& error) {
+// 2/12 : Fiche de console › Stockage et dossiers › « Copier ce dossier vers… » : un dossier de cette PS5 vers une clé (un autre
+// disque d'ici) ou un NAS, dans « Copies PS5 Center » là-bas. Essai « foldercopy », coupé par défaut. Copie seulement : jamais
+// de suppression ni de déplacement (move toujours faux), jamais tout un disque, jamais depuis une autre PS5.
+std::string Engine::storage_copy(const Json& b, std::string& error) {
+    if (!center_feature("foldercopy")) { error = "copier un dossier est coupé (Dépannage)"; return ""; }
+    const std::string place = b["place"].as_string(), dst = b["dst_place"].as_string();
+    std::string path = b["path"].as_string();
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    Json src_p, dst_p;
+    const Json places = files_places();
+    for (const auto& p : places.items()) {
+        if (p["id"].as_string() == place) src_p = p;
+        if (p["id"].as_string() == dst) dst_p = p;
+    }
+    if (!src_p.is_object() || src_p["kind"].as_string() != "here") { error = "un dossier de cette PS5 seulement"; return ""; }
+    if (!dst_p.is_object() || dst == place || (dst_p["kind"].as_string() != "here" && dst_p["kind"].as_string() != "nas")) { error = "choisissez une clé ou un NAS"; return ""; }
+    std::string root = src_p["root"].as_string();
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    if (path.empty() || path == "/" || path == root || path.find('/') == std::string::npos) { error = "choisissez un dossier, pas tout le disque"; return ""; }
+    const std::string dir = path.substr(0, path.rfind('/')).empty() ? std::string("/") : path.substr(0, path.rfind('/')), name = path.substr(path.rfind('/') + 1);
+    std::string base = dst_p["root"].as_string();
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    Json c = Json::object(), names = Json::array();
+    names.push(name);
+    c.set("src_place", place); c.set("src_dir", dir); c.set("dst_place", dst); c.set("dst_dir", (base == "/" ? std::string() : base) + "/Copies PS5 Center");
+    c.set("names", names); c.set("move", false);  // copie seulement
+    const std::string t = files_copy(c, error);
+    if (!t.empty()) log("stockage : copie du dossier %s vers %s (tâche %s)", path.c_str(), dst.c_str(), t.c_str());
+    return t;
+}
+
+std::string Engine::files_copy(const Json& b, std::string& error, bool connect) {
     const std::string sp = b["src_place"].as_string(), dp = b["dst_place"].as_string();
     const std::string sd = b["src_dir"].as_string(), dd = b["dst_dir"].as_string();
     auto here = [](const std::string& p) { return p.rfind("peerfiles:", 0) != 0 && p.rfind("remote:", 0) != 0; };
@@ -1752,12 +2041,16 @@ std::string Engine::files_copy(const Json& b, std::string& error) {
         }
     }
     std::string e1, e2;
-    if (!open_files_place(sp, e1)) { error = "départ injoignable : " + e1; return ""; }
-    if (!open_files_place(dp, e2)) { error = "destination injoignable : " + e2; return ""; }
+    if (connect && !open_files_place(sp, e1)) { error = msgf("départ injoignable : %s", e1); return ""; }
+    if (connect && !open_files_place(dp, e2)) { error = msgf("destination injoignable : %s", msg_text(e2)); return ""; }
     Json r = Json::object();
     for (const char* k : {"src_place", "src_dir", "dst_place", "dst_dir"}) r.set(k, b[k]);
     r.set("names", b["names"]);
     r.set("move", b["move"].as_bool());
+    if (!b["as"].as_string().empty()) {  // un seul élément, renommé à l'arrivée
+        if (b["names"].items().size() != 1 || !files::safe_name(b["as"].as_string())) { error = "nom invalide"; return ""; }
+        r.set("as", b["as"]);
+    }
     // Un téléchargement (menu Téléchargements) : depuis un lien reçu, ou depuis une PS5 à distance (jointe par Internet).
     bool from_wan = false;
     if (sp.rfind("peerfiles:", 0) == 0 && link_) {
@@ -1766,13 +2059,26 @@ std::string Engine::files_copy(const Json& b, std::string& error) {
     }
     if (read_only_place(sp) || from_wan) r.set("origin", "download");
     const std::size_t n = b["names"].items().size();
-    const std::string title = n == 1 ? b["names"].items()[0].as_string() : std::to_string(n) + " éléments";
+    const std::string title = n == 1 ? (b["as"].as_string().empty() ? b["names"].items()[0].as_string() : b["as"].as_string()) : std::to_string(n) + " éléments";
     return queue_->add_files(r, title);
 }
 
 // « Installer automatiquement » : une mise à jour trouvée est installée, puis le moteur est relancé quand aucune tâche
 // ne tourne (ses tâches reprendraient, mais on évite de couper une copie). Appelé toutes les 30 s, hors partie.
 void Engine::auto_install_step() {
+    {   // Lot 77 : PS5 Center installé ici, mis à jour seul aussi ; jamais pendant une partie (vérifié par l'appelant) ni
+        // pendant une copie ou un envoi. Seulement ses fichiers : le moteur qui tourne n'est pas touché.
+        const Json c = center_updater_->status();
+        bool sending = false;
+        const Json sends = link_sends();  // gardé le temps de la boucle (pas un temporaire)
+        for (const auto& [id, s] : sends.members()) if (s["state"].as_string() == "running") sending = true;
+        if (!center_updater_->installed_version().empty() && c["state"].as_string() == "available" && !center_updater_->skipped(c["available"].as_string())
+            && !queue_->has_work() && !sending) {
+            std::string err;
+            const bool ok = center_updater_->install(err);
+            log("update auto-install center version=%s ok=%d %s", c["available"].as_string().c_str(), ok ? 1 : 0, err.c_str());
+        }
+    }
     const Json u = updater_->status();
     const std::string st = u["state"].as_string();
     if (st == "available" && !updater_->skipped(u["available"].as_string())) {  // jamais la version quittée par « Revenir »
@@ -1785,7 +2091,8 @@ void Engine::auto_install_step() {
     const std::string inst = u["installed"].as_string();
     if (!u["engine_restart_needed"].as_bool() || inst.empty() || inst == restarted_for || st == "downloading" || st == "installing") return;
     if (queue_->has_work()) return;
-    for (const auto& [id, s] : link_sends().members()) if (s["state"].as_string() == "running") return;
+    const Json sends = link_sends();  // lot 77 : gardé le temps de la boucle (un temporaire était lu après sa fin)
+    for (const auto& [id, s] : sends.members()) if (s["state"].as_string() == "running") return;
     restarted_for = inst;
     std::string err;
     const bool ok = updater_->restart_engine(err);
@@ -1843,6 +2150,158 @@ bool Engine::update_from(const std::string& source, std::string& error) {
             const std::string st = updater_->status()["state"].as_string();
             if (st == "available") { std::string e2; updater_->install(e2); return; }
             if (st == "error" || st == "up_to_date" || st == "installed") return;
+        }
+    }).detach();
+    return true;
+}
+
+// Automatisations. last_result est un code que les applis traduisent : « ok », « ok:<détail> », « remise:jeu|copie|autre »
+// (réessayée dans 30 min), « pas_faite:jeu|copie|autre » (3 remises : abandonnée pour cette fois), « prevenu » (redémarrage
+// dans 5 min), « annulee », « erreur:<message> ».
+void Engine::maintenance_step(const plans::Plan& p, std::int64_t now) {
+    const std::string run = images::running_title_soon();
+    std::string tid, ttl;
+    const char* busy = (!run.empty() && !pbc::is_ours(run)) ? "jeu" : queue_->running(tid, ttl) ? "copie" : maint_busy_until_ > now ? "autre" : nullptr;
+    if (busy) {
+        if (p.tries >= 3) { plans_->mark_run(p.id, now, std::string("pas_faite:") + busy, utc_offset()); log("maintenance %s (%s) : pas faite, %s", p.id.c_str(), p.action.c_str(), busy); }
+        else plans_->progress(p.id, p.tries + 1, p.stage, now + 1800, std::string("remise:") + busy);
+        ++revision_;
+        return;
+    }
+    std::string err, result = "ok";
+    if (p.action == "reboot") {
+        if (p.stage == 0) {  // prévenir d'abord ; le contrôle est refait dans 5 min, juste avant d'agir
+            notify::send(ui_text("Redémarrage automatique dans 5 min"), ui_text("Pour l'annuler : PS5 Center, cette PS5, Automatisations."));
+            plans_->progress(p.id, p.tries, 1, now + 300, "prevenu");
+            ++revision_;
+            return;
+        }
+        plans_->mark_run(p.id, now, "ok", utc_offset());
+        ++revision_;
+        log("maintenance %s : redémarrage", p.id.c_str());
+        if (!power("reboot", false, err)) { plans_->mark_run(p.id, now, "erreur:" + err, utc_offset()); }
+        return;
+    }
+    if (p.action == "update_self") {  // nos applis installées ici, depuis leur source
+        int started = 0;
+        const Json suite = apps_suite();
+        for (const char* t : {kBackupCenterTid, kPs5CenterTid}) {
+            if (!suite[t]["installed"].as_bool()) continue;
+            std::string e2;
+            if (apps_install(t, "", e2)) ++started; else if (err.empty()) err = e2;
+        }
+        maint_busy_until_ = now + 1800;
+        result = started ? "ok:" + std::to_string(started) : (err.empty() ? std::string("ok:0") : "erreur:" + err);
+    } else if (p.action == "update_peers") {  // une PS5 jumelée en retard à la fois (la suivante la nuit d'après)
+        std::string target;
+        if (link_) {
+            const std::string mine = updater_->installed_version();
+            const Json peers = link_->peers();
+            for (const auto& x : peers.items()) {
+                if (!x["paired"].as_bool() || !x["online"].as_bool()) continue;
+                const std::string theirs = x["installed"].as_string().empty() ? x["version"].as_string() : x["installed"].as_string();
+                if (!theirs.empty() && !mine.empty() && compare_versions(theirs, mine) < 0) { target = x["instance"].as_string(); break; }
+            }
+        }
+        if (target.empty()) result = "ok:0";
+        else if (update_peer(target, err)) { maint_busy_until_ = now + 1800; result = "ok:1"; }
+        else result = "erreur:" + err;
+    }
+    plans_->mark_run(p.id, now, result, utc_offset());
+    ++revision_;
+    log("maintenance %s (%s) : %s", p.id.c_str(), p.action.c_str(), result.c_str());
+}
+
+bool Engine::cancel_tonight(const std::string& id, std::string& error) {
+    plans::Plan p;
+    if (!plans_->get(id, p) || p.kind != "maintenance") { error = "automatisation inconnue"; return false; }
+    plans_->mark_run(id, now_unix(), "annulee", utc_offset());
+    ++revision_;
+    return true;
+}
+
+Json Engine::center_update_brief() {
+    const Json st = center_updater_->status();
+    Json o = Json::object();
+    o.set("state", st["state"]);
+    o.set("available", st["available"]);
+    return o;
+}
+
+Json Engine::apps_suite() {
+    Json out = Json::object();
+    for (Updater* u : {updater_.get(), center_updater_.get()}) {
+        const bool bc = u == updater_.get();
+        const std::string dir = bc ? fs::join(std::string(fs::dirname(app_dir_)), kBackupCenterTid) : fs::join(std::string(fs::dirname(app_dir_)), kPs5CenterTid);
+        std::string text;
+        Json v, a = Json::object();
+        const bool have = fs::read(fs::host(fs::join(dir, "version.json")), text, 65536) && Json::parse(text, v);
+        a.set("installed", have);
+        a.set("version", have ? v["version"].as_string() : std::string());
+        a.set("engine", have ? (v["engine"].as_string().empty() && bc ? v["version"].as_string() : v["engine"].as_string()) : std::string());
+        const Json st = u->status();
+        Json up = Json::object();
+        up.set("state", st["state"]);
+        up.set("message", st["message"]);
+        up.set("available", st["available"]);
+        up.set("bytes_done", st["bytes_done"]);    // l'avancement (tuile de l'appli sœur, 29/11)
+        up.set("bytes_total", st["bytes_total"]);
+        {   // 0.6.18 (PS5-01 restée en 0.6.13) : l'installation ratée en fond, dite au lieu d'un silence
+            std::lock_guard<std::mutex> l(apps_err_mu_);
+            const auto it = apps_err_.find(bc ? kBackupCenterTid : kPs5CenterTid);
+            if (it != apps_err_.end() && !it->second.empty()) up.set("install_error", it->second);
+        }
+        a.set("update", up);
+        out.set(bc ? kBackupCenterTid : kPs5CenterTid, a);
+    }
+    return out;
+}
+
+bool Engine::apps_install(const std::string& tid, const std::string& instance, std::string& error) {
+    if (!pbc::is_ours(tid)) { error = "appli inconnue"; return false; }
+    if (!instance.empty()) {  // sur une PS5 jumelée : elle l'installe depuis sa propre source
+        if (!link_) { error = "liaison indisponible"; return false; }
+        Json b = Json::object(), out;
+        b.set("tid", tid);
+        return link_->call(instance, "POST", "/api/v2/apps/install", b, out, error, 20);
+    }
+    const std::string run = images::running_title_soon();
+    if (!run.empty() && !pbc::is_ours(run) && !app_titles().count(run)) { error = "une partie est en cours : fermez le jeu d'abord"; return false; }
+    {   // 0.6.18 (essai PS5-01 : trois demandes restées sans effet derrière PS5 Browser) : une autre appli au premier plan
+        // empêche l'installation : on le dit tout de suite, au lieu de répondre comme si tout allait bien.
+        int app = -1;
+        std::string front;
+        if (images::foreground_app(app, front) && !front.empty() && !pbc::is_ours(front)) { error = "une autre appli est ouverte : fermez-la, puis relancez l'installation"; return false; }
+    }
+    { std::lock_guard<std::mutex> l(apps_err_mu_); apps_err_.erase(tid); }
+    Updater& u = tid == kBackupCenterTid ? *updater_ : *center_updater_;
+    const bool was_installed = !u.installed_version().empty();
+    if (!u.check(error)) return false;
+    const std::string dir = fs::join(std::string(fs::dirname(app_dir_)), tid);
+    std::thread([this, &u, tid, dir, was_installed] {  // recherche, puis installation vérifiée, puis inscription si nouvelle
+        for (int i = 0; i < 180; ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const std::string st = u.status()["state"].as_string();
+            if (st == "available") {
+                std::string e2;
+                if (!u.install(e2)) {
+                    log("apps install %s: %s", tid.c_str(), e2.c_str());
+                    std::lock_guard<std::mutex> l(apps_err_mu_);
+                    apps_err_[tid] = e2.empty() ? std::string("installation impossible") : e2;  // 0.6.18 : dite dans /apps/suite
+                    return;
+                }
+                continue;
+            }
+            if (st == "error") { std::lock_guard<std::mutex> l(apps_err_mu_); apps_err_[tid] = u.status()["message"].as_string().empty() ? std::string("installation impossible") : u.status()["message"].as_string(); return; }
+            if (st == "installed") {
+                if (!was_installed) {
+                    std::string e3;
+                    if (images::register_folder(tid, dir, e3)) log("apps install %s: inscrite", tid.c_str());
+                    else log("apps install %s: inscription impossible : %s", tid.c_str(), e3.c_str());
+                }
+                return;
+            }
+            if (st == "error" || st == "up_to_date") return;
         }
     }).detach();
     return true;
@@ -1977,6 +2436,7 @@ Json Engine::status() const {
         b.set("link_id", link_id_);
         b.set("busy", true);
         b.set("started_at", started_at_);           // l'appli voit quand même un nouveau moteur (fenêtre « rouvrir »)
+        b.set("full_at", full_last_at_copy_.load());          // la carte « Sauvegarde complète ancienne » ne disparaît pas quand le moteur est occupé
         b.set("update", updater_->status());        // et l'état des mises à jour (verrou à part)
         b.set("busy_in", std::string(g_engine_op.load()));
         b.set("busy_for", now_unix() - g_engine_op_since.load());
@@ -1993,6 +2453,8 @@ Json Engine::status() const {
     j.set("instance", instance_);
     j.set("link_id", link_id_);  // identifiant stable (liaison entre consoles)
     j.set("firmware", firmware());  // système de la console (format conseillé pour un jeu reçu)
+    j.set("rules_refused", static_cast<std::int64_t>(ev_refused_.load()));  // PS5 Center › « À faire »
+    j.set("full_at", full_last_at_copy_.load());  // dernière sauvegarde complète (copie atomique, sans verrou) : « À faire » si elle est ancienne
     j.set("role", stopping_since_.load() ? "stopping" : "active");
     j.set("slow_locks", slow_locks_json());
     j.set("files_stage", files::stage_json());
@@ -2003,6 +2465,7 @@ Json Engine::status() const {
         a.set("title", ttl);
         j.set("active_task", a);
     }
+    j.set("base_revision", base_revision());
     j.set("revision", revision());
     j.set("items", static_cast<std::uint64_t>(items_.size()));
     j.set("scanning", scanning_);
@@ -2057,8 +2520,10 @@ Json Engine::browse_config(const Json& body, std::string& error) {
     const std::string id = body["id"].as_string();
     store::Remote known;
     if (cfg.password.empty() && !id.empty() && remotes_->find(id, known)) cfg.password = known.ftp.password;
-    if (body["type"].as_string() == "webdav" && cfg.pin.empty() && !id.empty() && remotes_->find(id, known)) cfg.pin = known.ftp.pin;
-    if (body["type"].as_string() == "webdav" && cfg.pin.empty() && !store::webdav_trust(cfg, error)) return Json();
+    const std::string btype = body["type"].as_string();
+    if ((btype == "webdav" || btype == "sftp") && cfg.pin.empty() && !id.empty() && remotes_->find(id, known)) cfg.pin = known.ftp.pin;
+    if (btype == "webdav" && cfg.pin.empty() && !store::webdav_trust(cfg, error)) return Json();
+    if (btype == "sftp" && cfg.pin.empty() && !store::sftp_trust(cfg, error)) return Json();  // parcourir avant d'enregistrer
     auto st = store::connect(body["type"].as_string(), cfg, error);
     if (!st) return Json();
     if (body["mkdir"].as_bool(false)) {  // « Nouveau dossier… » de l'explorateur, avant ou après l'enregistrement
@@ -2078,7 +2543,7 @@ bool Engine::mkdir_in(store::Store& st, const std::string& path, std::string& er
         error = "nom de dossier invalide";
         return false;
     }
-    if (!st.mkdirs(p)) { error = "dossier impossible à créer : " + p; return false; }
+    if (!st.mkdirs(p)) { error = msgf("dossier impossible à créer : %s", p); return false; }
     return true;
 }
 
@@ -2109,6 +2574,8 @@ bool Engine::test_config(const Json& body, std::string& error) {
     if (!body["link"].as_string().empty() && !take_link(body, r, error)) return false;
     if (r.ftp.password.empty() && !id.empty() && remotes_->find(id, known)) r.ftp.password = known.ftp.password;
     if (r.type == "webdav" && !store::webdav_trust(r.ftp, error)) return false;  // certificat maison du NAS accepté pour ce test
+    if (r.type == "sftp" && !store::sftp_trust(r.ftp, error)) return false;
+    if (r.type == "ftp" && !store::ftp_trust(r.ftp, error)) return false;
     return store::Remotes::test(r, error);
 }
 
@@ -2123,7 +2590,7 @@ Json Engine::list_store(store::Store& st0, const std::string& path, std::string&
     std::string p = path.empty() ? "/" : path;
     if (p != "/" && p.back() == '/') p.pop_back();
     std::vector<fs::Entry> entries;
-    if (!st->list(p, entries)) { error = "dossier illisible : " + p; return Json(); }
+    if (!st->list(p, entries)) { const std::string why = st->list_error(); error = why.empty() ? msgf("dossier illisible : %s", p) : why; return Json(); }
     std::sort(entries.begin(), entries.end(), [](const fs::Entry& a, const fs::Entry& b) { return a.dir != b.dir ? a.dir : a.name < b.name; });
     Json out = Json::object(), list = Json::array();
     out.set("path", p);
@@ -2152,7 +2619,7 @@ Json Engine::browse(const std::string& path, std::string& error) const {
         return out;
     }
     std::vector<fs::Entry> entries;
-    if (!fs::list(fs::host(p), entries)) { error = "dossier illisible : " + p; return Json(); }
+    if (!fs::list(fs::host(p), entries)) { error = msgf("dossier illisible : %s", p); return Json(); }
     std::sort(entries.begin(), entries.end(), [](const fs::Entry& a, const fs::Entry& b) { return a.dir != b.dir ? a.dir : a.name < b.name; });
     for (const auto& e : entries) {
         if (e.name.empty() || e.name[0] == '.') continue;
@@ -2169,8 +2636,10 @@ Json Engine::browse(const std::string& path, std::string& error) const {
 
 Json Engine::places_json() {
     if (!remotes_->purge_expired().empty()) ++revision_;  // partages arrivés à échéance : retirés tout seuls
-    MuGuard l(mu_, __FILE__, __LINE__);
+    std::vector<std::string> probes;
     Json a = Json::array();
+    {
+    MuGuard l(mu_, __FILE__, __LINE__);
     for (const auto& p : places_) {
         Json j = Json::object();
         j.set("id", p.id);
@@ -2185,11 +2654,18 @@ Json Engine::places_json() {
     for (const auto& r : remotes_->list()) {
         Json j = Json::object();
         j.set("id", r.id);
-        j.set("type", r.type == "smb" || r.type == "webdav" || r.type == "s3" || r.type == "gdrive" || r.type == "onedrive" || r.type == "dropbox" || r.type == "mega" || r.type == "share" ? std::string("ftp") : r.type);  // NAS FTP, SMB, WebDAV ou stockage S3 : même rôle partout (sauvegardes, synchro, transferts)
+        j.set("type", r.type == "smb" || r.type == "webdav" || r.type == "sftp" || r.type == "nfs" || r.type == "s3" || r.type == "gdrive" || r.type == "onedrive" || r.type == "dropbox" || r.type == "mega" || r.type == "share" ? std::string("ftp") : r.type);  // NAS FTP, SMB, WebDAV ou stockage S3 : même rôle partout (sauvegardes, synchro, transferts)
         j.set("protocol", r.type);
         j.set("use", r.use.empty() ? std::string("both") : r.use);  // Sauvegardes et Synchro, ou l'un des deux
         j.set("same_as", remotes_->same_as(r.id, "sync"));  // Synchro : même dossier du même NAS qu'un autre appareil, vide sinon
         j.set("same_backups_as", remotes_->same_as(r.id, "backups"));  // Sauvegardes : même dossier (ex. le NAS en FTP et en WebDAV)
+        if (const auto ids = remotes_->same_folder_ids(r.id); ids.size() > 1) {
+            j.set("accesses", static_cast<std::int64_t>(ids.size()));  // 3.2.65 : « un NAS, trois accès »
+            // 3.2.66 : le premier accès à ce dossier, quel que soit l'usage (same_backups_as reste vide pour un accès
+            // « Synchro seulement » : il ne compte pas dans les sauvegardes).
+            if (ids.front() != r.id) j.set("same_folder_as", ids.front());
+        }
+        probes.push_back(r.id);  // 3.2.66 : son repère, lu une fois (après le verrou du moteur)
         j.set("service", r.type == "share" ? r.ftp.host : r.ftp.service);  // S3 : « b2 », « aws »… ; partage : « mega » (logo du service)
         if (r.read_only()) j.set("readonly", true);  // lien de partage reçu : on y lit, on n'y écrit pas
         if (r.type == "share") j.set("expires", r.ftp.expires);
@@ -2202,7 +2678,29 @@ Json Engine::places_json() {
         a.push(j);
     }
     for (const auto& j : peer_places_.items()) a.push(j);  // disques des PS5 jumelées
+    }
+    for (const auto& id : probes) folder_probe_once(id);  // hors du verrou du moteur
     return a;
+}
+
+// Où est un jeu ou une appli (lot 81, Bibliothèque) : « internal », « usb », « ext » (stockage étendu USB, /mnt/ext0) ou
+// « m2 » (/mnt/ext1), d'après le chemin de son contenu (partie « app » d'abord) ; vide si on ne le sait pas.
+static std::string item_storage(const Item& it) {
+    std::vector<std::string> paths;
+    for (int pass = 0; pass < 2; ++pass)
+        for (const auto& c : it.components) {
+            if ((pass == 0) != (c.part == Part::app)) continue;
+            for (const char* k : {"pkg", "image", "registration"}) if (c.meta[k].is_string()) paths.push_back(c.meta[k].as_string());
+            for (const auto& s : c.sources) paths.push_back(s.source);
+        }
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        if (p.rfind("/mnt/ext1/", 0) == 0) return "m2";
+        if (p.rfind("/mnt/ext0/", 0) == 0) return "ext";
+        if (p.rfind("/mnt/usb", 0) == 0) return "usb";
+        if (p[0] == '/') return "internal";
+    }
+    return {};
 }
 
 Json Engine::items_json(const std::string& kind, const std::string& place) const {
@@ -2225,6 +2723,10 @@ Json Engine::items_json(const std::string& kind, const std::string& place) const
         Json j = it.to_json();
         if (ignored[i]) j.set("ignored", true);  // la télé et le web le montrent à part
         j.set("location", item_location(it));  // Parcourir (télé et web) : les listes de fichiers ne partent pas
+        j.set("storage", item_storage(it));
+        // Sans nom lisible (fiche du jeu illisible : « CUSA08344 » montré pour Detroit sur une PS5, 27/11) : le nom de la table
+        // livrée avec l'appli (titles), seulement pour l'affichage.
+        if ((it.title.empty() || it.title == it.title_id) && !it.title_id.empty()) { const std::string n = titles::name(it.title_id); if (!n.empty()) j.set("title", n); }
         // Le client n'a pas besoin des listes de fichiers : seulement composants, libellés et tailles.
         Json comps = Json::array();
         for (const auto& c : j["components"].items()) {
@@ -2496,8 +2998,21 @@ bool Engine::dest_busy(const std::string& key, std::string& who) {
     return false;
 }
 
+// L'archive a-t-elle été faite par cette PS5 ? Par son identifiant stable (gardé sur disque) ; les archives d'avant
+// 3.2.12 n'ont que l'identifiant de séance (changé à chaque démarrage) : à défaut, le même nom système, s'il est propre.
+bool Engine::from_here(const Json& m) const {
+    const Json& c = m["console"];
+    if (!c["link_id"].as_string().empty()) return c["link_id"].as_string() == link_id_;
+    if (c["instance"].as_string() == instance_) return true;
+    std::lock_guard<std::mutex> l(console_name_mu_);
+    const std::string n = c["name"].as_string();
+    return console_name_system_ && !n.empty() && n == console_name_ && n != "PS5" && n.rfind("PS5 · ", 0) != 0;
+}
+
 void Engine::stamp_console(backup::Request& req) {
     req.console_id = instance_;
+    req.console_firmware = firmware();
+    req.console_link = link_id_;
     std::lock_guard<std::mutex> l(console_name_mu_);
     req.console_name = console_name_.empty() ? std::string("PS5") : console_name_;
 }
@@ -2513,13 +3028,50 @@ bool Engine::backup(const std::string& key, const std::vector<Part>& parts, cons
 
 // Sauvegarde complète de la console : un élément « Cette PS5 » dont chaque catégorie cochée est
 // un composant, sauvegardé comme les autres (vers un disque ou le NAS).
-bool Engine::full_backup(const std::vector<std::string>& cats, const std::string& place_id, std::string& task_id, std::string& error) {
+bool Engine::full_backup(const std::vector<std::string>& cats, const std::string& place_id, std::string& task_id, std::string& error,
+                         const std::vector<std::string>& exclude, bool with_vault, const std::string& plan_id, int keep) {
     std::vector<Item> items;
     { MuGuard l(mu_, __FILE__, __LINE__); items = items_; }
     Item item;
-    if (!full::make_item(cats, items, item, error)) return false;
     if (place_id.empty() || place_id == "internal") { error = "choisissez un disque USB ou le NAS : une sauvegarde complète ne reste pas sur la console"; return false; }
-    return backup_item(std::move(item), {}, place_id, task_id, error, "", 0);
+    const bool with_settings = std::find(cats.begin(), cats.end(), "settings") != cats.end();
+    std::string vault_copy;
+    const bool attach = with_vault && vault_exists();
+    if (attach && !full_attach_vault(vault_copy)) { error = "le coffre n'a pas pu être joint : refaites-le (Paramètres › Coffre), ou sauvegardez sans lui"; return false; }
+    std::string make_err;
+    std::vector<std::string> excl;  // seulement des dossiers de /data ou de /user/download (B18), jamais au-dessus
+    for (const auto& x : exclude) {
+        if (x.find("..") != std::string::npos) continue;
+        if (x.rfind("/data/", 0) == 0 && x.find('/', 6) == std::string::npos) excl.push_back(x);
+        else if (x.rfind("/user/download/", 0) == 0 && x.size() > 15 && x.find('/', 15) == std::string::npos) excl.push_back(x);
+        else if ((x.rfind("images:/", 0) == 0 || x.rfind("saves:", 0) == 0 || x.rfind("captures:", 0) == 0 || x.rfind("accounts:", 0) == 0) && x.size() < 400) excl.push_back(x);  // B21 : mode sélection
+    }
+    if (!full::make_item(cats, items, item, make_err, excl) && !with_settings) { error = make_err; return false; }
+    auto settings_component = [&item] {
+        for (auto& c : item.components) if (c.meta["category"].as_string() == "settings") return &c;
+        if (item.key.empty()) {  // rien d'autre à copier : l'élément est fait ici
+            item.key = "system:full-backup"; item.kind = Kind::app; item.title = "Cette PS5 — sauvegarde complète";
+            item.platform = "PS5"; item.place_id = "internal"; item.image_type = "sauvegarde complète";
+        }
+        Component c;
+        c.part = Part::config;
+        c.label = "Démarrage et réglages";
+        c.meta = Json::object();
+        c.meta.set("category", "settings");
+        item.components.push_back(std::move(c));
+        return &item.components.back();
+    };
+    if (with_settings) {  // réglages de Backup Center (plans, appareils sans leurs mots de passe, émulateurs…)
+        const std::string file = fs::join(dir_, "full-reglages.json");
+        if (fs::write_atomic(fs::host(file), full_pbc_export().dump(true) + "\n")) settings_component()->sources.push_back({file, full::pbc_settings_rel, false});
+    }
+    if (attach) settings_component()->sources.push_back({vault_copy, full::pbc_vault_rel, false});  // connexions et réglages, chiffrés
+    if (item.components.empty()) { error = make_err.empty() ? "rien à sauvegarder dans les catégories choisies" : make_err; return false; }
+    // B19 (29/11) : le nom de la console dans celui de l'archive (deux PS5 sur le même NAS) ; un plan se marque dans le
+    // numéro de l'élément (« plan:<id> ») : sa rétention ne compte que ses propres archives, jamais une faite à la main.
+    item.title = console_name() + " — sauvegarde complète";
+    if (!plan_id.empty()) item.title_id = "plan:" + plan_id;
+    return backup_item(std::move(item), {}, place_id, task_id, error, "", plan_id.empty() ? 0 : keep);
 }
 
 Json Engine::full_plan() {
@@ -2539,6 +3091,1337 @@ Json Engine::full_plan() {
     }
     Json out = full_cache_.is_object() ? full_cache_ : Json::object();
     out.set("computing", full_busy_);
+    out.set("vault", vault_exists());  // sans coffre, les connexions ne seront pas gardées : dit avant de lancer
+    Json sp = Json::object();  // octets/s mesurés (ou par défaut) vers chaque destination possible
+    std::vector<std::string> ids;
+    { MuGuard m(mu_, __FILE__, __LINE__); for (const auto& p : places_) ids.push_back(p.id); }
+    for (const auto& r : remotes_->list()) ids.push_back(r.id);
+    for (const auto& id : ids) sp.set(id, install_speed("copy", id));
+    out.set("speeds", std::move(sp));
+    return out;
+}
+
+static std::string pbc_dir(std::string root);
+
+// Manifeste d'une archive, sur un disque de la console ou un NAS (à la racine du .pbck, ou dans « _pbc/ »).
+bool Engine::full_manifest(const std::string& place_id, const std::string& bundle, Json& m, std::string& error) {
+    if (bundle.empty() || bundle.find("..") != std::string::npos) { error = "sauvegarde invalide"; return false; }
+    std::unique_ptr<store::Store> st;
+    std::string path, inst, pl;
+    if (store::parse_peer_id(place_id, inst, pl)) {  // archive sur un disque de la PS5 qui demande la restauration
+        if (!link_) { error = "liaison indisponible"; return false; }
+        path = fs::join("/", bundle);
+        st = store::peer(*link_, inst, pl, "PS5");
+    } else if (place_id.rfind("remote:", 0) == 0) {
+        store::Remote r;
+        if (!remotes_->find(place_id, r)) { error = "appareil inconnu"; return false; }
+        std::string root = r.ftp.root.empty() ? "/" : r.ftp.root;
+        if (root.size() > 1 && root.back() == '/') root.pop_back();
+        path = bundle.find('/') == std::string::npos ? fs::join(pbc_dir(root), bundle) : fs::join(root, bundle);
+        st = remotes_->open(place_id, error);
+        if (!st) return false;
+    } else {
+        Place place;
+        std::string folder;
+        if (!resolve_place(place_id, place, error)) return false;
+        if (!places::backup_folder(place, settings().custom_folder, folder)) { error = "dossier introuvable"; return false; }
+        path = fs::join(folder, bundle);
+        st = store::local();
+    }
+    std::string text;
+    if (!(st->read_small(fs::join(path, "manifest.json"), text) || st->read_small(fs::join(path, "_pbc/manifest.json"), text)) || !Json::parse(text, m)) {
+        error = "manifeste illisible";
+        return false;
+    }
+    if (m["item"]["key"].as_string() != "system:full-backup") { error = "ce n'est pas une sauvegarde complète de la PS5"; return false; }
+    return true;
+}
+
+// Le bilan dans l'archive : bilan.json (le même que l'écran) et BILAN.txt, lisible sans la console (sur le NAS, un PC).
+// Hors du manifeste : rien ne change pour la vérification ni la restauration.
+void Engine::full_write_report(const std::string& place_id, const std::string& bundle, const Json& rep) {
+    std::string path, err;
+    auto st = version_store(place_id, bundle, path, err);
+    if (!st) { log("full bilan: %s", err.c_str()); return; }
+    std::string t = ui_text("Bilan de la sauvegarde complète") + " · " + rep["console"]["name"].as_string() + " · " + rep["created"].as_string() + "\n";
+    t += std::string(rep["verified"].as_bool() ? ui_text("Vérifiée : chaque fichier a été relu.") : ui_text("Incomplète : des fichiers n'ont pas été vérifiés.")) + "\n\n";
+    std::string skipped;  // une archive partielle ne promet jamais « Tout revient »
+    for (const auto& x : rep["skipped"].items()) skipped += (skipped.empty() ? "" : ", ") + ui_text(rep["categories"][x.as_string()]["label"].as_string());
+    const std::string part = skipped.empty() ? std::string() : ui_text("Seulement ce qui a été choisi. Pas dans cette archive : %s.", skipped);
+    t += ui_text("Si votre SSD est intact") + "\n  " + (part.empty() ? ui_text("Tout revient. Les jeux sont déjà sur leurs disques : il suffit de les réinscrire.") : part) + "\n\n";
+    t += ui_text("Si votre SSD est perdu") + "\n  ";
+    std::string games, manual;
+    for (const auto& g : rep["lost_games"].items()) games += (games.empty() ? "" : ", ") + g["title"].as_string();
+    if (!part.empty()) t += part + (games.empty() ? "" : "\n  " + ui_text("Jeux restés seulement sur l'interne : %s", games));
+    else t += games.empty() ? ui_text("Tout revient.") : ui_text("Tout revient sauf ces jeux restés seulement sur l'interne : %s", games);
+    for (const auto& m : rep["manual"].items()) {
+        const std::string id = m.as_string();
+        manual += (manual.empty() ? "" : ", ") + (id == "boot" ? ui_text("la chaîne de démarrage") : id == "accounts" ? ui_text("les comptes") : ui_text("les réglages de démarrage"));
+    }
+    if (!manual.empty()) t += "\n  " + ui_text("À refaire à la main : %s.", manual);
+    std::string left;
+    for (const auto& p : rep["left_out"].items()) left += (left.empty() ? "" : ", ") + p.as_string();
+    if (!left.empty()) t += "\n  " + ui_text("Identifiants jamais copiés (à ressaisir) : %s", left);
+    std::string chk, excl;
+    for (const auto& x : rep["saves_to_check"].items()) chk += (chk.empty() ? "" : ", ") + x["uid"].as_string() + "/" + x["title_id"].as_string();
+    if (!chk.empty()) t += "\n  " + ui_text("Parties à voir (image absente, vide ou non vérifiée) : %s", chk);
+    for (const auto& x : rep["excluded"].items()) excl += (excl.empty() ? "" : ", ") + x.as_string();
+    if (!excl.empty()) t += "\n  " + ui_text("Écartés à votre demande : %s", excl);
+    std::string moved;
+    for (const auto& x : rep["changed"].items()) moved += (moved.empty() ? "" : ", ") + x.as_string();
+    if (!moved.empty()) t += "\n  " + ui_text("Changés pendant la copie, pas dans l'archive : %s", moved);
+    std::string unread;
+    for (const auto& x : rep["unreadable"].items()) unread += (unread.empty() ? "" : ", ") + x.as_string();
+    if (!unread.empty()) t += "\n  " + ui_text("Illisibles sur la console (droits), pas dans l'archive : %s", unread);
+    t += "\n\n";
+    for (const auto& id : full::categories()) {
+        const Json& c = rep["categories"][id];
+        const std::string s = c["state"].as_string();
+        t += "- " + ui_text(c["label"].as_string()) + " : " +
+             (s == "verified" ? ui_text("vérifiée") : s == "incomplete" ? ui_text("incomplète") : ui_text("non choisie"));
+        if (s != "skipped") t += " · " + std::to_string(c["files"].as_int()) + " · " + std::to_string(c["bytes"].as_int() / 1048576) + " Mo";
+        t += "\n";
+    }
+    const bool a = st->write_small(fs::join(path, "bilan.json"), rep.dump(true) + "\n");
+    const bool b = st->write_small(fs::join(path, "BILAN.txt"), t);
+    log("full bilan écrit %s json=%d txt=%d", path.c_str(), a ? 1 : 0, b ? 1 : 0);
+}
+
+bool Engine::full_verify(const std::string& place_id, const std::string& bundle, bool cancel, std::string& error) {
+    if (cancel) { fv_stop_ = true; return true; }
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return false;
+    {
+        std::lock_guard<std::mutex> g(fv_mu_);
+        if (fv_busy_) { error = "une vérification est déjà en cours"; return false; }
+        fv_busy_ = true;
+        fv_stop_ = false;
+    }
+    std::thread([this, place_id, bundle, m] {
+        const std::string key = place_id + "|" + bundle;
+        auto put = [&](const Json& j) { std::lock_guard<std::mutex> g(fv_mu_); fv_.set(key, j); };
+        Json st = Json::object();
+        st.set("state", "running");
+        std::int64_t total = 0, total_bytes = 0, done = 0, done_bytes = 0, missing = 0, bad = 0;
+        for (const auto& f : m["files"].items()) { ++total; total_bytes += f["size"].as_int(); }
+        st.set("total", total);
+        st.set("bytes_total", total_bytes);
+        put(st);
+        std::string path, err;
+        auto store = version_store(place_id, bundle, path, err);
+        Json bad_list = Json::array();
+        std::vector<char> buf(1u << 20);
+        std::int64_t last = 0;
+        for (const auto& f : m["files"].items()) {
+            if (!store || fv_stop_.load()) break;
+            const std::string stored = f["stored"].as_string().empty() ? fs::join("data", f["path"].as_string()) : f["stored"].as_string();
+            const std::int64_t size = f["size"].as_int();
+            fs::Entry e;
+            bool ok = store->stat(fs::join(path, stored), e) && static_cast<std::int64_t>(e.size) == size;
+            if (!ok) ++missing;
+            else {
+                std::string rerr;
+                auto r = store->open(fs::join(path, stored), rerr);
+                Sha256 h;
+                ok = static_cast<bool>(r);
+                while (ok) {
+                    if (fv_stop_.load()) { ok = false; break; }
+                    const long n = r->read(buf.data(), buf.size());
+                    if (n < 0) { ok = false; break; }
+                    if (n == 0) break;
+                    h.add(buf.data(), static_cast<std::size_t>(n));
+                    done_bytes += n;
+                }
+                if (fv_stop_.load()) break;
+                if (!ok || h.hex() != f["sha256"].as_string()) { ok = false; ++bad; }
+            }
+            if (!ok && bad_list.size() < 50) bad_list.push(f["source"]);
+            ++done;
+            if (now_unix() != last) {  // une mise à jour par seconde au plus
+                last = now_unix();
+                st.set("done", done); st.set("bytes_done", done_bytes); st.set("missing", missing); st.set("bad", bad);
+                put(st);
+            }
+        }
+        st.set("state", !store ? "failed" : fv_stop_.load() ? "stopped" : "done");
+        if (!store) st.set("error", err);
+        st.set("done", done); st.set("bytes_done", done_bytes); st.set("missing", missing); st.set("bad", bad);
+        st.set("files", std::move(bad_list));
+        st.set("at", now_unix());
+        put(st);
+        log("full verify %s : %lld/%lld, %lld manquant(s), %lld abîmé(s)", key.c_str(), static_cast<long long>(done), static_cast<long long>(total),
+            static_cast<long long>(missing), static_cast<long long>(bad));
+        if (st["state"].as_string() == "done")
+            notify::send(ui_text("Archive vérifiée"), missing || bad ? ui_text("%s fichier(s) manquant(s) ou abîmé(s) : ils ne pourront pas être remis", std::to_string(missing + bad))
+                                                                      : ui_text("Chaque fichier relu : tout est intact"));
+        std::lock_guard<std::mutex> g(fv_mu_);
+        fv_busy_ = false;
+        ++revision_;
+    }).detach();
+    return true;
+}
+
+Json Engine::full_archives() {
+    std::vector<std::string> place_ids;
+    { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& pl : places_) if (pl.type == Place::Type::usb || pl.type == Place::Type::internal) place_ids.push_back(pl.id); }
+    for (const auto& r : remotes_->list()) if (r.type != "switch" && r.for_backups() && remotes_->same_as(r.id, "backups").empty()) place_ids.push_back(r.id);
+    Json list = Json::array();
+    for (const auto& pid : place_ids) {
+        const Json idx = backups_json(pid);
+        for (const auto& b : idx["backups"].items()) {
+            if (b["key"].as_string() != "system:full-backup") continue;
+            Json x = b;
+            x.set("place", pid);
+            // Vérifiée à la fin de la sauvegarde (marque « complete » posée après relecture) ; sinon partielle ; ancien format : lue en partie.
+            x.set("state", b["legacy"].as_bool() ? "legacy" : b["complete"].as_bool(true) ? "complete" : "partial");
+            {   // B22 : faite par CETTE PS5 (son identifiant de liaison ; sans lui, une archive d'un disque d'ici)
+                const std::string who = b["console"]["link_id"].as_string();
+                x.set("mine", who.empty() ? pid.rfind("remote:", 0) != 0 : who == link_id_);
+            }
+            {
+                std::lock_guard<std::mutex> g(fv_mu_);
+                const std::string k = pid + "|" + b["bundle"].as_string();
+                if (fv_.has(k)) x.set("check", fv_[k]);
+            }
+            list.push(std::move(x));
+        }
+    }
+    std::vector<Json> v(list.items().begin(), list.items().end());
+    std::stable_sort(v.begin(), v.end(), [](const Json& a, const Json& b) { return a["created_unix"].as_int() > b["created_unix"].as_int(); });
+    list = Json::array();
+    // « Sauvegarde complète » juste (PS5 Center, À faire) : la plus récente archive complète faite par CETTE PS5 (son
+    // identifiant de liaison ; sans lui, une archive d'un disque de cette PS5), si elle est plus récente que celle notée
+    // (full-last.json absent, tâches vidées, archive d'une version d'avant).
+    for (const auto& x : v) {
+        if (x["state"].as_string() != "complete") continue;
+        const std::string who = x["console"]["link_id"].as_string(), pid = x["place"].as_string();
+        const bool local = pid.rfind("remote:", 0) != 0;
+        if (who.empty() ? !local : who != link_id_) continue;
+        const std::int64_t at = x["created_unix"].as_int();
+        if (at <= full_last_at_copy_.load()) break;
+        std::string where = pid;  // le nom de l'endroit, comme à la fin d'une sauvegarde
+        if (store::Remote r; remotes_->find(pid, r)) where = r.tagged();
+        else { MuGuard m(mu_, __FILE__, __LINE__); for (const auto& p : places_) if (p.id == pid) where = p.label; }
+        std::lock_guard<std::mutex> l(full_last_mu_);
+        if (at > full_last_at_) {
+            full_last_at_ = at;
+            full_last_at_copy_.store(at);
+            full_last_where_ = where;
+            full_last_verified_ = false;
+            full_last_save();
+            log("sauvegarde complète : date reprise de l'archive la plus récente (%s)", pid.c_str());
+        }
+        break;
+    }
+    for (auto& x : v) list.push(std::move(x));
+    Json out = Json::object();
+    out.set("archives", std::move(list));
+    out.set("instance", instance_);
+    return out;
+}
+
+Json Engine::full_details(const std::string& cat) {
+    if (std::find(full::categories().begin(), full::categories().end(), cat) == full::categories().end()) {
+        Json e = Json::object();
+        e.set("error", "catégorie inconnue");
+        return e;
+    }
+    std::lock_guard<std::mutex> l(full_mu_);
+    const std::int64_t now = now_unix();
+    auto it = full_details_.find(cat);
+    const bool fresh = it != full_details_.end() && now - it->second.first <= 120;
+    if (!fresh && !full_details_busy_.count(cat)) {
+        full_details_busy_.insert(cat);
+        std::vector<Item> items;
+        { MuGuard m(mu_, __FILE__, __LINE__); items = items_; }
+        std::thread([this, cat, items = std::move(items)] {
+            Json j = full::details(cat, items);
+            std::lock_guard<std::mutex> g(full_mu_);
+            full_details_[cat] = {now_unix(), std::move(j)};
+            full_details_busy_.erase(cat);
+        }).detach();
+    }
+    Json out = it != full_details_.end() ? it->second.second : Json::object();
+    out.set("computing", full_details_busy_.count(cat) > 0);
+    return out;
+}
+
+Json Engine::full_restore_details(const std::string& place_id, const std::string& bundle, const std::string& cat, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::vector<Item> items;
+    { MuGuard l(mu_, __FILE__, __LINE__); items = items_; }
+    return full::restore_details(m, cat, from_here(m), items);
+}
+
+Json Engine::full_report(const std::string& place_id, const std::string& bundle, std::string& error) {
+    // 3.2.63 (mémoire, PS5-02 : « Voir le bilan » 100 s et des centaines de Mo) : le bilan écrit dans l'archive à la fin de
+    // la sauvegarde (bilan.json, le même calcul, fiches comprises) est relu tel quel ; le manifeste (chaque fichier de la
+    // console) n'est plus chargé que pour une archive sans bilan (ancienne, ou pendant l'écriture du bilan).
+    if (!bundle.empty() && bundle.find("..") == std::string::npos) {
+        std::string path, err, text;
+        if (auto st = version_store(place_id, bundle, path, err)) {
+            Json b;
+            if (st->read_small(fs::join(path, "bilan.json"), text) && Json::parse(text, b) && b.is_object() && b.has("categories") && b.has("cards")) {
+                b.set("from_bilan", true);
+                return b;
+            }
+        }
+    }
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::vector<Item> items;
+    { MuGuard l(mu_, __FILE__, __LINE__); items = items_; }
+    Json rep = full::report(m, items);
+    rep.set("cards", recovery_cards_in(m, items));  // B6 : fiches de récupération, fichier par fichier, dans cette archive
+    return rep;
+}
+
+// Jeux d'une sauvegarde complète (leurs inscriptions : /user/appmeta/<n°>, /user/app/<n°>) face à cette console :
+// « here » déjà inscrit, « found » son image, son dossier ou son .pkg est dans le dossier de jeux d'un disque (interne,
+// USB : on cherche par le numéro du jeu, pas par le numéro du port USB), « missing » nulle part. Une liste de dossiers
+// par disque : rien de lourd.
+Json Engine::full_games(const Json& m) {
+    auto is_tid = [](const std::string& t) {
+        return t.size() == 9 && (t.rfind("PPSA", 0) == 0 || t.rfind("CUSA", 0) == 0) && t.find_first_not_of("0123456789", 4) == std::string::npos;
+    };
+    std::set<std::string> tids, homebrew;
+    for (const auto& f : m["files"].items()) {
+        const std::string src = f["source"].as_string(), cat = full::category_of(f["path"].as_string());
+        for (const char* pre : {"/user/appmeta/", "/user/app/", "/data/homebrew/"}) {
+            if (src.rfind(pre, 0) != 0) continue;
+            const std::string rest = src.substr(std::strlen(pre)), t = rest.substr(0, rest.find('/'));
+            if (!is_tid(t)) continue;
+            if (std::string(pre) == "/data/homebrew/") homebrew.insert(t);  // une appli homebrew : remise avec les homebrews
+            else if (cat == "games") tids.insert(t);
+        }
+    }
+    struct Hit { std::string path, place, label, kind; };
+    std::map<std::string, Hit> hits;
+    std::vector<Place> ps;
+    { MuGuard l(mu_, __FILE__, __LINE__); ps = places_; }
+    auto ends = [](const std::string& n, const char* x) { const std::size_t k = std::strlen(x); return n.size() > k && strcasecmp(n.c_str() + n.size() - k, x) == 0; };
+    for (const auto& p : ps) {
+        if (p.mount.empty() || (p.type != Place::Type::internal && p.type != Place::Type::usb)) continue;
+        const std::string root = images::games_root(p.mount == "/user" ? std::string("/data") : p.mount);
+        std::vector<fs::Entry> es;
+        if (!fs::list(fs::host(root), es)) continue;
+        for (const auto& x : es) {
+            const std::string kind = x.dir ? "folder" : ends(x.name, ".pkg") ? "pkg"
+                                   : ends(x.name, ".exfat") || ends(x.name, ".ffpfsc") || ends(x.name, ".ffpkg") || ends(x.name, ".ffpfs") ? "image" : "";
+            if (kind.empty()) continue;
+            for (const auto& t : tids) {
+                if (x.name.find(t) == std::string::npos) continue;
+                auto h = hits.find(t);
+                if (h != hits.end() && (h->second.kind != "pkg" || kind == "pkg")) continue;  // une image ou un dossier d'abord
+                hits[t] = Hit{fs::join(root, x.name), p.id, p.label, kind};
+            }
+        }
+    }
+    Json out = Json::array();
+    for (const auto& t : tids) {
+        if (homebrew.count(t)) continue;
+        Json g = Json::object();
+        g.set("title_id", t);
+        std::string title = t;
+        {
+            MuGuard l(mu_, __FILE__, __LINE__);
+            for (const auto& it : items_) if (it.title_id == t) { title = it.title; break; }
+        }
+        const Json* known = nullptr;  // titre et installation native notés dans l'archive (3.2.9 et après)
+        for (const auto& c : m["components"].items()) if (c["meta"]["titles"].has(t)) known = &c["meta"]["titles"][t];
+        if (title == t && known && !(*known)["title"].as_string().empty()) title = (*known)["title"].as_string();
+        g.set("title", title);
+        const auto h = hits.find(t);
+        const bool here = fs::is_dir(fs::host("/user/app/" + t + "/sce_sys"));
+        g.set("state", here ? "here" : h != hits.end() ? "found" : known && (*known)["native"].as_bool() ? "reinstall" : "missing");
+        if (h != hits.end()) { g.set("path", h->second.path); g.set("place", h->second.place); g.set("place_label", h->second.label); g.set("kind", h->second.kind); }
+        out.push(std::move(g));
+    }
+    return out;
+}
+
+// Réinscrire les jeux retrouvés : un .pkg par Kraken (le nôtre, ou celui installé qui le prend tout seul), une image ou
+// un dossier par ShadowMount (le nôtre : parcours tout de suite ; celui installé : à la fermeture de l'appli).
+void Engine::full_reregister(const Json& games) {
+    int ok = 0, n = 0;
+    bool scan = false;
+    for (const auto& g : games.items()) {
+        if (g["state"].as_string() != "found") continue;
+        ++n;
+        std::string err;
+        if (g["kind"].as_string() == "pkg") {
+            if (pkg_uses() == "theirs") { ++ok; continue; }
+            if (!kraken_mount(g["path"].as_string(), g["title_id"].as_string(), err).is_null()) ++ok;
+            else log("full games: %s — %s", g["title_id"].as_string().c_str(), err.c_str());
+        } else { scan = true; ++ok; }
+    }
+    if (scan && images_uses() == "ours") smp_scan_now();
+    log("full games: %d/%d réinscrit(s)", ok, n);
+    if (n) notify::send(ui_text("Jeux réinscrits depuis leurs disques"), ui_text("%s jeu(x) : ils réapparaissent sur l'écran d'accueil", std::to_string(ok)));
+    ++revision_;
+}
+
+Json Engine::full_pbc_export() {
+    Json j = Json::object();
+    j.set("version", 1);
+    j.set("settings", settings().to_json());
+    Json pl = Json::array();
+    for (const auto& p : plans_->list()) pl.push(p.to_json());
+    j.set("plans", std::move(pl));
+    Json rem = Json::array();  // les appareils : nom et adresse seulement, jamais mot de passe ni jeton (à reconnecter)
+    for (const auto& r : remotes_->list()) {
+        Json x = Json::object();
+        x.set("id", r.id);
+        x.set("name", r.name);
+        x.set("type", r.type);
+        x.set("address", r.address());
+        rem.push(std::move(x));
+    }
+    j.set("remotes", std::move(rem));
+    for (const char* f : {"emulator-settings.json", "sync-prefs.json"}) {
+        std::string text;
+        Json v;
+        if (fs::read(fs::host(fs::join(dir_, f)), text) && Json::parse(text, v)) j.set(f, v);
+    }
+    return j;
+}
+
+bool Engine::full_pbc_read(const std::string& place_id, const std::string& bundle, const Json& m, Json& out) {
+    for (const auto& f : m["files"].items()) {
+        if (!full::is_pbc_settings(f["path"].as_string())) continue;
+        std::string path, err, text;
+        auto st = version_store(place_id, bundle, path, err);
+        if (!st) return false;
+        const std::string stored = f["stored"].as_string().empty() ? fs::join("data", f["path"].as_string()) : f["stored"].as_string();
+        return st->read_small(fs::join(path, stored), text) && Json::parse(text, out) && out.is_object();
+    }
+    return false;
+}
+
+// Ce que les réglages de l'archive apporteraient ici : plans absents, appareils à reconnecter.
+Json Engine::full_pbc_preview(const Json& x, bool same) {
+    (void)same;
+    int plans_new = 0;
+    for (const auto& pj : x["plans"].items()) {
+        plans::Plan cur;
+        if (!pj["id"].as_string().empty() && !plans_->get(pj["id"].as_string(), cur)) ++plans_new;
+    }
+    Json reconnect = Json::array();
+    const auto here = remotes_->list();
+    for (const auto& r : x["remotes"].items()) {
+        bool found = false;
+        for (const auto& h : here) if (h.name == r["name"].as_string()) found = true;
+        if (!found) reconnect.push(r["name"]);
+    }
+    Json out = Json::object();
+    out.set("plans", plans_new);
+    out.set("reconnect", std::move(reconnect));
+    return out;
+}
+
+// Remis sans rien écraser de plus récent : plans absents ajoutés (destination suivie par le nom de l'appareil),
+// réglages seulement s'ils n'ont pas changé ici depuis l'archive (ou « Remplacer quand même »), émulateurs et
+// préférences de synchro seulement s'ils manquent. Les appareils ne reviennent jamais seuls : à reconnecter.
+Json Engine::full_pbc_apply(const Json& x, bool same, bool force, std::int64_t created, const std::string& safety_dir) {
+    const auto here = remotes_->list();
+    std::map<std::string, std::string> old_names;  // appareil dans l'archive → son nom
+    for (const auto& r : x["remotes"].items()) old_names[r["id"].as_string()] = r["name"].as_string();
+    int plans_added = 0;
+    for (const auto& pj : x["plans"].items()) {
+        plans::Plan p = plans::Plan::from_json(pj);
+        plans::Plan cur;
+        if (p.id.empty() || plans_->get(p.id, cur)) continue;
+        store::Remote tmp;
+        if (p.place.rfind("remote:", 0) == 0 && !remotes_->find(p.place, tmp)) {
+            const auto it = old_names.find(p.place);
+            if (it != old_names.end()) for (const auto& h : here) if (h.name == it->second) p.place = h.id;
+        }
+        p.next_run = plans::next_run(p, now_unix(), utc_offset());
+        plans_->put(p);
+        ++plans_added;
+    }
+    bool settings_done = false;
+    if (x["settings"].is_object()) {
+        struct ::stat st {};
+        const std::string file = fs::host(fs::join(dir_, "settings.json"));
+        const bool newer_here = ::stat(file.c_str(), &st) == 0 && static_cast<std::int64_t>(st.st_mtime) > created;
+        if (!newer_here || force) {
+            const Json cur = settings().to_json();
+            if (!safety_dir.empty()) {  // l'état remplacé, gardé sur la console comme le reste
+                fs::mkdirs(fs::host(fs::join(safety_dir, "backup-center")));
+                fs::write_atomic(fs::host(fs::join(safety_dir, "backup-center/settings.json")), cur.dump(true) + "\n");
+            }
+            Json sj = x["settings"];
+            for (const char* k : {"tv_seen_version", "center_seen_version", "update_source", "update_channel"}) sj.set(k, cur[k]);
+            if (!same) for (const char* k : {"my_accounts", "account_names"}) sj.set(k, cur[k]);  // profils propres à cette PS5
+            settings_done = set_settings(Settings::from_json(sj));
+        }
+    }
+    {   // réglages d'émulateurs : seulement s'il n'y en a aucun ici
+        const std::string f = fs::host(fs::join(dir_, "emulator-settings.json"));
+        if (x["emulator-settings.json"].is_object() && !fs::exists(f) && fs::write_atomic(f, x["emulator-settings.json"].dump(true) + "\n")) catalog_.load_manual(f);
+    }
+    {   // préférences de synchro : les clés absentes ici
+        const std::string f = fs::host(fs::join(dir_, "sync-prefs.json"));
+        std::string text;
+        Json all;
+        if (!fs::read(f, text) || !Json::parse(text, all) || !all.is_object()) all = Json::object();
+        bool changed = false;
+        for (const auto& [k, v] : x["sync-prefs.json"].members()) if (!all.has(k)) { all.set(k, v); changed = true; }
+        if (changed) fs::write_atomic(f, all.dump(true));
+    }
+    const Json pre = full_pbc_preview(x, same);
+    Json out = Json::object();
+    out.set("plans", plans_added);
+    out.set("settings", settings_done);
+    out.set("reconnect", pre["reconnect"]);
+    ++revision_;
+    return out;
+}
+
+Json Engine::full_restore_plan(const std::string& place_id, const std::string& bundle, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    Json plan = full::restore_plan(m, from_here(m));
+    Json here = Json::array();  // profils de cette console (cible de l'association)
+    for (const auto& a : accounts::list()) {
+        Json j = Json::object();
+        j.set("uid", a.user_id);
+        j.set("name", a.name.empty() ? a.user_id : a.name);
+        here.push(std::move(j));
+    }
+    {   // suggestion d'association : même numéro sur la même PS5, sinon un seul profil du même nom ici ; plusieurs : à choisir
+        Json profs = Json::array();
+        for (auto p : plan["profiles"].items()) {
+            std::string sug;
+            int same_name = 0;
+            for (const auto& l : here.items()) {
+                if (plan["same_console"].as_bool() && l["uid"].as_string() == p["uid"].as_string()) sug = l["uid"].as_string();
+                if (l["name"].as_string() == p["name"].as_string()) ++same_name;
+            }
+            if (sug.empty() && same_name == 1)
+                for (const auto& l : here.items()) if (l["name"].as_string() == p["name"].as_string()) sug = l["uid"].as_string();
+            p.set("suggest", sug);
+            if (sug.empty() && same_name > 1) p.set("ambiguous", true);
+            profs.push(std::move(p));
+        }
+        plan.set("profiles", std::move(profs));
+    }
+    plan.set("local_profiles", std::move(here));
+    const Json now = accounts::registry_slots();
+    Json acts = Json::array();
+    for (const auto& c : m["components"].items())
+        for (const auto& s : c["meta"]["registry"].items()) {
+            if (s["account_id"].as_string().empty()) continue;
+            Json j = Json::object();
+            j.set("name", s["name"]);
+            j.set("archive_id", s["account_id"]);
+            int n_here = 0, n_arc = 0;
+            for (const auto& c2 : m["components"].items())
+                for (const auto& s2 : c2["meta"]["registry"].items()) if (s2["name"].as_string() == s["name"].as_string() && !s2["account_id"].as_string().empty()) ++n_arc;
+            for (const auto& h : now.items())
+                if (h["name"].as_string() == s["name"].as_string()) { ++n_here; j.set("user_id", h["user_id"]); j.set("here_id", h["account_id"]); }
+            if (n_here > 1 || n_arc > 1) { j.set("ambiguous", true); j.set("user_id", ""); }  // plusieurs profils de ce nom : rien d'automatique
+            j.set("same", j["here_id"].as_string() == s["account_id"].as_string());
+            acts.push(std::move(j));
+        }
+    plan.set("activations", std::move(acts));
+    const Json games = full_games(m);
+    int g_here = 0, found = 0, missing = 0, reinstall = 0;
+    for (const auto& g : games.items()) { const std::string s = g["state"].as_string(); (s == "here" ? g_here : s == "found" ? found : s == "reinstall" ? reinstall : missing)++; }
+    Json steps = Json::array();
+    Json pbc;
+    const bool has_pbc = full_pbc_read(place_id, bundle, m, pbc);
+    for (auto st : plan["steps"].items()) {
+        if (st["id"].as_string() == "system") {  // bases des applis, registre : même PS5 et même système seulement
+            st.set("firmware_here", firmware());
+            st.set("firmware_archive", m["console"]["firmware"]);
+        }
+        if (st["id"].as_string() == "settings" && has_pbc) st.set("backup_center", full_pbc_preview(pbc, from_here(m)));
+        if (st["id"].as_string() == "games") {
+            st.set("games_here", g_here); st.set("games_found", found); st.set("games_missing", missing); st.set("games_reinstall", reinstall);
+            if (st["state"].as_string() == "manual" && found) {  // autre PS5 : pas de fichiers d'inscription, mais la réinscription
+                st.set("state", "restore"); st.set("same", g_here); st.set("restore", found); st.set("bytes", 0);
+            } else if (st["state"].as_string() != "manual") st.set("restore", st["restore"].as_int() + found);
+        }
+        steps.push(std::move(st));
+    }
+    plan.set("steps", std::move(steps));
+    plan.set("games", games);
+    return plan;
+}
+
+// « Réactiver l'identifiant » : l'identifiant que ce profil avait dans la sauvegarde complète (jamais un identifiant
+// tapé à la main), sur le profil d'ici du même nom (accounts/activation.hpp : copie d'avant, relecture, retour arrière).
+Json Engine::full_activate(const std::string& place_id, const std::string& bundle, const std::string& name, std::string& error) {
+    if (game_running_.load()) { error = "un jeu est lancé : fermez-le d'abord"; return Json::object(); }
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::string id;
+    int n_arc = 0, n_here = 0;
+    for (const auto& c : m["components"].items())
+        for (const auto& s : c["meta"]["registry"].items())
+            if (s["name"].as_string() == name && !s["account_id"].as_string().empty()) { id = s["account_id"].as_string(); ++n_arc; }
+    if (id.empty()) { error = "pas d'identifiant pour ce profil dans la sauvegarde"; return Json::object(); }
+    std::string user_id;
+    for (const auto& a : accounts::list()) if (a.name == name) { user_id = a.user_id; ++n_here; }
+    if (user_id.empty()) { error = "aucun profil de ce nom sur cette PS5 : créez-le d'abord"; return Json::object(); }
+    if (n_here > 1 || n_arc > 1) { error = "plusieurs profils portent ce nom : renommez-en un d'abord, rien n'a été écrit"; return Json::object(); }
+    Json report;
+    if (!activation::apply(user_id, activation::parse_id(id), fs::join(dir_, "comptes-avant"), report, error)) return report;
+    log("full activate name=%s user=%s", name.c_str(), user_id.c_str());
+    return report;
+}
+
+bool Engine::full_restore(const std::string& place_id, const std::string& bundle, const std::vector<std::string>& cats,
+                          std::string& task_id, std::string& error, const Json& profiles, const Json& force_newer) {
+    if (game_running_.load()) { error = "un jeu est lancé : fermez-le d'abord (jamais de restauration pendant une partie)"; return false; }
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return false;
+    const bool same = from_here(m);
+    std::vector<std::string> keep;
+    for (const auto& c : cats) if (full::restorable(c, same)) keep.push_back(c);
+    Json regames = Json::array();
+    if (std::find(cats.begin(), cats.end(), "games") != cats.end()) {
+        const Json all_games = full_games(m);
+        for (const auto& g : all_games.items()) if (g["state"].as_string() == "found") regames.push(g);
+    }
+    Json pbc;
+    const bool with_pbc = std::find(keep.begin(), keep.end(), "settings") != keep.end() && full_pbc_read(place_id, bundle, m, pbc);
+    if (keep.empty() && regames.size() == 0) { error = "aucune catégorie choisie ne se remet encore par l'assistant"; return false; }
+    if (regames.size()) std::thread([this, regames] { full_reregister(regames); }).detach();
+    if (keep.empty()) { log("full restore place=%s bundle=%s : %zu jeu(x) à réinscrire", place_id.c_str(), bundle.c_str(), regames.size()); return true; }
+    char stamp[32];
+    const std::time_t t = static_cast<std::time_t>(now_unix());
+    std::tm tmv{};
+    ::localtime_r(&t, &tmv);
+    std::strftime(stamp, sizeof stamp, "%Y-%m-%d-%H%M%S", &tmv);
+    backup::RestoreRequest req;
+    req.categories = keep;
+    req.same_console = same;
+    req.safety_dir = fs::join(dir_, std::string("avant-restauration/") + stamp);  // l'état remplacé, gardé sur la console
+    for (const auto& c : force_newer.items()) req.force_newer.push_back(c.as_string());
+    req.overwrite = true;
+    if (with_pbc) {
+        const bool force = std::find(req.force_newer.begin(), req.force_newer.end(), "settings") != req.force_newer.end();
+        const Json r = full_pbc_apply(pbc, same, force, m["created_unix"].as_int(), req.safety_dir);
+        std::string names;
+        for (const auto& n : r["reconnect"].items()) names += (names.empty() ? "" : ", ") + n.as_string();
+        std::string body = ui_text("%s plan(s) ajouté(s)", std::to_string(r["plans"].as_int()));
+        if (r["settings"].as_bool()) body += " · " + ui_text("réglages remis");
+        if (!names.empty()) body += " · " + ui_text("à reconnecter : %s", names);
+        notify::send(ui_text("Réglages de Backup Center remis"), body);
+        log("full restore backup-center plans=%d settings=%d reconnect=%zu", static_cast<int>(r["plans"].as_int()), r["settings"].as_bool() ? 1 : 0, r["reconnect"].size());
+        bool others = false;  // les réglages seuls : rien à copier
+        for (const auto& f : m["files"].items())
+            if (full::category_of(f["path"].as_string()) == "settings" && full::restore_rule(f) == 0) others = true;
+        if (!others) keep.erase(std::remove(keep.begin(), keep.end(), "settings"), keep.end());
+        if (keep.empty()) return true;
+        req.categories = keep;
+    }
+    if (place_id.rfind("peer:", 0) == 0) {  // l'archive est chez la PS5 qui a demandé : lue à travers la liaison
+        req.bundle = fs::join("/", bundle);
+        req.remote_id = place_id;
+    } else if (place_id.rfind("remote:", 0) == 0) {
+        store::Remote r;
+        remotes_->find(place_id, r);
+        std::string root = r.ftp.root.empty() ? "/" : r.ftp.root;
+        if (root.size() > 1 && root.back() == '/') root.pop_back();
+        req.bundle = bundle.find('/') == std::string::npos ? fs::join(pbc_dir(root), bundle) : fs::join(root, bundle);
+        req.remote_id = r.id;
+    } else {
+        Place place;
+        std::string folder;
+        if (!resolve_place(place_id, place, error)) return false;
+        if (!places::backup_folder(place, settings().custom_folder, folder)) { error = "dossier introuvable"; return false; }
+        req.bundle = fs::join(folder, bundle);
+    }
+    req.item_key = "system:full-backup";
+    const bool with_saves = std::find(keep.begin(), keep.end(), "saves") != keep.end();
+    const bool with_files = std::any_of(keep.begin(), keep.end(), [](const std::string& c) { return c != "saves"; });
+    if (with_files) task_id = queue_->add_restore(req, ui_text("Restauration de la sauvegarde complète"));
+    int imports = 0;
+    if (with_saves) {
+        // Chaque partie (profil, jeu) par l'import vérifié : jeu fermé, copie de sécurité, re-signature pour un autre
+        // profil ou une autre PS5, contrôle final. Profil de l'archive → profil d'ici : `profiles`, sinon le même
+        // numéro sur la même console ; « » = ne pas remettre ses parties.
+        std::map<std::string, std::string> dirs;  // (profil|jeu) → dossier de ses images dans l'archive
+        for (const auto& f : m["files"].items()) {
+            if (full::category_of(f["path"].as_string()) != "saves") continue;
+            const std::string src = f["source"].as_string();
+            if (src.rfind("/user/home/", 0) != 0) continue;
+            const std::string uid = src.substr(11, src.find('/', 11) - 11);
+            std::size_t p = src.find("/savedata_prospero/"), n = 19;  // PS5
+            if (p == std::string::npos) { p = src.find("/savedata/"); n = 10; }  // PS4 (image + clé .bin)
+            if (p == std::string::npos || p != 11 + uid.size()) continue;
+            const auto e = src.find('/', p + n);
+            if (e == std::string::npos) continue;
+            const std::string tid = src.substr(p + n, e - p - n);
+            if (!full::looks_title_id(tid)) continue;  // sce_backup2… : dossiers de la console, pas des jeux
+            const std::string stored = f["stored"].as_string().empty() ? fs::join("data", f["path"].as_string()) : f["stored"].as_string();
+            dirs[uid + "|" + tid + (n == 10 ? "|ps4" : "|ps5")] = std::string(fs::dirname(fs::join(req.bundle, stored)));  // LAPY… : PS4 et PS5
+        }
+        // Seulement les parties qui manquent ou diffèrent ici : une partie identique n'est pas réimportée.
+        const auto dst_of = [&](const std::string& uid) {
+            std::string d = profiles.is_object() && profiles.has(uid) ? profiles[uid].as_string() : (same ? uid : std::string());
+            return d.size() == 8 && d.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos ? d : std::string();
+        };
+        const bool force = std::find(req.force_newer.begin(), req.force_newer.end(), "saves") != req.force_newer.end();
+        std::set<std::string> need;
+        for (const auto& [u, t] : full::saves_to_import(m, dst_of, force)) need.insert(u + "|" + t);
+        for (const auto& [k, dir] : dirs) {
+            const std::string uid = k.substr(0, k.find('|')), tid = k.substr(k.find('|') + 1, 9);
+            if (!need.count(uid + "|" + tid)) continue;
+            const std::string dst = dst_of(uid);
+            if (dst.empty()) continue;
+            Json r = Json::object();
+            if (!req.remote_id.empty()) { r.set("remote", req.remote_id); r.set("bundle", dir); }
+            else r.set("images_dir", dir);
+            r.set("place", place_id);
+            r.set("user_id", dst);
+            r.set("title_id", tid);
+            r.set("allow_resign", !same || dst != uid);
+            r.set("state_dir", dir_);
+            std::string title = tid, item_key = "title:" + tid;
+            {
+                MuGuard l(mu_, __FILE__, __LINE__);
+                for (const auto& it : items_) if (it.title_id == tid) { title = it.title; item_key = it.key; break; }
+            }
+            r.set("item_key", item_key);
+            const std::string id = queue_->add_restore_save(r, "Restaurer · " + title);
+            if (task_id.empty()) task_id = id;
+            ++imports;
+        }
+        const bool mapped = std::any_of(dirs.begin(), dirs.end(), [&](const auto& d) { return !dst_of(d.first.substr(0, d.first.find('|'))).empty(); });
+        if (!with_files && !imports && mapped && need.empty()) { log("full restore place=%s bundle=%s : parties déjà là", place_id.c_str(), bundle.c_str()); return true; }
+        if (!with_files && !imports) { error = "aucune partie à remettre : associez au moins un profil"; return false; }
+    }
+    log("full restore place=%s bundle=%s same=%d cats=%zu imports=%d", place_id.c_str(), bundle.c_str(), same ? 1 : 0, keep.size(), imports);
+    return true;
+}
+
+namespace {
+// Une vraie résolution par le DNS de cette console (NanoDNS écoute sur 127.0.0.1:53) : vrai si au moins une adresse.
+bool dns_resolves(const char* host, int timeout_ms) {
+    std::string q;
+    q += std::string("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00", 12);
+    for (const char* p = host; *p;) {
+        const char* dot = std::strchr(p, '.');
+        const std::size_t n = dot ? static_cast<std::size_t>(dot - p) : std::strlen(p);
+        q += static_cast<char>(n);
+        q.append(p, n);
+        p += n + (dot ? 1 : 0);
+    }
+    q += std::string("\x00\x00\x01\x00\x01", 5);  // type A, classe IN
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(53);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool ok = false;
+    if (::sendto(fd, q.data(), q.size(), 0, reinterpret_cast<sockaddr*>(&a), sizeof a) == static_cast<ssize_t>(q.size())) {
+        pollfd p{fd, POLLIN, 0};
+        unsigned char buf[512];
+        if (::poll(&p, 1, timeout_ms) > 0) {
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            ok = n >= 12 && buf[0] == 0x12 && buf[1] == 0x34 && (buf[3] & 0x0f) == 0 && ((buf[6] << 8) | buf[7]) > 0;  // pas d'erreur, ≥ 1 réponse
+        }
+    }
+    ::close(fd);
+    return ok;
+}
+// Un service qui écoute sur ce port de cette console (Lecture à distance : 9295).
+bool port_listening(int port, int timeout_ms) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<std::uint16_t>(port));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+    if (!ok && errno == EINPROGRESS) {
+        pollfd p{fd, POLLOUT, 0};
+        int err = 0;
+        socklen_t len = sizeof err;
+        ok = ::poll(&p, 1, timeout_ms) > 0 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+    }
+    ::close(fd);
+    return ok;
+}
+// « /mnt/usb1/ps5_autoloader/x » → « ps5_autoloader/x » (chemin sur la clé) ; vide si ce n'est pas une clé.
+std::string usb_rest(const std::string& src) {
+    if (src.rfind("/mnt/usb", 0) != 0) return {};
+    const auto a = src.find('/', 5);
+    return a == std::string::npos ? std::string() : src.substr(a + 1);
+}
+// Un fichier de l'archive → dst, par dst.part relu au SHA-256 du manifeste, puis renommé. Jamais par-dessus si !replace.
+bool copy_verified(store::Store& st, const std::string& path, const Json& f, const std::string& dst, std::vector<char>& buf, bool replace) {
+    const std::string stored = f["stored"].as_string().empty() ? fs::join("data", f["path"].as_string()) : f["stored"].as_string();
+    fs::mkdirs(std::string(fs::dirname(fs::host(dst))));
+    std::string rerr;
+    auto r = st.open(fs::join(path, stored), rerr);
+    FILE* o = r ? std::fopen(fs::host(dst + ".part").c_str(), "wb") : nullptr;
+    bool ok = o != nullptr;
+    Sha256 h;
+    while (ok) {
+        const long n = r->read(buf.data(), buf.size());
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        h.add(buf.data(), static_cast<std::size_t>(n));
+        ok = std::fwrite(buf.data(), 1, static_cast<std::size_t>(n), o) == static_cast<std::size_t>(n);
+    }
+    if (o) ok = std::fclose(o) == 0 && ok;
+    ok = ok && (f["sha256"].as_string().empty() || h.hex() == f["sha256"].as_string()) && (replace || !fs::exists(fs::host(dst))) &&
+         ::rename(fs::host(dst + ".part").c_str(), fs::host(dst).c_str()) == 0;
+    if (!ok) ::unlink(fs::host(dst + ".part").c_str());
+    return ok;
+}
+}  // namespace
+
+Json Engine::full_todo(const std::string& place_id, const std::string& bundle, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::set<std::string> usb_names, data_names;
+    int usb_files = 0;
+    bool nanodns = false;
+    for (const auto& f : m["files"].items()) {
+        const std::string src = f["source"].as_string();
+        if (full::restore_rule(f) == 2) {
+            const std::string rest = usb_rest(src);
+            if (!rest.empty()) { usb_names.insert(rest.substr(0, rest.find('/'))); ++usb_files; }
+            continue;
+        }
+        if (src.rfind("/data/", 0) == 0 && full::category_of(f["path"].as_string()) == "settings" && !full::is_pbc_settings(f["path"].as_string())) {
+            const std::string n = src.substr(6, src.find('/', 6) == std::string::npos ? std::string::npos : src.find('/', 6) - 6);
+            data_names.insert(n);
+            if (n == "nanodns") nanodns = true;
+        }
+    }
+    std::vector<Place> places;
+    { MuGuard l(mu_, __FILE__, __LINE__); places = places_; }
+    Json steps = Json::array();
+    {   // B5 : 0. nom de la console, celui de l'archive (réglé dans Paramètres de la PS5, jamais réécrit par nous)
+        Json s = Json::object();
+        s.set("id", "name");
+        const std::string want = m["console"]["name"].as_string(), here = console_name();
+        s.set("expected", want);
+        s.set("here", here);
+        s.set("state", want.empty() ? "info" : want == here ? "done" : "todo");
+        steps.push(std::move(s));
+    }
+    {   // 1. chaîne de démarrage : dans /data (remise avec « Réglages et démarrage »), et sur une clé USB (à la main)
+        Json s = Json::object();
+        s.set("id", "boot");
+        Json un = Json::array(), dn = Json::array(), usbs = Json::array();
+        bool usb_here = usb_names.empty(), data_here = true;
+        for (const auto& n : usb_names) un.push(n);
+        for (const auto& n : data_names) { dn.push(n); if (!fs::exists(fs::host(fs::join("/data", n)))) data_here = false; }
+        for (const auto& p : places) {
+            if (p.type != Place::Type::usb) continue;
+            Json u = Json::object();
+            u.set("id", p.id);
+            u.set("label", p.label);
+            bool has = !usb_names.empty();
+            for (const auto& n : usb_names) if (!fs::exists(fs::host(fs::join(p.mount, n)))) has = false;
+            u.set("has_chain", has);
+            if (has) usb_here = true;
+            usbs.push(std::move(u));
+        }
+        s.set("usb_names", std::move(un));
+        s.set("usb_files", usb_files);
+        s.set("data_names", std::move(dn));
+        s.set("data_here", data_here);
+        s.set("usb_here", usb_here);
+        s.set("usbs", std::move(usbs));
+        s.set("state", usb_here && data_here ? "done" : "todo");
+        steps.push(std::move(s));
+    }
+    std::string e2;
+    const Json plan = full_restore_plan(place_id, bundle, e2);
+    {   // 2. identifiants de compte (activation hors ligne) : ceux de l'archive, sur les profils du même nom
+        int todo = 0, total = 0;
+        for (const auto& a : plan["activations"].items()) { ++total; if (!a["same"].as_bool()) ++todo; }
+        Json s = Json::object();
+        s.set("id", "activation");
+        s.set("total", total);
+        s.set("todo", todo);
+        s.set("state", todo ? "todo" : "done");
+        steps.push(std::move(s));
+    }
+    {   // B5 : applis et leurs données, d'après leurs fiches de récupération lues sur cette console (rien d'écrit)
+        const Json rc = recovery_cards();
+        Json s = Json::object(), miss = Json::array();
+        s.set("id", "apps");
+        for (const auto& c : rc["cards"].items())
+            if (c["installed"].as_bool() && c["missing"].as_int() > 0) miss.push(c["name"]);
+        s.set("missing", miss);
+        s.set("state", rc.has("error") ? "info" : miss.size() ? "todo" : "done");
+        steps.push(std::move(s));
+    }
+    {   // B5 : parties : l'étape « Sauvegardes de jeux » du plan dit si elles sont déjà là
+        Json s = Json::object();
+        s.set("id", "saves");
+        std::string st = "info";
+        for (const auto& x : plan["steps"].items())
+            if (x["id"].as_string() == "saves") st = x["state"].as_string() == "same" ? "done" : x["state"].as_string() == "restore" ? "todo" : "info";
+        s.set("state", st);
+        steps.push(std::move(s));
+    }
+    {   // B7 (29/11) : captures et vidéos ; une galerie vide après une remise en service se remet seule, depuis cette archive
+        Json s = Json::object();
+        s.set("id", "captures");
+        std::string st = "info";
+        for (const auto& x : plan["steps"].items())
+            if (x["id"].as_string() == "captures") {
+                st = x["state"].as_string() == "same" ? "done" : x["state"].as_string() == "restore" ? "todo" : "info";
+                s.set("restore", x["restore"].as_int());
+                s.set("bytes", x["bytes"]);
+            }
+        s.set("state", st);
+        steps.push(std::move(s));
+    }
+    {   // B5 : connexions (NAS, Switch, nuages) : elles reviennent avec le coffre
+        Json s = Json::object();
+        s.set("id", "connections");
+        const bool v = vault_exists();
+        const std::size_t n = remotes_->list().size();
+        s.set("vault", v);
+        s.set("count", static_cast<std::int64_t>(n));
+        s.set("state", v && n ? "done" : "todo");
+        steps.push(std::move(s));
+    }
+    {   // 3. sortie vidéo, HDR, mode repos : pas dans la sauvegarde (réglages système) → consignes
+        Json s = Json::object();
+        s.set("id", "video");
+        s.set("state", "info");
+        steps.push(std::move(s));
+    }
+    {   // 4. NanoDNS : une vraie résolution par le DNS de la console (une écoute seule ne prouve rien)
+        Json s = Json::object();
+        s.set("id", "nanodns");
+        s.set("in_archive", nanodns);
+        const bool ok = dns_resolves("example.com", 1500);
+        s.set("resolves", ok);
+        s.set("state", ok ? "done" : nanodns ? "todo" : "info");
+        steps.push(std::move(s));
+    }
+    {   // 5. Lecture à distance : son service écoute-t-il ? L'association des appareils se refait depuis eux.
+        Json s = Json::object();
+        s.set("id", "remoteplay");
+        const bool on = port_listening(9295, 500);
+        s.set("listening", on);
+        s.set("state", on ? "done" : "todo");
+        steps.push(std::move(s));
+    }
+    {   // B5 : appareils de jeu à distance (Switch, Mac) : leur association se refait depuis PS5 Center, jamais d'ici
+        Json s = Json::object();
+        s.set("id", "devices");
+        s.set("same_console", plan["same_console"].as_bool());
+        s.set("state", "info");
+        steps.push(std::move(s));
+    }
+    {   // B5 : sauvegarde Sony récente (étape « sony » de Commencer) : un conseil, jamais une alerte
+        std::int64_t sony_at = 0;
+        {
+            std::lock_guard<std::mutex> l(sony_mu_);
+            sony_state_load_locked();
+            for (const auto& c : sony_state_["confirmed"].items()) sony_at = std::max(sony_at, c["at"].as_int());
+        }
+        Json s = Json::object();
+        s.set("id", "sony");
+        s.set("at", sony_at);
+        s.set("state", sony_at && now_unix() - sony_at < 90 * 86400 ? "done" : "info");
+        steps.push(std::move(s));
+    }
+    Json out = Json::object();
+    out.set("steps", std::move(steps));
+    out.set("console", m["console"]);
+    return out;
+}
+
+Json Engine::full_todo_usb(const std::string& place_id, const std::string& bundle, const std::string& usb_place, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    Place usb;
+    if (!resolve_place(usb_place, usb, error)) return Json::object();
+    if (usb.type != Place::Type::usb) { error = "choisissez une clé USB"; return Json::object(); }
+    std::string path;
+    auto st = version_store(place_id, bundle, path, error);
+    if (!st) return Json::object();
+    char stamp[32];
+    const std::time_t t = static_cast<std::time_t>(now_unix());
+    std::tm tmv{};
+    ::localtime_r(&t, &tmv);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
+    int copied = 0, failed = 0;
+    Json aside = Json::array();
+    std::set<std::string> moved;  // dossiers de tête déjà mis de côté (une seule fois)
+    std::vector<char> buf(1u << 20);
+    for (const auto& f : m["files"].items()) {
+        if (full::restore_rule(f) != 2) continue;
+        const std::string rest = usb_rest(f["source"].as_string());
+        if (rest.empty() || rest.find("..") != std::string::npos) continue;
+        const std::string top = rest.substr(0, rest.find('/'));
+        const std::string top_path = fs::join(usb.mount, top);
+        if (!moved.count(top)) {  // ce qui est déjà sur la clé : renommé, jamais effacé
+            moved.insert(top);
+            if (fs::exists(fs::host(top_path))) {
+                const std::string to = top_path + ".avant-" + stamp;
+                if (::rename(fs::host(top_path).c_str(), fs::host(to).c_str()) != 0) { error = msgf("impossible de mettre de côté %s", top_path); return Json::object(); }
+                aside.push(to);
+            }
+        }
+        if (copy_verified(*st, path, f, fs::join(usb.mount, rest), buf, true)) ++copied;
+        else ++failed;
+    }
+    log("full todo usb %s copied=%d failed=%d aside=%zu", usb.mount.c_str(), copied, failed, aside.size());
+    Json out = Json::object();
+    out.set("copied", copied);
+    out.set("failed", failed);
+    out.set("set_aside", std::move(aside));
+    out.set("usb", usb.label);
+    return out;
+}
+
+// ---- B8 : trophées (docs/ETUDE-B8-trophees-29-11.md) ----------------------------------------------------------------
+// Définitions : /user/trophy2/nobackup/conf/<NPWR…>/TROPHY.UCP (ajout seulement) ; progression d'un profil :
+// /user/home/<uid>/trophy2/nobackup/data/<NPWR…>/TRPTITLE.DAT. Profil d'origine (dans l'archive) et profil cible (ici)
+// choisis ; jamais d'une PS5 vers l'autre ; jamais par-dessus une progression plus avancée ; copie d'avant pour revenir.
+int trophies_earned_count(const std::string& d);
+namespace {
+constexpr const char* kTrophyConf = "/user/trophy2/nobackup/conf/";
+bool trophy_set_name(const std::string& n) {
+    return n.size() == 12 && n.rfind("NPWR", 0) == 0 && n[9] == '_' && n.find_first_not_of("0123456789", 4) == 9;
+}
+std::string trophy_dat(const std::string& uid, const std::string& set) { return "/user/home/" + uid + "/trophy2/nobackup/data/" + set + "/TRPTITLE.DAT"; }
+bool read_stored(store::Store& st, const std::string& path, const Json& f, std::string& out) {
+    const std::string stored = f["stored"].as_string().empty() ? fs::join("data", f["path"].as_string()) : f["stored"].as_string();
+    std::string err;
+    auto r = st.open(fs::join(path, stored), err);
+    if (!r) return false;
+    std::vector<char> buf(1u << 16);
+    while (true) {
+        const long n = r->read(buf.data(), buf.size());
+        if (n < 0) return false;
+        if (n == 0) break;
+        out.append(buf.data(), static_cast<std::size_t>(n));
+        if (out.size() > (8u << 20)) return false;
+    }
+    return f["sha256"].as_string().empty() || sha256_hex(out) == f["sha256"].as_string();
+}
+}  // namespace
+
+Json Engine::full_trophies(const std::string& place_id, const std::string& bundle, const std::string& from_uid, const std::string& to_uid, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::string e2;
+    const Json plan = full_restore_plan(place_id, bundle, e2);
+    // Ce que l'archive a : par profil, ses listes ; les définitions communes.
+    std::map<std::string, std::map<std::string, Json>> dats;  // uid → liste → fichier du manifeste
+    std::map<std::string, Json> confs;
+    for (const auto& f : m["files"].items()) {
+        const std::string src = f["source"].as_string();
+        if (src.rfind(kTrophyConf, 0) == 0) {
+            const std::string rest = src.substr(std::strlen(kTrophyConf)), set = rest.substr(0, rest.find('/'));
+            if (trophy_set_name(set) && rest == set + "/TROPHY.UCP") confs[set] = f;
+            continue;
+        }
+        if (src.rfind("/user/home/", 0) != 0) continue;
+        const std::string rest = src.substr(11), uid = rest.substr(0, rest.find('/'));
+        const std::string pre = uid + "/trophy2/nobackup/data/";
+        if (rest.rfind(pre, 0) != 0) continue;
+        const std::string set = rest.substr(pre.size(), rest.find('/', pre.size()) == std::string::npos ? std::string::npos : rest.find('/', pre.size()) - pre.size());
+        if (trophy_set_name(set) && rest == pre + set + "/TRPTITLE.DAT") dats[uid][set] = f;
+    }
+    Json out = Json::object();
+    out.set("same_console", from_here(m));
+    out.set("created", m["created"]);
+    out.set("has_conf", !confs.empty());
+    const bool ready = fs::exists(fs::host(kTrophyConf));
+    out.set("console_ready", ready);  // la console a-t-elle déjà créé ses dossiers de trophées ?
+    Json from_list = Json::array(), to_list = Json::array();
+    std::string from = from_uid, to = to_uid;
+    for (const auto& p : plan["profiles"].items()) {
+        Json j = Json::object();
+        j.set("uid", p["uid"]); j.set("name", p["name"]);
+        j.set("sets", static_cast<std::int64_t>(dats[p["uid"].as_string()].size()));
+        if (from.empty() && !dats[p["uid"].as_string()].empty()) from = p["uid"].as_string();
+        from_list.push(std::move(j));
+    }
+    for (const auto& l : plan["local_profiles"].items()) to_list.push(l);
+    if (to.empty())
+        for (const auto& p : plan["profiles"].items()) if (p["uid"].as_string() == from) to = p["suggest"].as_string();
+    bool to_ok = false;
+    for (const auto& l : plan["local_profiles"].items()) to_ok = to_ok || l["uid"].as_string() == to;
+    if (!to_ok) to.clear();
+    {   // trophées d'une autre PS5 (29/11, demandé) : seulement vers un profil qui a le MÊME identifiant de compte
+        std::string fname, arc_id, here_id;
+        for (const auto& p : plan["profiles"].items()) if (p["uid"].as_string() == from) fname = p["name"].as_string();
+        for (const auto& a : plan["activations"].items()) if (a["name"].as_string() == fname && !a["ambiguous"].as_bool()) arc_id = a["archive_id"].as_string();
+        const Json slots = accounts::registry_slots();
+        for (const auto& h : slots.items()) if (h["user_id"].as_string() == to) here_id = h["account_id"].as_string();
+        out.set("same_account", !arc_id.empty() && arc_id == here_id);
+    }
+    out.set("from_profiles", std::move(from_list));
+    out.set("to_profiles", std::move(to_list));
+    out.set("from", from);
+    out.set("to", to);
+    Json sets = Json::array();
+    std::string path, serr;
+    auto st = dats.count(from) ? version_store(place_id, bundle, path, serr) : nullptr;
+    for (const auto& [set, f] : dats[from]) {
+        Json j = Json::object();
+        j.set("id", set);
+        j.set("conf_archive", confs.count(set) > 0);
+        j.set("conf_here", fs::exists(fs::host(std::string(kTrophyConf) + set + "/TROPHY.UCP")));
+        std::string a;
+        const int ea = st && read_stored(*st, path, f, a) ? trophies_earned_count(a) : -1;
+        j.set("earned_archive", ea);
+        std::string h;
+        const bool here = !to.empty() && fs::read(fs::host(trophy_dat(to, set)), h, 8u << 20);
+        const int eh = here ? trophies_earned_count(h) : -1;
+        j.set("present_here", here);
+        j.set("earned_here", eh);
+        std::string state;
+        if (ea < 0) state = "bad";                                  // abîmé ou illisible dans l'archive : écarté
+        else if (here && sha256_hex(h) == f["sha256"].as_string()) state = "same";
+        else if (!here) state = "missing";                          // à remettre
+        else if (eh >= 0 && ea > eh) state = "ahead";               // l'archive est plus avancée : à proposer
+        else state = "keep";                                         // la console est au moins aussi avancée : jamais touché
+        j.set("state", state);
+        sets.push(std::move(j));
+    }
+    out.set("sets", std::move(sets));
+    return out;
+}
+
+Json Engine::full_trophies_restore(const std::string& place_id, const std::string& bundle, const std::string& from_uid, const std::string& to_uid, const Json& want, std::string& error) {
+    std::string e2;
+    const Json p = full_trophies(place_id, bundle, from_uid, to_uid, error);
+    if (!error.empty()) return Json::object();
+    if (!p["same_console"].as_bool() && !p["same_account"].as_bool()) { error = "autre PS5 et autre compte : ces trophées ne vont pas sur ce profil"; return Json::object(); }
+    if (!p["console_ready"].as_bool()) { error = "la console n'a pas encore créé ses dossiers de trophées : lancez d'abord un jeu une fois"; return Json::object(); }
+    if (p["to"].as_string().empty() || p["to"].as_string() != to_uid || p["from"].as_string() != from_uid) { error = "profil inconnu"; return Json::object(); }
+    if (foreground_app()["game"].as_bool()) { error = "fermez le jeu d'abord"; return Json::object(); }
+    std::set<std::string> chosen;
+    for (const auto& w : want.items()) chosen.insert(w.as_string());
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    std::string path;
+    auto st = version_store(place_id, bundle, path, error);
+    if (!st) return Json::object();
+    std::map<std::string, Json> files;
+    for (const auto& f : m["files"].items()) files[f["source"].as_string()] = f;
+    char stamp[32];
+    const std::time_t t = static_cast<std::time_t>(now_unix());
+    std::tm tmv{};
+    ::localtime_r(&t, &tmv);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tmv);
+    const std::string jdir = fs::join(fs::join(dir_, "trophees-avant"), stamp);
+    if (!fs::mkdirs(fs::host(jdir))) { error = "copie d'avant impossible"; return Json::object(); }
+    Json journal = Json::object(), added = Json::array(), saved = Json::array(), report = Json::array();
+    std::vector<char> buf(1u << 20);
+    auto save_journal = [&] {
+        journal.set("added", added); journal.set("saved", saved); journal.set("to", to_uid); journal.set("at", now_unix());
+        fs::write_atomic(fs::host(fs::join(jdir, "journal.json")), journal.dump());
+    };
+    for (const auto& s : p["sets"].items()) {
+        const std::string set = s["id"].as_string(), state = s["state"].as_string();
+        if (!chosen.count(set)) continue;
+        Json r = Json::object();
+        r.set("id", set);
+        if (state != "missing" && state != "ahead") { r.set("result", state == "same" ? "same" : "skipped"); report.push(std::move(r)); continue; }
+        const std::string dst = trophy_dat(to_uid, set), src = trophy_dat(from_uid, set);
+        if (!files.count(src)) { r.set("result", "skipped"); report.push(std::move(r)); continue; }
+        bool ok = true;
+        const std::string conf_dst = std::string(kTrophyConf) + set + "/TROPHY.UCP";
+        const bool conf_add = !fs::exists(fs::host(conf_dst)) && files.count(conf_dst);
+        if (conf_add) {  // définitions : ajout seulement
+            ok = copy_verified(*st, path, files[conf_dst], conf_dst, buf, false);
+            if (ok) { added.push(conf_dst); save_journal(); }
+        }
+        if (ok && fs::exists(fs::host(dst))) {  // la progression d'ici est copiée avant d'être remplacée
+            const std::string keep = fs::join(jdir, set + ".TRPTITLE.DAT");
+            std::string d;
+            ok = fs::read(fs::host(dst), d, 8u << 20) && fs::write_atomic(fs::host(keep), d);
+            if (ok) { Json x = Json::object(); x.set("path", dst); x.set("copy", keep); x.set("sha256", sha256_hex(d)); saved.push(std::move(x)); save_journal(); }
+        }
+        const bool was_here = fs::exists(fs::host(dst));
+        if (ok) ok = copy_verified(*st, path, files[src], dst, buf, true);
+        if (ok && !was_here) { added.push(dst); save_journal(); }
+        std::string back;
+        const int n = ok && fs::read(fs::host(dst), back, 8u << 20) ? trophies_earned_count(back) : -1;
+        ok = ok && n == s["earned_archive"].as_int();  // relu par notre lecteur : le même nombre que dans l'archive
+        r.set("result", ok ? "restored" : "failed");
+        r.set("earned", n);
+        report.push(std::move(r));
+        if (!ok) break;  // on s'arrête là : retour arrière proposé (ou fait plus bas)
+    }
+    save_journal();
+    bool failed = false;
+    for (const auto& r : report.items()) failed = failed || r["result"].as_string() == "failed";
+    Json out = Json::object();
+    out.set("sets", std::move(report));
+    out.set("journal", std::string(stamp));
+    if (failed) {  // automatique : une relecture fausse remet tout comme avant
+        std::string ue;
+        full_trophies_undo(stamp, ue);
+        out.set("undone", ue.empty());
+    }
+    log("trophées : remise %s → %s, journal %s%s", from_uid.c_str(), to_uid.c_str(), stamp, failed ? " (échec, retour arrière)" : "");
+    return out;
+}
+
+Json Engine::full_trophies_undo(const std::string& stamp, std::string& error) {
+    if (stamp.empty() || stamp.find_first_not_of("0123456789-") != std::string::npos) { error = "journal inconnu"; return Json::object(); }
+    const std::string jdir = fs::join(fs::join(dir_, "trophees-avant"), stamp);
+    std::string raw;
+    Json j;
+    if (!fs::read(fs::host(fs::join(jdir, "journal.json")), raw, 1u << 20) || !Json::parse(raw, j)) { error = "journal inconnu"; return Json::object(); }
+    int removed = 0, put_back = 0, bad = 0;
+    for (const auto& a : j["added"].items()) {  // seulement nos fichiers, sous les dossiers de trophées
+        const std::string ap = a.as_string();
+        if (ap.find("/trophy2/nobackup/") == std::string::npos || ap.find("..") != std::string::npos) continue;
+        if (::unlink(fs::host(ap).c_str()) == 0) ++removed;
+    }
+    for (const auto& x : j["saved"].items()) {
+        std::string d;
+        const std::string dst = x["path"].as_string();
+        if (dst.find("/trophy2/nobackup/data/") == std::string::npos || dst.find("..") != std::string::npos) continue;
+        if (fs::read(fs::host(x["copy"].as_string()), d, 8u << 20) && sha256_hex(d) == x["sha256"].as_string() && fs::write_atomic(fs::host(dst), d)) ++put_back;
+        else ++bad;
+    }
+    log("trophées : retour arrière %s (%d retirés, %d remis, %d en échec)", stamp.c_str(), removed, put_back, bad);
+    Json out = Json::object();
+    out.set("removed", removed);
+    out.set("put_back", put_back);
+    out.set("failed", bad);
+    return out;
+}
+
+// Système (expert) › Licences des jeux : celles qui manquent ici (full::license_rule), copiées et relues ; jamais une
+// licence déjà là, jamais une licence PSN d'une autre PS5.
+Json Engine::full_licenses(const std::string& place_id, const std::string& bundle, std::string& error) {
+    Json m;
+    if (!full_manifest(place_id, bundle, m, error)) return Json::object();
+    const bool same = from_here(m);
+    std::string path;
+    auto st = version_store(place_id, bundle, path, error);
+    if (!st) return Json::object();
+    int added = 0, failed = 0, here = 0, skipped = 0;
+    Json names = Json::array();
+    std::vector<char> buf(64u << 10);
+    for (const auto& f : m["files"].items()) {
+        const int rule = full::license_rule(f, same);
+        if (rule == 1) ++here;
+        if (rule == 3) ++skipped;
+        if (rule != 2) continue;
+        if (copy_verified(*st, path, f, f["source"].as_string(), buf, false)) { ++added; names.push(std::string(fs::basename(f["source"].as_string()))); }
+        else ++failed;
+    }
+    log("full licenses added=%d failed=%d here=%d skipped=%d", added, failed, here, skipped);
+    Json out = Json::object();
+    out.set("added", added);
+    out.set("failed", failed);
+    out.set("here", here);
+    out.set("skipped", skipped);
+    out.set("files", std::move(names));
+    return out;
+}
+
+bool Engine::full_peer_place(const std::string& on, const std::string& place_id, std::string& out, std::string& error) {
+    if (!link_) { error = "liaison indisponible"; return false; }
+    if (place_id.rfind("peer:", 0) == 0) { error = "cette archive est sur une autre PS5 : restaurez depuis elle"; return false; }
+    if (place_id.rfind("remote:", 0) == 0) {
+        store::Remote r;
+        if (!remotes_->find(place_id, r)) { error = "appareil inconnu"; return false; }
+        Json want = Json::object();
+        want.set("type", r.type);
+        want.set("host", r.ftp.host);
+        want.set("bucket", r.ftp.bucket);
+        want.set("root", r.ftp.root);
+        Json o;
+        if (!link_->call(on, "POST", "/api/v2/fullbackup/match-remote", want, o, error)) return false;
+        out = o["place"].as_string();
+        if (out.empty()) { error = msgf("« %s » n'est pas enregistré sur l'autre PS5 : ajoutez-le sur elle, ou copiez l'archive sur un disque de cette PS5", r.name); return false; }
+        return true;
+    }
+    Place place;
+    if (!resolve_place(place_id, place, error)) return false;
+    out = "peer:" + link_id_ + ":" + place.id;
+    return true;
+}
+
+std::string Engine::full_match_remote(const Json& want) {
+    return remotes_->find_folder(want["type"].as_string(), want["host"].as_string(), want["bucket"].as_string(), want["root"].as_string());
+}
+
+bool Engine::full_on_peer(const std::string& on, const std::string& method, const std::string& path, Json body, Json& out, std::string& error) {
+    std::string place;
+    if (!full_peer_place(on, body["place"].as_string(), place, error)) return false;
+    body.set("place", place);
+    auto qenc = [](const std::string& v) {
+        std::string o;
+        for (unsigned char ch : v) {
+            if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') o += static_cast<char>(ch);
+            else { char h[4]; std::snprintf(h, sizeof h, "%%%02X", ch); o += h; }
+        }
+        return o;
+    };
+    std::string p = path;
+    if (method == "GET") {
+        p += "?place=" + qenc(place) + "&bundle=" + qenc(body["bundle"].as_string());
+        if (!body["cat"].as_string().empty()) p += "&cat=" + qenc(body["cat"].as_string());
+    }
+    if (!link_->call(on, method, p, body, out, error, 120)) {
+        if (error.find("404") != std::string::npos || error == "introuvable") error = "l'autre PS5 doit d'abord être mise à jour";
+        return false;
+    }
+    if (method == "POST" && path == "/api/v2/tasks") {  // suivi depuis ici : ses tâches de cette archive
+        std::string name = on;
+        const Json peers = link_->peers();
+        for (const auto& x : peers.items()) if (x["instance"].as_string() == on && !x["name"].as_string().empty()) name = x["name"].as_string();
+        Json f = Json::object();
+        f.set("on", on);
+        f.set("name", name);
+        f.set("place", place);
+        f.set("first", out["id"]);
+        std::lock_guard<std::mutex> l(fpr_mu_);
+        fpr_ = std::move(f);
+    }
+    log("full on-peer %s %s %s", on.c_str(), method.c_str(), path.c_str());
+    return true;
+}
+
+Json Engine::full_peer_restore(bool cancel) {
+    Json f;
+    { std::lock_guard<std::mutex> l(fpr_mu_); f = fpr_; }
+    Json out = Json::object();
+    if (f["on"].as_string().empty() || !link_) return out;
+    out.set("on", f["on"]);
+    out.set("name", f["name"]);
+    Json tl;
+    std::string err;
+    if (!link_->call(f["on"].as_string(), "GET", "/api/v2/tasks", Json(), tl, err, 10)) { out.set("error", err); return out; }
+    std::int64_t since = -1;
+    for (const auto& t : tl["tasks"].items()) if (t["id"].as_string() == f["first"].as_string()) since = t["created"].as_int();
+    Json list = Json::array();
+    int active = 0;
+    for (const auto& t : tl["tasks"].items()) {
+        const std::string ty = t["type"].as_string(), st = t["state"].as_string();
+        if ((ty != "restore" && ty != "restore_save") || t["from_place"].as_string() != f["place"].as_string() || since < 0 || t["created"].as_int() < since) continue;
+        const bool live = st == "queued" || st == "running" || st == "paused";
+        if (live) ++active;
+        if (cancel && live) { Json o; std::string e2; link_->call(f["on"].as_string(), "POST", "/api/v2/tasks/" + t["id"].as_string() + "/cancel", Json::object(), o, e2, 10); }
+        Json j = Json::object();
+        for (const char* k : {"id", "type", "title", "state", "error", "progress"}) j.set(k, t[k]);
+        list.push(std::move(j));
+    }
+    out.set("tasks", std::move(list));
+    out.set("active", active);
     return out;
 }
 
@@ -2570,10 +4453,10 @@ bool Engine::backup_item(Item item, const std::vector<Part>& parts, const std::s
     if (place_id.rfind("remote:", 0) == 0) {  // appareil réseau : connexion vérifiée tout de suite
         store::Remote r;
         if (!remotes_->find(place_id, r)) { error = "appareil inconnu"; return false; }
-        if (r.read_only()) { error = "« " + r.name + " » est un partage en lecture seule"; return false; }
+        if (r.read_only()) { error = msgf("« %s » est un partage en lecture seule", r.name); return false; }
         auto st = remotes_->open(place_id, error);
         if (!st) return false;
-        if (!st->mkdirs(r.folder())) { error = "dossier impossible à créer sur " + r.name; return false; }
+        if (!st->mkdirs(r.folder())) { error = msgf("dossier impossible à créer sur %s", r.name); return false; }
         backup::Request req;
         req.item = item;
         req.parts = parts;
@@ -2604,8 +4487,8 @@ bool Engine::backup_item(Item item, const std::vector<Part>& parts, const std::s
         if (parts.empty() || std::find(parts.begin(), parts.end(), c.part) != parts.end()) need += c.bytes;
     fs::Space space;
     if (fs::space(fs::host(place.mount), space) && need + need / 100 > space.free) {
-        error = "place insuffisante sur " + place.label + " : il faut " + std::to_string(need / 1000000) + " Mo, " +
-                std::to_string(space.free / 1000000) + " Mo libres";
+        error = msgf("place insuffisante sur %s : il faut %d Mo, %d Mo libres", place.label, static_cast<long long>(need / 1000000),
+                     static_cast<long long>(space.free / 1000000));
         return false;
     }
     std::string folder;
@@ -2712,7 +4595,7 @@ bool Engine::restore_save(const std::string& place_id, const std::string& bundle
         Json item = Json::object();
         const std::string n = titles::name(title_id);
         item.set("title", n.empty() ? title_id : n);
-        item.set("key", "tid:ps5:" + title_id);
+        item.set("key", std::string(title_id.rfind("CUSA", 0) == 0 ? "tid:ps4:" : "tid:ps5:") + title_id);
         m.set("item", item);
     }
     r.set("bundle", bundle);
@@ -2794,7 +4677,11 @@ Json Engine::remote_index_cached(const std::string& id) {
     {
         std::lock_guard<std::mutex> l(remote_index_mu_);
         const auto it = remote_index_.find(id);
-        if (it != remote_index_.end()) { cached = it->second.second; have = true; refresh = now_unix() - it->second.first >= 120; }
+        // Appareil injoignable depuis 3 lectures de suite (éteint, pare-feu) : une nouvelle tentative toutes les 30 min
+        // seulement, au lieu de toutes les 2 min (le journal et le pare-feu se remplissaient de refus pour rien).
+        const auto f = remote_fail_.find(id);
+        const std::int64_t every = f != remote_fail_.end() && f->second >= 3 ? 1800 : 120;
+        if (it != remote_index_.end()) { cached = it->second.second; have = true; refresh = now_unix() - it->second.first >= every; }
         else refresh = true;
         if (remote_fetching_.count(id)) refresh = false;
     }
@@ -2861,11 +4748,13 @@ Json Engine::remote_index(const std::string& id, bool fresh) {
             }
             idx.set("backups", all);
             idx.set("layout", r.ftp.layout);
+            if (r.type != "share" && r.type != "switch") folder_marker(id, *st, root);  // 3.2.65 : le repère du dossier (un NAS par plusieurs accès)
         }
         else idx.set("error", "appareil injoignable : " + err);
     }
     std::lock_guard<std::mutex> l(remote_index_mu_);
     remote_index_[id] = {now_unix(), idx};
+    if (idx.has("error")) ++remote_fail_[id]; else remote_fail_.erase(id);
     return idx;
 }
 
@@ -2885,7 +4774,7 @@ Json Engine::adopt_backups(const std::string& id, std::string& error) {
         root = std::string(fs::dirname(root));
         if (root.empty()) root = "/";
     }
-    if (!st->mkdirs(pbc)) { error = "impossible de créer « " + pbc + " »"; return Json(); }
+    if (!st->mkdirs(pbc)) { error = msgf("impossible de créer « %s »", pbc); return Json(); }
     unsigned moved = 0, merged = 0, skipped = 0;
     Json log = Json::array();
     auto exists = [&](const std::string& p) { fs::Entry e; return st->stat(p, e); };
@@ -2903,7 +4792,7 @@ Json Engine::adopt_backups(const std::string& id, std::string& error) {
         if (st->list(from, left) && left.empty()) { st->remove(from); ++merged; }  // dossier vide après fusion
     };
     std::vector<fs::Entry> top;
-    if (!st->list(root, top)) { error = "dossier illisible : " + root; return Json(); }
+    if (!st->list(root, top)) { error = msgf("dossier illisible : %s", root); return Json(); }
     for (const auto& d : top) {
         if (!d.dir || d.name == "PBC Backup" || d.name.size() < 8 || d.name.compare(d.name.size() - 7, 7, " backup") != 0) continue;
         move(fs::join(root, d.name), fs::join(pbc, d.name), 0);
@@ -2950,7 +4839,7 @@ bool Engine::update_remote(const std::string& id, const Json& body, std::string&
         if (!take_link(body, r, error)) return false;
         r.name = name;
         if (!remotes_->update(id, r, error)) return false;
-        { std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(id); }
+        { std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(id); remote_fail_.erase(id); }
         ++revision_;
         return true;
     }
@@ -3156,10 +5045,10 @@ Json Engine::sync_compare(const std::string& a, const std::string& b, std::strin
                 }
             }
             info.set("name", arg == "/data/prosperoeden" ? "ProsperoEden" : "ProsperoEden (/data/eden)");
-            if (!any) { error = "Eden introuvable : " + arg; return false; }
+            if (!any) { error = msgf("Eden introuvable : %s", arg); return false; }
             return true;
         }
-        error = "côté inconnu : " + kind + " (bientôt : PS5, PS4, cartes mémoire PS1/PS2…)";
+        error = msgf("côté inconnu : %s (bientôt : PS5, PS4, cartes mémoire PS1/PS2…)", kind);
         return false;
     };
     std::vector<Ref> ra, rb;
@@ -3278,12 +5167,47 @@ Json Engine::plans_json() {
 std::string Engine::save_plan(const Json& body, std::string& error) {
     plans::Plan p = plans::Plan::from_json(body);
     if (p.name.empty()) { error = "donnez un nom au plan"; return ""; }
-    if (p.items.empty() && p.rule.empty()) { error = "choisissez quoi sauvegarder"; return ""; }
+    if (body["kind"].as_string() == "maintenance" && p.kind.empty()) { error = "automatisation inconnue (reboot, update_self, update_peers)"; return ""; }
+    p.tries = p.stage = 0;
+    p.retry_at = 0;
+    if (!p.kind.empty() && p.id.empty()) {  // une seule automatisation par action : une 2e création renvoie la première
+        for (const auto& x : plans_->list()) if (x.kind == p.kind && x.action == p.action) return x.id;
+    }
+    if (p.kind.empty() && p.items.empty() && p.rule.empty()) { error = "choisissez quoi sauvegarder"; return ""; }
     if (p.timing == plans::Timing::weekly && !p.weekdays) { error = "choisissez au moins un jour"; return ""; }
     p.next_run = plans::next_run(p, now_unix(), utc_offset());
     const std::string id = plans_->put(p);
     ++revision_;
     return id;
+}
+
+// B25 (1/12, propriétaire : « après qu'on ferme un jeu, que ça se backup ») : comme la synchro automatique, un jeu fermé
+// (ou remplacé par un autre) est noté ; 1 min après, sans partie en cours, chaque plan actif « aussi après chaque partie »
+// sauvegarde la partie de ce jeu vers sa destination (« déjà à jour » : rien de recopié). Rien d'autre dans la boucle.
+void Engine::plans_after_game_tick(const std::string& run, std::int64_t now) {
+    const bool game = !run.empty() && run != "?" && !pbc::is_ours(run);
+    if (!plan_game_last_.empty() && plan_game_last_ != run) plan_closed_[plan_game_last_] = now;
+    plan_game_last_ = game ? run : std::string();
+    if (game || plan_game_busy_.load() || plan_closed_.empty()) return;
+    for (auto it = plan_closed_.begin(); it != plan_closed_.end(); ++it) {
+        if (now - it->second < 60) continue;  // le jeu finit d'écrire sa partie
+        const std::string tid = it->first;
+        plan_closed_.erase(it);
+        std::vector<std::string> ids;
+        for (const auto& p : plans_->list()) if (p.enabled && p.after_game && p.kind.empty() && p.rule != "full") ids.push_back(p.id);
+        if (ids.empty()) return;
+        plan_game_busy_ = true;
+        std::thread([this, tid, ids] {
+            for (const auto& id : ids) {
+                if (quit_) break;
+                std::string err;
+                const int n = run_plan(id, err, tid);
+                if (n || !err.empty()) log("plan %s après la partie de %s : %d sauvegarde(s)%s%s", id.c_str(), tid.c_str(), n, err.empty() ? "" : ", ", err.c_str());
+            }
+            plan_game_busy_ = false;
+        }).detach();
+        return;
+    }
 }
 
 bool Engine::delete_plan(const std::string& id) {
@@ -3335,11 +5259,16 @@ bool Engine::plan_lock(const plans::Plan& p, bool take, std::string& holder) {
     return true;
 }
 
-int Engine::run_plan(const std::string& id, std::string& error) {
+int Engine::run_plan(const std::string& id, std::string& error, const std::string& only_tid) {
     plans::Plan p;
     if (!plans_->get(id, p)) { error = "plan inconnu"; return 0; }
     std::vector<Part> parts;
     for (const auto& s : p.parts) { Part x; if (parse_part(s, x)) parts.push_back(x); }
+    if (!only_tid.empty()) {  // B25 : après une partie, seulement la partie (jamais le jeu entier ni une sauvegarde complète)
+        if (p.rule == "full" || !p.kind.empty()) return 0;
+        if (!parts.empty() && std::find(parts.begin(), parts.end(), Part::save) == parts.end()) return 0;
+        parts = {Part::save};
+    }
     int queued = 0, same = 0;
     std::string last_err;
     // « Déjà à jour » (docs/PLAN-taches-automatiques.md, règle 2) : une partie dont le contenu est déjà à la destination
@@ -3401,15 +5330,31 @@ int Engine::run_plan(const std::string& id, std::string& error) {
         }
         return any;
     };
+    if (p.rule == "full") {  // B19 (29/11) : une sauvegarde complète par le plan (catégories dans rule_arg, séparées par des virgules)
+        std::vector<std::string> cats;
+        std::string cur;
+        for (char ch : p.rule_arg + ",") { if (ch == ',') { if (!cur.empty()) cats.push_back(cur); cur.clear(); } else cur += ch; }
+        if (cats.empty()) cats = {"settings", "accounts", "saves", "games", "homebrew", "captures"};  // tout sauf « Système (expert) » et les jeux
+        std::string task, err;
+        OriginScope by("plan:" + p.name);
+        const bool ok = full_backup(cats, p.place, task, err, {}, true, p.id, p.keep);
+        plans_->mark_run(id, now_unix(), ok ? std::string("1 sauvegarde complète lancée") : err, utc_offset());
+        if (!ok) error = err;
+        ++revision_;
+        return ok ? 1 : 0;
+    }
     for (const auto& key : plan_items(p)) {
         std::string task, err;
+        if (!only_tid.empty()) { Item it; if (!find_item(key, it) || it.title_id != only_tid) continue; }  // B25 : ce jeu seulement
         const std::string account = p.rule == "ps5_saves" ? p.rule_arg : "";
         if (already_there(key, account)) { ++same; log("plan %s : %s déjà à jour à la destination", p.id.c_str(), key.c_str()); continue; }
         OriginScope by("plan:" + p.name);
         if (backup(key, parts, p.place, task, err, account, p.keep)) ++queued;
         else last_err = err;
     }
+    if (!only_tid.empty() && !queued && !same && last_err.empty()) return 0;  // B25 : ce jeu n'est pas dans le plan : rien noté
     std::string result = std::to_string(queued) + " sauvegarde(s) lancée(s)";
+    if (!only_tid.empty()) result = "après une partie (" + only_tid + ") : " + result;
     if (same) result += " · " + std::to_string(same) + " déjà à jour";
     if (!last_err.empty()) result += " · " + last_err;
     plans_->mark_run(id, now_unix(), result, utc_offset());
@@ -3419,8 +5364,23 @@ int Engine::run_plan(const std::string& id, std::string& error) {
     return queued;
 }
 
-void Engine::apply_retention_at(const std::string& place_id, const std::string& item_key, int keep, const Json& parts) {
+namespace {
+// Quelle PS5 a fait une copie, d'un démarrage à l'autre (règle « dernière copie de chaque console ») : son nom système
+// s'il est propre (aussi noté par les copies d'avant 3.2.13), sinon son identifiant stable, sinon l'identifiant de séance
+// (copies anciennes : changeait à chaque démarrage, ce qui gardait une copie de trop par démarrage, jamais une de moins).
+std::string console_key(const Json& c) {
+    const std::string n = c["name"].as_string();
+    if (!n.empty() && n != "PS5" && n.rfind("PS5 · ", 0) != 0) return "name:" + n;
+    if (!c["link_id"].as_string().empty()) return "id:" + c["link_id"].as_string();
+    return c["instance"].as_string().empty() ? std::string() : "inst:" + c["instance"].as_string();
+}
+}  // namespace
+
+void Engine::apply_retention_at(const std::string& place_id, const std::string& item_key, int keep, const Json& parts, const std::string& marker) {
     if (keep <= 0 || item_key.empty()) return;
+    // B19 : une sauvegarde complète ne se retire que par son plan (marque « plan:<id> »), jamais une faite à la main.
+    const bool full = item_key == "system:full-backup";
+    if (full && marker.rfind("plan:", 0) != 0) return;
     // Seulement les copies du même genre que celle qui vient d'être faite (mêmes parties : « parties seulement » ou jeu
     // entier) : une sauvegarde des parties ne fait jamais partir la copie du jeu, ni l'inverse.
     auto parts_key = [](const Json& ps) { std::set<std::string> v; for (const auto& x : ps.items()) v.insert(x.as_string()); std::string k; for (const auto& x : v) k += x + ","; return k; };
@@ -3434,6 +5394,7 @@ void Engine::apply_retention_at(const std::string& place_id, const std::string& 
     std::vector<V> versions;
     for (const auto& b : idx["backups"].items()) {
         if (b["key"].as_string() != item_key || !b["complete"].as_bool()) continue;  // en cours (ici ou sur l'autre PS5) : jamais
+        if (full && b["title_id"].as_string() != marker) continue;  // B19 : seulement les archives de ce plan
         if (parts_key(b["parts"]) != want) continue;  // autre genre de copie : jamais compté ici
         fs::Entry pe;
         if (st->stat(fs::join(fs::join(folder, b["bundle"].as_string()), "protected"), pe)) continue;  // protégée : jamais
@@ -3445,7 +5406,7 @@ void Engine::apply_retention_at(const std::string& place_id, const std::string& 
         for (const auto& r : raws) content += "|" + r;
         if (b["game_sig"].as_string().empty() && std::all_of(raws.begin(), raws.end(), [](const std::string& r) { return r.back() == '='; }))
             content = "bundle:" + b["bundle"].as_string();
-        versions.push_back({b["bundle"].as_string(), content, b["created_unix"].as_int(), b["console"]["instance"].as_string()});
+        versions.push_back({b["bundle"].as_string(), content, b["created_unix"].as_int(), console_key(b["console"])});
     }
     std::sort(versions.begin(), versions.end(), [](const V& a, const V& b) { return a.t > b.t; });
     std::set<std::string> kept, consoles;
@@ -3459,6 +5420,7 @@ void Engine::apply_retention_at(const std::string& place_id, const std::string& 
         body.set("place", place_id);
         body.set("bundle", v.bundle);
         body.set("confirm", true);
+        body.set("last_copy_ok", true);  // 3.2.63 : la rotation garde toujours la plus récente de chaque console (réglage « versions gardées »)
         std::string e2;
         const Json r = version_action("delete", body, e2);
         log("retention place=%s item=%s bundle=%s → %s", place_id.c_str(), item_key.c_str(), v.bundle.c_str(), e2.empty() ? "corbeille" : e2.c_str());
@@ -3629,6 +5591,7 @@ Json Engine::backups_summary_compute(const std::string& account, bool with_peers
     }
     Json games = Json::array();
     std::int64_t total_copies = 0, total_remove = 0, total_freed = 0, to_compare = 0;
+    const auto peer_all = peer_copies();  // 3.2.64 : une seule copie du résumé de l'autre PS5 pour tous les jeux
     for (const auto& e : ov["entries"].items()) {
         // Filtre par compte : on cache seulement les copies d'un AUTRE utilisateur de cette console (il a sa propre vue).
         // Une copie venue d'ailleurs (autre console, numéro d'utilisateur inconnu ici) reste toujours visible : même
@@ -3678,6 +5641,10 @@ Json Engine::backups_summary_compute(const std::string& account, bool with_peers
             const std::string raw = b["raw"].as_string();
             if (!v && !raw.empty() && console_v && (*console_v)["raw_signature"].as_string() == raw) v = console_v;  // la partie de la console, octet pour octet
             if (!v && !raw.empty()) { known = saves::known_by_raw(dir_, raw, e["title_id"].as_string()); if (known.is_object()) v = &known; }
+            // 3.2.63 (PS5-02 : « 27 jeux à comparer » à chaque relance) : la copie de la nuit d'une partie que la console a
+            // déjà lue, inchangée depuis (même heure de partie, lecture de la console toujours à jour), reprend cette
+            // lecture telle quelle — rien n'est rouvert. Seul ce qui n'a vraiment jamais été lu reste « à comparer ».
+            if (!v && console_v && e["console"].is_object() && e["console"]["mtime"].as_int() > 0 && b["save_mtime"].as_int() == e["console"]["mtime"].as_int()) v = console_v;
             std::string fp, owner;
             if (v) {
                 fp = (*v)["fingerprint"].as_string();
@@ -3746,12 +5713,13 @@ Json Engine::backups_summary_compute(const std::string& account, bool with_peers
         }
         for (const auto& [k, i] : newest_fp) keep.insert(i);
         for (const auto& [k, i] : newest_place) keep.insert(i);
-        Json remove = Json::array(), kept = Json::array();
+        Json remove = Json::array(), kept = Json::array(), remove_keys = Json::array(), keep_keys = Json::array();
         std::int64_t freed = 0;
         for (const auto& c : cs) {
             if (!c.usable) continue;
-            if (keep.count(c.i)) kept.push(static_cast<std::int64_t>(c.i));
-            else if (all_compared) { remove.push(static_cast<std::int64_t>(c.i)); freed += c.bytes; }
+            const std::string ck = copies[c.i]["place"].as_string() + "|" + copies[c.i]["bundle"].as_string();  // 3.2.63 : endroit|copie
+            if (keep.count(c.i)) { kept.push(static_cast<std::int64_t>(c.i)); keep_keys.push(ck); }
+            else if (all_compared) { remove.push(static_cast<std::int64_t>(c.i)); remove_keys.push(ck); freed += c.bytes; }
         }
         Json g = Json::object();
         for (const char* k : {"account", "title_id", "title", "item", "status", "play_time_tracked"}) g.set(k, e[k]);
@@ -3768,7 +5736,17 @@ Json Engine::backups_summary_compute(const std::string& account, bool with_peers
         if (any_outdated) g.set("reread", true);
         g.set("keep", kept);
         g.set("remove", remove);
+        g.set("keep_keys", keep_keys);
+        g.set("remove_keys", remove_keys);
         g.set("freed_bytes", freed);
+        {   // 3.2.64 : copies que l'autre PS5 a rangées ailleurs (son NAS, ses nuages) : elles comptent pour « il en reste une »
+            std::set<std::string> names;
+            for (const auto& c : copies.items()) names.insert(std::string(fs::basename(c["bundle"].as_string())));
+            std::int64_t n = 0;
+            if (const auto pc = peer_all.find(e["title_id"].as_string()); pc != peer_all.end())
+                for (const auto& x : pc->second) if (!names.count(x.first)) ++n;
+            if (n) g.set("peer_copies", n);
+        }
         g.set("most_advanced", ins["most_advanced"]);
         games.push(g);
         total_copies += static_cast<std::int64_t>(copies.size());
@@ -4002,6 +5980,7 @@ Json Engine::ignore_title(const Json& body, std::string& error) {
             req.set("place", place);
             req.set("bundle", bundle);
             req.set("confirm", true);
+            req.set("last_copy_ok", true);  // 3.2.63 : « Ignorer ce jeu » et ses copies, demandé explicitement
             std::string err;
             version_action("delete", req, err);
             if (err.empty()) ++trashed; else { ++refused; log("ignore %s: %s %s", tid.c_str(), bundle.c_str(), err.c_str()); }
@@ -4038,9 +6017,9 @@ static std::string up_id(std::string id) {
     return id;
 }
 
-Json Engine::players() {
+Json Engine::players(bool quick) {
     const Settings cfg = settings();
-    const Json stats = saves::account_stats(dir_);
+    const Json stats = quick ? Json::object() : saves::account_stats(dir_);
     std::map<std::string, std::string> titles_name;
     { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (!it.title_id.empty()) titles_name.emplace(it.title_id, it.title); }
     auto describe = [&](const std::string& id, const std::string& name, bool current) {
@@ -4108,6 +6087,7 @@ Json Engine::players() {
     Json out = Json::object();
     out.set("players", players);
     out.set("others", others);
+    if (quick) out.set("pending", true);  // les copies et les autres identifiants arrivent à la lecture suivante
     return out;
 }
 
@@ -4179,9 +6159,9 @@ bool Engine::send_save(const std::string& instance, const std::string& place_id,
         std::unique_ptr<store::Store> st;
         if (!remote_id.empty()) st = remotes_->open(remote_id, err);
         else st = store::local();
-        if (!st) { fail("appareil injoignable" + (err.empty() ? std::string() : " : " + err)); return; }
+        if (!st) { fail((err.empty() ? std::string("appareil injoignable") : msgf("appareil injoignable : %s", msg_text(err)))); return; }
         std::atomic<bool> stop{false};
-        const auto files = saves::fetch_images(*st, bundle_path, staging, title_id, "", [](const backup::Progress&) {}, stop, err);
+        const auto files = saves::fetch_images(*st, bundle_path, staging, title_id, "", [](const backup::Progress&) {}, stop, err, true);  // PS4 aussi (image + clé .bin)
         if (files.empty()) { fail(err.empty() ? std::string("aucune image dans cette copie") : err); return; }
         set("files_total", static_cast<std::int64_t>(files.size()));
         std::int64_t total = 0, sent = 0;
@@ -4334,7 +6314,7 @@ bool Engine::install_backup(const std::string& place_id, const std::string& bund
             auto fix_perms = [&](const std::string& where) {
                 const perms::Report pr = perms::apply_app(fs::host(where), modes);
                 log("install_backup: droits %s exécutables=%d corrigés=%d %s", where.c_str(), pr.exec_files, pr.fixed, pr.ok() ? "ok" : pr.summary().c_str());
-                if (!pr.ok()) error = "copie vérifiée, mais droits d'exécution impossibles à appliquer : " + pr.summary() + " — l'appli ne pourrait pas démarrer";
+                if (!pr.ok()) error = msgf("copie vérifiée, mais droits d'exécution impossibles à appliquer : %s — l'appli ne pourrait pas démarrer", pr.summary());
                 return pr.ok();
             };
             std::string previous;
@@ -4720,6 +6700,14 @@ Json Engine::compare_all(const std::string& account, std::string& error) {
 // dossier (respecté par la rotation et par la suppression). Supprimer exige une confirmation explicite.
 std::unique_ptr<store::Store> Engine::version_store(const std::string& place_id, const std::string& bundle, std::string& path, std::string& error) {
     if (bundle.empty() || bundle.find("..") != std::string::npos || bundle[0] == '/') { error = "sauvegarde invalide"; return nullptr; }
+    {   // sur un disque d'une PS5 jumelée (restauration demandée depuis elle) : lue à travers la liaison
+        std::string inst, pl;
+        if (store::parse_peer_id(place_id, inst, pl)) {
+            if (!link_) { error = "liaison indisponible"; return nullptr; }
+            path = fs::join("/", bundle);
+            return store::peer(*link_, inst, pl, "PS5");
+        }
+    }
     if (place_id.rfind("remote:", 0) == 0) {
         store::Remote r;
         if (!remotes_->find(place_id, r)) { error = "appareil inconnu"; return nullptr; }
@@ -4794,9 +6782,112 @@ Json Engine::trash_list(const std::string& place_id, std::string& error) {
     return out;
 }
 
+// 3.2.63 (après le défaut grave du nettoyage) : remettre en une fois tout ce qui est parti à la corbeille un même jour, sur
+// cet endroit ; une copie déjà revenue (même nom à sa place) est comptée à part, rien n'est écrasé.
+// 3.2.65 (PS5-02 : un NAS déclaré en FTP, WebDAV et NFS, lu et compté trois fois) : un repère dans « PBC Backup ». Absent :
+// on l'écrit (un petit fichier), puis on le relit (deux accès qui l'écrivent en même temps : le dernier gagne, les deux lisent
+// le même). Les accès qui lisent le même repère sont le même dossier (Remotes::same_as). 3.2.66 : noté au journal.
+void Engine::folder_marker(const std::string& id, store::Store& st, const std::string& root) {
+    const std::string dir = fs::basename(root) == "PBC Backup" ? root : fs::join(root, "PBC Backup");
+    fs::Entry de;
+    if (!st.stat(dir, de) || !de.dir) {  // noté une fois par démarrage
+        bool first = false;
+        { std::lock_guard<std::mutex> l(probed_mu_); first = probed_.insert("nodir:" + id).second; }
+        if (first) log("folder marker %s : pas de dossier « PBC Backup » sous %s", id.c_str(), root.c_str());
+        return;
+    }
+    const std::string marker = fs::join(dir, ".pbc-folder-id");
+    std::string fid;
+    bool wrote = false;
+    if (!st.read_small(marker, fid, 256) || fid.size() < 8) {
+        fid.clear();
+        if (st.write_small(marker, random_id(12))) { wrote = true; st.read_small(marker, fid, 256); }
+    }
+    while (!fid.empty() && (fid.back() == '\n' || fid.back() == ' ')) fid.pop_back();
+    if (fid.size() < 8 || fid.size() > 64) { log("folder marker %s : illisible ou impossible à écrire dans %s", id.c_str(), dir.c_str()); return; }
+    if (remotes_->folder_id(id) == fid) return;  // déjà connu : rien de neuf au journal (relu toutes les 2 min)
+    const auto same = remotes_->set_folder_id(id, fid);
+    log("folder marker %s : %s %s…", id.c_str(), wrote ? "écrit" : "lu", fid.substr(0, 6).c_str());
+    auto use_of = [this](const std::string& rid) { store::Remote x; return remotes_->find(rid, x) ? (x.use.empty() ? std::string("sauvegardes et synchro") : x.use == "sync" ? std::string("synchro seulement") : std::string("sauvegardes seulement")) : std::string("?"); };
+    for (const auto& o : same)
+        log("folder marker : %s (%s) et %s (%s) mènent au même dossier (%s…) : comptés une fois", o.c_str(), use_of(o).c_str(), id.c_str(), use_of(id).c_str(), fid.substr(0, 6).c_str());
+}
+
+void Engine::folder_probe_once(const std::string& id) {
+    if (now_unix() - started_at_ < 60) return;
+    { std::lock_guard<std::mutex> l(probed_mu_); if (!probed_.insert(id).second) return; }
+    if (fs::exists(fs::host(fs::join(dir_, "no-folder-probe")))) { log("folder marker %s : vérification coupée (no-folder-probe)", id.c_str()); return; }
+    store::Remote r;
+    if (!remotes_->find(id, r) || r.type == "share" || r.type == "switch" || !remotes_->folder_id(id).empty()) return;
+    std::thread([this, id, r] {
+        std::string err;
+        auto st = remotes_->open(id, err);  // délais de connexion de l'appareil (bornés)
+        if (!st) { log("folder marker %s : appareil injoignable (%s)", id.c_str(), err.c_str()); return; }
+        std::string root = r.ftp.root.empty() ? "/" : r.ftp.root;
+        if (root.size() > 1 && root.back() == '/') root.pop_back();
+        folder_marker(id, *st, root);
+        ++revision_;
+    }).detach();
+}
+
+std::recursive_timed_mutex& Engine::folder_write_mu(const std::string& place_id) {
+    std::string key = place_id;
+    if (place_id.rfind("remote:", 0) == 0) { const auto ids = remotes_->same_folder_ids(place_id); if (!ids.empty()) key = ids.front(); }  // le premier accès enregistré
+    std::lock_guard<std::mutex> l(folder_mu_map_);
+    auto& m = folder_mu_[key];
+    if (!m) m = std::make_unique<std::recursive_timed_mutex>();
+    return *m;
+}
+
+bool Engine::folder_write_lock(std::unique_lock<std::recursive_timed_mutex>& l, const std::string& place_id, std::string& error) {
+    l = std::unique_lock<std::recursive_timed_mutex>(folder_write_mu(place_id), std::defer_lock);
+    if (l.try_lock_for(std::chrono::seconds(3))) return true;
+    error = "une autre écriture est en cours dans ce dossier (peut-être par un autre accès au même NAS) : réessayez quand elle sera finie";
+    return false;
+}
+
+Json Engine::trash_restore_day(const std::string& place_id, const std::string& day, std::string& error) {
+    if (day.size() != 10 || day[4] != '-' || day[7] != '-') { error = "jour invalide"; return Json(); }
+    std::unique_lock<std::recursive_timed_mutex> wl;
+    if (!folder_write_lock(wl, place_id, error)) return Json();
+    const Json list = trash_list(place_id, error);
+    if (!error.empty()) return Json();
+    std::int64_t restored = 0, refused = 0;
+    std::string last;
+    for (const auto& t : list.items()) {
+        if (t["day"].as_string() != day) continue;
+        Json b = Json::object();
+        b.set("place", place_id);
+        b.set("path", t["path"]);
+        std::string e;
+        trash_restore(b, e, false);
+        if (e.empty()) ++restored; else { ++refused; last = e; }
+    }
+    // 3.2.64 (NAS de la PS5-02 : 37 copies, 15 à 60 s chacune, ~20 min) : toutes les remises d'abord, puis l'index relu
+    // une seule fois.
+    if (restored) {
+        std::string path, e2;
+        if (auto st = version_store(place_id, "x", path, e2)) {
+            std::string root, rel;
+            pbc_root(place_id, path, root, rel);
+            if (place_id.rfind("remote:", 0) == 0) { backup::rebuild_index(*st, root); std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(place_id); }
+            else backup::rebuild_index(root);
+        }
+        ++revision_;
+    }
+    log("trash restore day place=%s day=%s restored=%lld refused=%lld", place_id.c_str(), day.c_str(), static_cast<long long>(restored), static_cast<long long>(refused));
+    Json out = Json::object();
+    out.set("restored", restored);
+    out.set("refused", refused);
+    if (!last.empty()) out.set("last_error", last);
+    return out;
+}
+
 // Remettre une version de la corbeille à sa place d'origine.
-Json Engine::trash_restore(const Json& body, std::string& error) {
+Json Engine::trash_restore(const Json& body, std::string& error, bool reindex) {
     const std::string place_id = body["place"].as_string(), from = body["path"].as_string();
+    std::unique_lock<std::recursive_timed_mutex> wl;
+    if (!folder_write_lock(wl, place_id, error)) return Json();
     std::string path;
     auto st = version_store(place_id, "x", path, error);
     if (!st) return Json();
@@ -4810,6 +6901,8 @@ Json Engine::trash_restore(const Json& body, std::string& error) {
     st->mkdirs(back.substr(0, back.rfind('/')));
     if (!st->rename(from, back)) { error = "remise en place impossible"; return Json(); }
     log("trash restore place=%s to=%s", place_id.c_str(), back.c_str());
+    { std::lock_guard<std::mutex> l(trashed_mu_); trashed_recent_.erase(place_id + "|" + from.substr(trash.size() + 11)); }  // 3.2.63 : de nouveau là
+    if (!reindex) { Json out = Json::object(); out.set("restored", back); return out; }  // un jour entier : l'index une fois à la fin
     if (place_id.rfind("remote:", 0) == 0) { backup::rebuild_index(*st, root); std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(place_id); }
     else backup::rebuild_index(root);
     ++revision_;
@@ -4823,6 +6916,8 @@ Json Engine::trash_restore(const Json& body, std::string& error) {
 Json Engine::trash_delete(const Json& body, std::string& error) {
     if (!body["confirm"].as_bool()) { error = "confirmation manquante"; return Json(); }
     const std::string place_id = body["place"].as_string(), what = body["path"].as_string();
+    std::unique_lock<std::recursive_timed_mutex> wl;
+    if (!folder_write_lock(wl, place_id, error)) return Json();
     std::string path;
     auto st = version_store(place_id, "x", path, error);
     if (!st) return Json();
@@ -4908,7 +7003,11 @@ Json Engine::version_action(const std::string& action, const Json& body, std::st
         out.set("protected", is_protected);
     } else if (action == "delete") {
         if (!body["confirm"].as_bool()) { error = "confirmation requise"; return Json(); }
+        std::unique_lock<std::recursive_timed_mutex> wl;
+        if (!folder_write_lock(wl, place_id, error)) return Json();
         if (is_protected) { error = "version protégée : retirez d'abord la protection"; return Json(); }
+        // last_copy_ok : une demande explicite (essais du moteur) ; aucun écran ne l'envoie, le nettoyage jamais.
+        if (!body["last_copy_ok"].as_bool() && !delete_keeps_copies(place_id, bundle, error)) { log("backup keep place=%s bundle=%s : %s", place_id.c_str(), bundle.c_str(), error.c_str()); return Json(); }
         // Par défaut, la version part dans la corbeille du même disque (« PBC Backup/Corbeille/<date>/… »,
         // simple renommage) ; elle peut y être remise pendant 30 jours. « permanent » supprime vraiment.
         if (!body["permanent"].as_bool()) {
@@ -4920,12 +7019,14 @@ Json Engine::version_action(const std::string& action, const Json& body, std::st
             fs::Entry x;
             if (st->stat(dest, x)) { error = "déjà dans la corbeille du jour"; return Json(); }
             log("backup trash place=%s bundle=%s to=%s", place_id.c_str(), bundle.c_str(), dest.c_str());
-            if (!st->rename(path, dest)) { error = "mise à la corbeille impossible (" + path + ")"; return Json(); }
+            if (!st->rename(path, dest)) { error = msgf("mise à la corbeille impossible (%s)", path); return Json(); }
+            { std::lock_guard<std::mutex> l(trashed_mu_); trashed_recent_.insert(place_id + "|" + bundle); }
             purge_trash(*st, fs::join(root, trash_dir), now_unix());
             out.set("trashed", dest);
         } else {
             log("backup delete place=%s bundle=%s", place_id.c_str(), bundle.c_str());
-            if (!st->remove(path)) { error = "suppression impossible (" + path + ")"; return Json(); }
+            if (!st->remove(path)) { error = msgf("suppression impossible (%s)", path); return Json(); }
+            { std::lock_guard<std::mutex> l(trashed_mu_); trashed_recent_.insert(place_id + "|" + bundle); }
             out.set("deleted", true);
         }
     } else { error = "action inconnue"; return Json(); }
@@ -4949,11 +7050,88 @@ Json Engine::version_action(const std::string& action, const Json& body, std::st
     return out;
 }
 
+// 3.2.63 (défaut grave vu sur la PS5-02 : le nettoyage des doublons a mis à la Corbeille toutes les copies de 10 jeux,
+// clé USB, NAS et nuages) : le moteur refuse ce qui laisserait un jeu sans copie, ou une partie sans copie de son contenu,
+// quel que soit l'écran qui le demande. Les jeux et leurs copies viennent du résumé gardé (celui que les écrans montrent) ;
+// les copies déjà mises à la Corbeille depuis le démarrage n'y comptent plus, même si le résumé n'est pas encore refait.
+// Un contenu : son empreinte lue, sinon son empreinte brute (octet pour octet) ; une copie jamais lue n'est le doublon de
+// rien. La console n'est pas une copie : elle ne compte jamais comme ce qui reste.
+std::map<std::string, std::vector<std::pair<std::string, std::string>>> Engine::peer_copies() {
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> out;
+    Json pb;
+    { MuGuard l(mu_, __FILE__, __LINE__); pb = peer_backups_; }
+    for (const auto& [inst, x] : pb.members())
+        for (const auto& g : x["summary"]["games"].items()) {
+            if (g["title_id"].as_string().empty() || g["full"].as_bool()) continue;
+            auto& v = out[g["title_id"].as_string()];
+            for (const auto& c : g["copies"].items()) {
+                if (!c["complete"].as_bool(true) || c["place"].as_string().rfind("peer:", 0) == 0) continue;  // rangée chez nous : déjà comptée
+                const std::string fp = c["content_fp"].as_string(), raw = c["raw"].as_string();
+                v.push_back({std::string(fs::basename(c["bundle"].as_string())), !fp.empty() ? "fp:" + fp : !raw.empty() ? "raw:" + raw : "self:" + inst + "|" + c["bundle"].as_string()});
+            }
+        }
+    return out;
+}
+
+bool Engine::delete_keeps_copies(const std::string& place_id, const std::string& bundle, std::string& error) {
+    const std::string target = place_id + "|" + bundle;
+    std::set<std::string> gone;
+    { std::lock_guard<std::mutex> l(trashed_mu_); gone = trashed_recent_; }
+    auto key_of = [](const Json& c) { return c["place"].as_string() + "|" + c["bundle"].as_string(); };
+    auto content = [&](const Json& c) {
+        if (!c["content_fp"].as_string().empty()) return "fp:" + c["content_fp"].as_string();
+        if (!c["raw"].as_string().empty()) return "raw:" + c["raw"].as_string();
+        return "self:" + key_of(c);
+    };
+    std::vector<Json> games;
+    {
+        std::lock_guard<std::mutex> l(summary_mu_);
+        std::set<std::string> seen;
+        for (const auto& [k, m] : summary_memo_)
+            for (const auto& g : m.value["games"].items())
+                for (const auto& c : g["copies"].items())
+                    if (key_of(c) == target) {
+                        const std::string gk = g["account"].as_string() + "|" + g["title_id"].as_string() + "|" + g["item"].as_string() + "|" + g["title"].as_string();
+                        if (seen.insert(gk).second) games.push_back(g);
+                        break;
+                    }
+    }
+    if (games.empty()) { log("backup keep : %s absente du résumé gardé, sans vérification", target.c_str()); return true; }
+    for (const auto& g : games) {
+        const Json* me = nullptr;
+        for (const auto& c : g["copies"].items()) if (key_of(c) == target) me = &c;
+        if (!me) continue;
+        int others = 0;
+        bool same = false;
+        std::set<std::string> names{std::string(fs::basename(bundle))};  // un NAS commun aux deux PS5 : la même copie vue deux fois
+        for (const auto& k : gone) names.insert(std::string(fs::basename(k.substr(k.find('|') + 1))));
+        // 3.2.64 : une copie d'un autre compte (même jeu) compte comme une copie, comme celles rangées sur l'autre PS5.
+        for (const auto& c : g["copies"].items()) {
+            const std::string k = key_of(c);
+            names.insert(std::string(fs::basename(c["bundle"].as_string())));
+            if (k == target || gone.count(k) || !c["complete"].as_bool(true)) continue;
+            ++others;
+            if (content(c) == content(*me)) same = true;
+        }
+        // Et celles que l'autre PS5 a rangées ailleurs (son NAS, ses nuages), d'après son résumé gardé.
+        const auto pc = peer_copies();
+        const auto pcs = pc.find(g["title_id"].as_string());
+        if (pcs != pc.end()) for (const auto& [name, ct] : pcs->second) {
+            if (names.count(name)) continue;
+            ++others;
+            if (ct == content(*me)) same = true;
+        }
+        if (!others) { error = "dernière copie de ce jeu : elle reste"; return false; }
+        if (!g["full"].as_bool() && me->operator[]("complete").as_bool(true) && !same) { error = "seule copie de cette partie : elle reste (une copie au moins par partie)"; return false; }
+    }
+    return true;
+}
+
 bool Engine::forget_remote(const std::string& id) {
     store::Remote r;
     if (remotes_->find(id, r) && r.type == "share") store::share_forget(r.ftp.password);
     if (!remotes_->remove(id)) return false;
-    { std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(id); }
+    { std::lock_guard<std::mutex> l(remote_index_mu_); remote_index_.erase(id); remote_fail_.erase(id); }
     ++revision_;
     return true;
 }
@@ -4985,6 +7163,39 @@ Json Engine::backups_json(const std::string& place_id) {
 }
 
 Json Engine::playtime() { std::lock_guard<std::mutex> l(playtime_mu_); return playtime_->all(); }
+
+Json Engine::playtime_sessions(const std::string& title, std::size_t limit) {
+    Json list;
+    std::int64_t since = 0;
+    {
+        std::lock_guard<std::mutex> l(playtime_mu_);
+        list = playtime_->sessions(title, std::clamp<std::size_t>(limit, 1, 1000));
+        since = playtime_->sessions_since();
+    }
+    std::map<std::string, std::string> names;  // utilisateur local → nom du compte
+    const auto accs = accounts::list();
+    for (const auto& a : accs) names[a.user_id] = a.name;
+    std::map<std::string, std::string> games;  // jeu → nom (notre bibliothèque)
+    {
+        MuGuard l(mu_, __FILE__, __LINE__);
+        for (const auto& it : items_) if (!it.title_id.empty() && !it.title.empty()) games.emplace(it.title_id, it.title);
+    }
+    const std::set<std::string> apps = app_titles();
+    Json out_list = Json::array();
+    for (const auto& s : list.items()) {
+        Json y = s;
+        const auto g = games.find(s["title"].as_string());
+        y.set("name", g != games.end() ? g->second : std::string());
+        if (apps.count(s["title"].as_string())) y.set("app", true);  // 1/12 (C17) : pas un jeu (« Joué cette semaine » l'écarte)
+        const auto n = names.find(s["user"].as_string());
+        y.set("account", n != names.end() ? n->second : std::string());
+        out_list.push(std::move(y));
+    }
+    Json out = Json::object();
+    out.set("sessions", std::move(out_list));
+    out.set("since", since);
+    return out;
+}
 
 Json Engine::saves_overview_view() {
     Json ov = saves_overview();
@@ -5057,7 +7268,8 @@ Json Engine::saves_overview(bool include_ignored) {
                 e.console = con;
             }
     }
-    const std::string custom = settings().custom_folder;
+    const Settings cfg = settings();
+    const std::string custom = cfg.custom_folder;
     const auto local_accounts = accounts::list();
     // Même personne PSN, autre numéro d'utilisateur (copie faite sur une autre console) : rattachée au compte de CETTE
     // console qui a le même identifiant PSN — ses copies sont les siennes (Backups, état des parties, restauration).
@@ -5073,6 +7285,18 @@ Json Engine::saves_overview(bool include_ignored) {
         if (aid.empty()) continue;
         for (const char* pf : {"ps5", "ps4"}) same_person.emplace(std::string(pf) + "|" + aid, std::string(pf) + ":" + la.user_id);
     }
+    // 3.2.64 : un identifiant rattaché dans Utilisateurs (« C'est moi ») est le joueur de la console : ses copies sont les
+    // siennes (comme Utilisateurs, le premier compte de la console).
+    if (!local_accounts.empty())
+        for (const auto& alias : cfg.my_accounts) {
+            const std::string aid = norm_aid(alias);
+            if (aid.empty()) continue;
+            for (const char* pf : {"ps5", "ps4"}) same_person.emplace(std::string(pf) + "|" + aid, std::string(pf) + ":" + local_accounts.front().user_id);
+        }
+    // 3.2.64 : toutes les copies complètes de chaque jeu, tous comptes et toutes PS5 jumelées : une copie du même contenu
+    // faite sous un autre compte ou depuis l'autre PS5 protège aussi la partie de la console (« plateforme|jeu »).
+    std::map<std::string, std::vector<Seen>> cross;
+    for (const auto& r : remotes_->list()) folder_probe_once(r.id);  // 3.2.66 : le repère de chaque accès, dès la première vue (une fois, à part)
     for (const auto& r : remotes_->list()) {  // appareils réseau : index gardé en cache
         if (!r.for_backups() || !remotes_->same_as(r.id, "backups").empty()) continue;  // synchro seulement, ou le même NAS par un autre protocole : comptés une fois
         Place p;
@@ -5166,6 +7390,7 @@ Json Engine::saves_overview(bool include_ignored) {
                     e.newest_save = std::max<std::int64_t>(e.newest_save, saved);
                     e.seen.push_back({saved, b["created_unix"].as_int(), a["progress"]["text"].as_string(),
                                       a["progress"]["play_time_seconds"].is_number() ? a["progress"]["play_time_seconds"].as_int() : -1, fp});
+                    cross[k.substr(0, 3) + "|" + b["title_id"].as_string()].push_back(e.seen.back());
                 }
             }
         }
@@ -5181,6 +7406,12 @@ Json Engine::saves_overview(bool include_ignored) {
             for (const auto& g : x["summary"]["games"].items()) {
                 const std::string acc = g["account"].as_string();
                 if (acc.size() < 5 || g["full"].as_bool()) continue;
+                for (const auto& c : g["copies"].items()) {  // 3.2.64 : tous comptes, pour « même contenu ailleurs »
+                    if (!c["complete"].as_bool(true) || c["place"].as_string().rfind("peer:", 0) == 0) continue;
+                    cross[acc.substr(0, 3) + "|" + g["title_id"].as_string()].push_back(
+                        {c["game_saved_at"].as_int() > 0 ? c["game_saved_at"].as_int() : c["save_mtime"].as_int(), c["created_unix"].as_int(), c["progress_text"].as_string(),
+                         c["play_time_seconds"].is_number() && c["play_time_seconds"].as_int() > 0 ? c["play_time_seconds"].as_int() : -1, c["content_fp"].as_string()});
+                }
                 const auto pa = peer_aid.find(acc.substr(4));
                 const auto sp = same_person.find(acc.substr(0, 3) + "|" + (pa == peer_aid.end() ? std::string() : pa->second));
                 if (sp == same_person.end()) continue;
@@ -5207,8 +7438,9 @@ Json Engine::saves_overview(bool include_ignored) {
         { std::lock_guard<std::mutex> l(playtime_mu_); all = playtime_->all(); }  // copie gardée : pas de boucle sur un temporaire
         for (const auto& [k, v] : all.members()) played[k] = v.as_int();
     }
-    const Settings cfg = settings();
     Json out = Json::object(), al = Json::array(), el = Json::array();
+    std::map<std::string, std::int64_t> to_save_by;  // 3.2.64 : « à sauvegarder », compté ici une fois pour tous les écrans
+    std::int64_t to_save_all = 0;
     // Restaurations (ici et sur les PS5 jumelées) : « compte|jeu » → restaurations.
     std::map<std::string, std::vector<Restored>> restores;
     { std::lock_guard<std::mutex> l(restored_mu_); restores = restored_; }
@@ -5272,12 +7504,12 @@ Json Engine::saves_overview(bool include_ignored) {
         }
         const bool console = e.console.is_object();
         std::string status;
+        bool j_elsewhere = false;  // protégée seulement par une copie d'un autre compte ou de l'autre PS5
         // Sauvegarde d'une appli du système (LAPY…, NPXS… : mémoire de sauvegarde d'un écran de la console), pas un jeu :
         // listée, jamais comptée « à sauvegarder ».
         const bool system_title = e.title_id.rfind("LAPY", 0) == 0 || e.title_id.rfind("NPXS", 0) == 0;
         if (console && system_title) status = "system";
         else if (!console) status = "backup_only";
-        else if (!e.newest) status = "not_backed_up";
         // Plus d'une minute d'écart : l'un des deux côtés est plus récent (sinon : à jour).
         // « Plus récent dans un backup » : seulement si la sauvegarde de jeu qu'il contient est plus récente que
         // celle de la console (heure notée dans nos backups). L'heure d'une copie ne prouve rien sur le contenu.
@@ -5301,6 +7533,15 @@ Json Engine::saves_overview(bool include_ignored) {
             };
             bool backed = false;  // une copie de cette même partie existe quelque part
             std::int64_t newer = 0;  // heure de la copie d'une partie DIFFÉRENTE, plus récente que celle de la console
+            // 3.2.64 : la même partie copiée sous un autre compte ou depuis l'autre PS5 : une copie (même empreinte, ou même
+            // avancée avec un temps de jeu connu des deux côtés). Une partie différente d'un autre compte ne compte pas.
+            bool elsewhere = false;
+            if (const auto cr = cross.find(e.account.substr(0, 3) + "|" + e.title_id); cr != cross.end())
+                for (const auto& s : cr->second) {
+                    const bool by_fp = !s.fp.empty() && !console_fp().empty() && s.fp == console_fp();
+                    const bool by_text = (s.fp.empty() || console_fp().empty()) && !ctext.empty() && s.text == ctext && cplay > 0 && s.play == cplay;
+                    if (by_fp || by_text) { elsewhere = true; break; }
+                }
             for (const auto& s : e.seen) {
                 if (same(s)) { backed = true; continue; }
                 // Partie différente : plus récente seulement si elle va plus loin (temps de jeu connus des deux côtés),
@@ -5312,8 +7553,10 @@ Json Engine::saves_overview(bool include_ignored) {
             // Restaurée et pas rejouée depuis (heure du fichier = celle de la restauration) : c'est une copie ; elle vaut
             // l'heure de sa partie d'origine (une copie jouée plus loin reste « plus récente »).
             if (console_origin >= 0) { backed = true; if (console_origin > 0) cm = console_origin; else newer = 0; }
-            if (backed) status = newer > cm + 60 ? "backup_newer" : "up_to_date";
+            if (backed || elsewhere) status = newer > cm + 60 ? "backup_newer" : "up_to_date";
+            else if (!e.newest) status = "not_backed_up";
             else status = cm > e.newest + 60 ? "console_newer" : newer > cm + 60 ? "backup_newer" : "up_to_date";
+            if (elsewhere && !backed) j_elsewhere = true;
         }
         ++accs[e.account].titles;
         Json j = Json::object();
@@ -5329,6 +7572,11 @@ Json Engine::saves_overview(bool include_ignored) {
         j.set("console", console ? e.console : Json());
         j.set("backups", e.backups);
         j.set("status", status);
+        // 3.2.64 : la même source pour le nombre et la liste « à sauvegarder », partout (Backup Center, PS5 Center, télé, web).
+        const bool to_save = (status == "console_newer" || status == "not_backed_up") && !cfg.is_ignored(e.title_id) && !cfg.is_ignored(e.item_key);
+        j.set("to_save", to_save);
+        if (to_save) { ++to_save_by[e.account]; ++to_save_all; }
+        if (j_elsewhere) j.set("copy_elsewhere", true);
         if (const auto pl = played.find(e.title_id); pl != played.end()) j.set("play_time_tracked", pl->second);
         el.push(j);
     }
@@ -5341,8 +7589,10 @@ Json Engine::saves_overview(bool include_ignored) {
         j.set("platform", a.platform);
         j.set("on_console", a.on_console);
         j.set("titles", static_cast<std::uint64_t>(a.titles));
+        j.set("to_save", to_save_by[a.key]);
         al.push(j);
     }
+    out.set("to_save", to_save_all);
     out.set("accounts", al);
     out.set("entries", el);
     return out;
@@ -5356,15 +7606,500 @@ bool Engine::authorized(const std::string& t) const {
     return false;
 }
 
+Engine::Access Engine::access(const std::string& t) const {
+    Access a;
+    if (t.empty()) return a;
+    if (t == token_) { a.ok = true; return a; }
+    MuGuard l(mu_, __FILE__, __LINE__);
+    for (const auto& d : devices_.items()) {
+        if (d["token"].as_string() != t) continue;
+        a.ok = true;
+        a.device = d["id"].as_string();
+        a.name = d["name"].as_string();
+        a.is_friend = d["scope"].as_string() == "friend";
+        for (const auto& r : d["rights"].items()) a.rights.push_back(r.as_string());
+        a.expires = d["expires"].as_int();
+        return a;
+    }
+    return a;
+}
+
+bool Engine::friend_allows(const Access& a, const std::string& method, const std::string& path, std::string& why) {
+    if (!a.is_friend) return true;
+    if (a.expires && now_unix() >= a.expires) { why = "accès d'ami terminé"; return false; }
+    auto has = [&](const char* r) { return std::find(a.rights.begin(), a.rights.end(), r) != a.rights.end(); };
+    if (method == "GET" && path == "/api/v2/status") return true;  // santé de la liaison (jamais de détail en plus)
+    if (has("see") && method == "GET" && (path == "/api/v2/places" || path == "/api/v2/app/foreground")) return true;
+    if (has("send") && ((method == "POST" && (path == "/api/v2/friend/offer" || path == "/api/v2/friend/offer-cancel")) || (method == "GET" && path == "/api/v2/friend/offer"))) return true;
+    if (has("library") && method == "GET" && (path == "/api/v2/items" || path.rfind("/api/v2/covers/", 0) == 0 || path.rfind("/api/v2/cover/", 0) == 0)) return true;
+    why = "droit manquant";
+    return false;
+}
+
+Json Engine::invite_friend(const Json& body, std::string& error) {
+    std::vector<std::string> rights;
+    for (const auto& r : body["rights"].items()) {
+        const std::string x = r.as_string();
+        if ((x == "see" || x == "library" || x == "send" || x == "receive") && std::find(rights.begin(), rights.end(), x) == rights.end()) rights.push_back(x);
+    }
+    if (rights.empty()) { error = "choisissez au moins un droit"; return Json(); }
+    const std::int64_t days = body["days"].as_int(-1);
+    if (days < 0 || days > 3650) { error = "choisissez une durée (0 : sans fin)"; return Json(); }
+    const std::int64_t now = now_unix();
+    MuGuard l(mu_, __FILE__, __LINE__);
+    Json kept = Json::array();
+    for (const auto& c : friend_codes_.items()) if (c["valid_until"].as_int() > now) kept.push(c);
+    friend_codes_ = kept;
+    if (friend_codes_.size() >= 5) { error = "trop d'invitations en cours : attendez qu'elles expirent"; return Json(); }
+    std::string code;
+    for (int i = 0; i < 20 && (code.empty() || code == pair_code_); ++i) {
+        unsigned v = 0;
+        for (char c : random_id(4)) v = v * 16 + static_cast<unsigned>(c <= '9' ? c - '0' : c - 'a' + 10);
+        char b[8];
+        std::snprintf(b, sizeof b, "%06u", v % 1000000u);
+        code = b;
+    }
+    Json c = Json::object(), rr = Json::array();
+    for (const auto& r : rights) rr.push(r);
+    c.set("code", code);
+    c.set("rights", rr);
+    c.set("until", days ? now + days * 86400 : static_cast<std::int64_t>(0));
+    c.set("valid_until", now + 600);
+    friend_codes_.push(c);
+    log("friend invitation created rights=%zu days=%lld", rights.size(), static_cast<long long>(days));
+    Json out = Json::object();
+    out.set("code", code);
+    out.set("valid_s", static_cast<std::int64_t>(600));
+    out.set("until", c["until"]);
+    out.set("rights", rr);
+    return out;
+}
+
+bool Engine::set_friend(const std::string& device, const Json& body, std::string& error) {
+    MuGuard l(mu_, __FILE__, __LINE__);
+    Json next = Json::array();
+    bool found = false;
+    for (const auto& src : devices_.items()) {
+        Json d = src;
+        if (d["id"].as_string() == device) {
+            found = true;
+            if (d["scope"].as_string() != "friend") { error = "cet appareil n'est pas un ami"; return false; }
+            if (body.has("rights")) {
+                Json rr = Json::array();
+                for (const auto& r : body["rights"].items()) { const std::string x = r.as_string(); if (x == "see" || x == "library" || x == "send" || x == "receive") rr.push(x); }
+                d.set("rights", rr);
+            }
+            if (body.has("days")) { const std::int64_t days = body["days"].as_int(0); d.set("expires", days > 0 ? now_unix() + days * 86400 : static_cast<std::int64_t>(0)); }
+        }
+        next.push(d);
+    }
+    if (!found) { error = "appareil inconnu"; return false; }
+    devices_ = next;
+    fs::write_atomic(fs::host(fs::join(dir_, "devices.json")), devices_.dump(true) + "\n");
+    return true;
+}
+
+void Engine::friend_journal(const Access& a, const std::string& what, bool allowed, const std::string& why) {
+    if (!a.is_friend) return;
+    Json j = Json::object();
+    j.set("t", now_unix());
+    j.set("device", a.device);
+    j.set("what", what.substr(0, 160));
+    j.set("ok", allowed);
+    if (!why.empty()) j.set("why", why);
+    std::lock_guard<std::mutex> l(journal_mu_);
+    const std::string path = fs::host(fs::join(dir_, "friends-journal.jsonl"));
+    fs::Entry e;
+    if (fs::stat(path, e) && e.size > (2u << 20)) {  // 2 Mo au plus : on garde les 90 derniers jours
+        std::string text, kept;
+        fs::read(path, text, 4u << 20);
+        const std::int64_t limit = now_unix() - 90 * 86400;
+        std::size_t p = 0;
+        while (p < text.size()) {
+            const auto nl = text.find('\n', p);
+            const std::string line = text.substr(p, nl == std::string::npos ? std::string::npos : nl - p);
+            Json x;
+            if (Json::parse(line, x) && x["t"].as_int() >= limit) kept += line + "\n";
+            if (nl == std::string::npos) break;
+            p = nl + 1;
+        }
+        fs::write_atomic(path, kept.size() > (1u << 20) ? kept.substr(kept.size() - (1u << 20)) : kept);
+    }
+    if (FILE* f = std::fopen(path.c_str(), "a")) { const std::string line = j.dump() + "\n"; std::fwrite(line.data(), 1, line.size(), f); std::fclose(f); }
+}
+
+namespace {
+bool friend_has(const Engine::Access& a, const char* r) { return std::find(a.rights.begin(), a.rights.end(), r) != a.rights.end(); }
+}  // namespace
+
+// Fichiers : <état>/friend-offers-in.json et -out.json. Appelée sous friend_mu_.
+void Engine::friend_load() {
+    if (friend_loaded_) return;
+    friend_loaded_ = true;
+    for (const char* which : {"in", "out"}) {
+        std::string text;
+        Json j;
+        if (fs::read(fs::host(fs::join(dir_, std::string("friend-offers-") + which + ".json")), text, 1u << 20) && Json::parse(text, j) && j.is_array())
+            (std::string(which) == "in" ? friend_in_ : friend_out_) = j;
+    }
+}
+void Engine::friend_save() {
+    fs::write_atomic(fs::host(fs::join(dir_, "friend-offers-in.json")), friend_in_.dump() + "\n");
+    fs::write_atomic(fs::host(fs::join(dir_, "friend-offers-out.json")), friend_out_.dump() + "\n");
+}
+
+Json Engine::friend_offer_receive(const Access& from, const Json& body, std::string& error) {
+    if (!from.is_friend || !friend_has(from, "send")) { error = "droit manquant"; return Json(); }
+    const std::string kind = body["kind"].as_string(), title = body["title"].as_string().substr(0, 120), tid = body["title_id"].as_string().substr(0, 16);
+    const std::int64_t size = body["size"].as_int(0);
+    if ((kind != "save" && kind != "game") || title.empty() || size <= 0) { error = "proposition invalide"; return Json(); }
+    const std::int64_t now = now_unix();
+    Json o = Json::object();
+    {
+        std::lock_guard<std::mutex> l(friend_mu_);
+        friend_load();
+        int waiting = 0;
+        Json kept = Json::array();
+        for (const auto& x : friend_in_.items()) {
+            Json y = x;
+            if (y["state"].as_string() == "waiting" && y["expires"].as_int() <= now) y.set("state", "expired");
+            if (now - y["created"].as_int() > 30 * 86400) continue;  // 30 jours d'historique
+            if (y["state"].as_string() == "waiting" && y["device"].as_string() == from.device) ++waiting;
+            kept.push(y);
+        }
+        friend_in_ = kept;
+        if (waiting >= 5) { error = "trop de propositions en attente chez cet ami"; return Json(); }
+        o.set("id", "fo-" + random_id(6));
+        o.set("device", from.device);
+        o.set("from", from.name);
+        o.set("kind", kind);
+        o.set("title", title);
+        o.set("title_id", tid);
+        o.set("size", size);
+        o.set("created", now);
+        o.set("expires", now + 86400);
+        o.set("state", "waiting");
+        friend_in_.push(o);
+        friend_save();
+    }
+    notify::send(ui_text("Un ami veut vous envoyer « %s »", title), ui_text("Accepter ou refuser : PS5 Center, Amis."));
+    log("friend offer received id=%s kind=%s", o["id"].as_string().c_str(), kind.c_str());
+    ++revision_;
+    Json out = Json::object();
+    out.set("id", o["id"]);
+    out.set("expires", o["expires"]);
+    return out;
+}
+
+Json Engine::friend_offer_state(const Access& from, const std::string& id, std::string& error) {
+    std::lock_guard<std::mutex> l(friend_mu_);
+    friend_load();
+    for (const auto& x : friend_in_.items()) {
+        if (x["id"].as_string() != id || x["device"].as_string() != from.device) continue;
+        Json o = Json::object();
+        o.set("id", id);
+        o.set("state", x["state"].as_string() == "waiting" && x["expires"].as_int() <= now_unix() ? std::string("expired") : x["state"].as_string());
+        if (x["state"].as_string() == "accepted") { o.set("place", x["place"]); o.set("user_id", x["user_id"]); }
+        return o;
+    }
+    error = "proposition inconnue";
+    return Json();
+}
+
+bool Engine::friend_offer_cancel_in(const Access& from, const std::string& id, std::string& error) {
+    std::lock_guard<std::mutex> l(friend_mu_);
+    friend_load();
+    Json next = Json::array();
+    bool found = false;
+    for (const auto& x : friend_in_.items()) {
+        Json y = x;
+        if (y["id"].as_string() == id && y["device"].as_string() == from.device && y["state"].as_string() == "waiting") { y.set("state", "cancelled"); found = true; }
+        next.push(y);
+    }
+    if (!found) { error = "proposition inconnue ou déjà traitée"; return false; }
+    friend_in_ = next;
+    friend_save();
+    ++revision_;
+    return true;
+}
+
+bool Engine::friend_offer_answer(const std::string& id, bool accept, const std::string& user_id, std::string& error) {
+    std::lock_guard<std::mutex> l(friend_mu_);
+    friend_load();
+    Json next = Json::array();
+    bool found = false;
+    for (const auto& x : friend_in_.items()) {
+        Json y = x;
+        if (y["id"].as_string() == id) {
+            if (y["state"].as_string() != "waiting" || y["expires"].as_int() <= now_unix()) { error = "proposition expirée ou déjà traitée"; return false; }
+            y.set("state", accept ? "accepted" : "refused");
+            if (accept && !user_id.empty()) y.set("user_id", user_id.substr(0, 32));
+            if (accept) {  // le disque qui reçoit : celui par défaut de cette console (le dossier « PBC Backup »)
+                Place pl;
+                std::string e2;
+                if (!resolve_place("", pl, e2)) { error = msgf("aucun disque pour recevoir : %s", msg_text(e2)); return false; }
+                y.set("place", pl.id);
+            }
+            y.set("answered", now_unix());
+            found = true;
+        }
+        next.push(y);
+    }
+    if (!found) { error = "proposition inconnue"; return false; }
+    friend_in_ = next;
+    friend_save();
+    ++revision_;
+    log("friend offer %s %s", id.c_str(), accept ? "accepted" : "refused");
+    return true;
+}
+
+bool Engine::friend_transfer_allows(const Access& a, const std::string& method, const std::string& path, const std::string& place,
+                                    const std::string& rel, const Json& body, std::uint64_t stream_bytes, std::string& user_override, std::string& why) {
+    if (!a.is_friend) return false;
+    const bool fs_chunk = method == "PUT" && path == "/api/v2/link/fs/chunk";
+    const bool fs_op = method == "POST" && path == "/api/v2/link/fs";
+    const bool fs_read = method == "GET" && path == "/api/v2/link/fs/read";
+    const bool restore = method == "POST" && path == "/api/v2/tasks" && body["type"].as_string() == "restore_save";
+    const bool install = method == "POST" && path == "/api/v2/backups/install";
+    const bool fg = method == "GET" && path == "/api/v2/app/foreground";
+    if (!fs_chunk && !fs_op && !fs_read && !restore && !install && !fg) return false;
+    const std::int64_t now = now_unix();
+    std::lock_guard<std::mutex> l(friend_mu_);
+    friend_load();
+    Json next = Json::array();
+    bool allowed = false, changed = false;
+    for (const auto& x : friend_in_.items()) {
+        Json y = x;
+        if (!allowed && y["device"].as_string() == a.device && y["state"].as_string() == "accepted" && now - y["answered"].as_int() < 86400) {
+            if (fg) allowed = true;
+            const std::string where = fs_chunk || fs_read ? place : body["place"].as_string();
+            const std::string r = fs_chunk || fs_read ? rel : fs_op ? body["rel"].as_string() : body["bundle"].as_string();
+            const std::string seg = r.substr(0, r.find('/'));
+            if (!allowed && where == y["place"].as_string() && !seg.empty() && seg.size() <= 160) {
+                std::string bundle = y["bundle"].as_string();
+                if (bundle.empty() && (fs_chunk || fs_op)) { bundle = seg; y.set("bundle", seg); changed = true; }  // le premier dossier écrit est celui de l'envoi
+                if (seg == bundle) {
+                    const std::string op = body["op"].as_string();
+                    if (fs_op && op != "mkdirs" && op != "commit" && op != "abort" && op != "stat" && op != "list" && op != "space") { why = "opération refusée pour un ami"; }
+                    else if (fs_chunk) {
+                        const std::uint64_t got = static_cast<std::uint64_t>(y["bytes"].as_int(0)) + stream_bytes;
+                        const std::uint64_t cap = static_cast<std::uint64_t>(y["size"].as_int(0)) + y["size"].as_int(0) / 10 + (64u << 20);
+                        if (got > cap) why = "plus que la taille annoncée";
+                        else { y.set("bytes", static_cast<std::int64_t>(got)); changed = true; allowed = true; }
+                    } else if (restore || install) {
+                        const bool want_save = y["kind"].as_string() == "save";
+                        if (restore != want_save) why = "ce n'est pas ce qui a été accepté";
+                        else {
+                            user_override = y["user_id"].as_string();
+                            y.set("state", "done");
+                            y.set("done", now);
+                            changed = allowed = true;
+                        }
+                    } else allowed = true;
+                }
+            }
+        }
+        next.push(y);
+    }
+    if (changed) { friend_in_ = next; friend_save(); }
+    if (allowed && (restore || install)) {
+        log("friend transfer %s from device=%s", restore ? "restore" : "install", a.device.c_str());
+        notify::send(ui_text("Envoi d'un ami reçu"), restore ? ui_text("Remise de la partie : la partie actuelle est sauvegardée d'abord.") : ui_text("Installation du jeu reçu."));
+    }
+    if (!allowed && why.empty()) why = "aucun envoi accepté pour cet ami";
+    return allowed;
+}
+
+Json Engine::friend_offer_start(const std::string& offer_id, std::string& error) {
+    Json o;
+    {
+        std::lock_guard<std::mutex> l(friend_mu_);
+        friend_load();
+        for (const auto& x : friend_out_.items()) if (x["id"].as_string() == offer_id) o = x;
+    }
+    if (o.is_null()) { error = "proposition inconnue"; return Json(); }
+    if (!link_) { error = "liaison indisponible"; return Json(); }
+    Json st;
+    if (!link_->call(o["instance"].as_string(), "GET", "/api/v2/friend/offer?id=" + offer_id, Json(), st, error, 10)) return Json();
+    if (st["state"].as_string() != "accepted" || st["place"].as_string().empty()) { error = "pas encore acceptée par l'ami"; return Json(); }
+    const std::string peer_place = "peer:" + o["instance"].as_string() + ":" + st["place"].as_string();
+    std::string send_id;
+    if (!send_item(peer_place, o["item"].as_string(), o["kind"].as_string() == "save", "auto", "", st["user_id"].as_string(), send_id, error, false, false)) return Json();
+    {
+        std::lock_guard<std::mutex> l(friend_mu_);
+        Json next = Json::array();
+        for (const auto& x : friend_out_.items()) { Json y = x; if (y["id"].as_string() == offer_id) { y.set("state", "sending"); y.set("send", send_id); } next.push(y); }
+        friend_out_ = next;
+        friend_save();
+    }
+    ++revision_;
+    Json out = Json::object();
+    out.set("send", send_id);
+    return out;
+}
+
+Json Engine::guest_of_json() {
+    Json out = Json::array();
+    if (!link_) return out;
+    const Json peers = link_->peers();
+    for (const auto& p : peers.items()) {
+        if (p["scope"].as_string() != "friend") continue;
+        Json x = Json::object();
+        x.set("instance", p["instance"]);
+        x.set("name", p["name"]);
+        x.set("online", p["online"]);
+        x.set("rights", p["rights"]);
+        x.set("expires", p["expires"]);
+        x.set("can_send", [&] { for (const auto& r : p["rights"].items()) if (r.as_string() == "send") return true; return false; }());
+        out.push(x);
+    }
+    return out;
+}
+
+Json Engine::friend_offer_send(const std::string& instance, const std::string& item_key, std::string& error, bool save_only) {
+    if (!link_) { error = "liaison indisponible"; return Json(); }
+    bool friend_ok = false;
+    std::string peer_name;
+    const Json guests = guest_of_json();
+    for (const auto& g : guests.items())
+        if (g["instance"].as_string() == instance) { friend_ok = g["can_send"].as_bool(); peer_name = g["name"].as_string(); }
+    if (!friend_ok) { error = "cet ami ne vous a pas autorisé à lui envoyer des copies"; return Json(); }
+    Item it;
+    bool found = false;
+    { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& x : items_) if (x.key == item_key) { it = x; found = true; break; } }
+    if (!found) { error = "élément introuvable"; return Json(); }
+    const bool save = save_only || item_key.rfind("save:", 0) == 0;  // la partie seule d'un jeu installé aussi
+    std::uint64_t size = 0;
+    for (const auto& c : it.components) if (!save || c.part == Part::save) size += c.bytes;
+    if (!size) { error = "taille inconnue : sauvegardez-le une fois d'abord"; return Json(); }
+    Json b = Json::object(), r;
+    b.set("kind", save ? "save" : "game");
+    b.set("title", it.title);
+    b.set("title_id", it.title_id);
+    b.set("size", static_cast<std::int64_t>(size));
+    if (!link_->call(instance, "POST", "/api/v2/friend/offer", b, r, error)) return Json();
+    Json o = Json::object();
+    o.set("id", r["id"]);
+    o.set("instance", instance);
+    o.set("to", peer_name);
+    o.set("kind", b["kind"]);
+    o.set("item", item_key);
+    o.set("title", it.title);
+    o.set("size", static_cast<std::int64_t>(size));
+    o.set("created", now_unix());
+    o.set("expires", r["expires"]);
+    o.set("state", "waiting");
+    o.set("checked", now_unix());
+    {
+        std::lock_guard<std::mutex> l(friend_mu_);
+        friend_load();
+        friend_out_.push(o);
+        friend_save();
+    }
+    ++revision_;
+    return o;
+}
+
+Json Engine::friend_offers_json() {
+    Json in, out;
+    {
+        std::lock_guard<std::mutex> l(friend_mu_);
+        friend_load();
+        in = friend_in_;
+        out = friend_out_;
+    }
+    const std::int64_t now = now_unix();
+    Json in2 = Json::array(), out2 = Json::array();
+    for (const auto& x : in.items()) { Json y = x; if (y["state"].as_string() == "waiting" && y["expires"].as_int() <= now) y.set("state", "expired"); in2.push(y); }
+    bool stale = false;
+    for (const auto& x : out.items()) {
+        Json y = x;
+        if (y["state"].as_string() == "waiting" && y["expires"].as_int() <= now) y.set("state", "expired");
+        if (y["state"].as_string() == "waiting" && now - y["checked"].as_int() >= 10) stale = true;
+        out2.push(y);
+    }
+    // États relus chez l'ami EN ARRIÈRE-PLAN (jamais pendant la réponse : un ami éteint ne bloque pas l'écran).
+    if (stale && link_ && !friend_refreshing_.exchange(true)) {
+        std::thread([this, out] {
+            const std::int64_t t = now_unix();
+            std::map<std::string, std::string> states;
+            for (const auto& x : out.items()) {
+                if (x["state"].as_string() != "waiting" || t - x["checked"].as_int() < 10) continue;
+                Json r;
+                std::string e;
+                if (link_->call(x["instance"].as_string(), "GET", "/api/v2/friend/offer?id=" + x["id"].as_string(), Json(), r, e, 5)) states[x["id"].as_string()] = r["state"].as_string();
+                else states[x["id"].as_string()] = "";
+            }
+            {
+                std::lock_guard<std::mutex> l(friend_mu_);
+                Json next = Json::array();
+                for (const auto& x : friend_out_.items()) {
+                    Json y = x;
+                    const auto it = states.find(y["id"].as_string());
+                    if (it != states.end()) { if (!it->second.empty() && y["state"].as_string() == "waiting") y.set("state", it->second); y.set("checked", t); }
+                    next.push(y);
+                }
+                friend_out_ = next;
+                friend_save();
+            }
+            ++revision_;
+            friend_refreshing_ = false;
+        }).detach();
+    }
+    Json j = Json::object();
+    j.set("in", in2);
+    j.set("out", out2);
+    return j;
+}
+
+Json Engine::friend_journal_json(const std::string& device) const {
+    std::string text;
+    {
+        std::lock_guard<std::mutex> l(journal_mu_);
+        fs::read(fs::host(fs::join(dir_, "friends-journal.jsonl")), text, 4u << 20);
+    }
+    const std::int64_t limit = now_unix() - 90 * 86400;
+    Json out = Json::array();
+    std::vector<std::string> lines;
+    std::size_t p = 0;
+    while (p < text.size()) {
+        const auto nl = text.find('\n', p);
+        lines.push_back(text.substr(p, nl == std::string::npos ? std::string::npos : nl - p));
+        if (nl == std::string::npos) break;
+        p = nl + 1;
+    }
+    for (auto it = lines.rbegin(); it != lines.rend() && out.size() < 500; ++it) {
+        Json x;
+        if (!Json::parse(*it, x) || x["t"].as_int() < limit || (!device.empty() && x["device"].as_string() != device)) continue;
+        out.push(x);
+    }
+    return out;
+}
+
 bool Engine::pair(const std::string& code, const std::string& name, std::string& device_token, std::string& error) {
     MuGuard l(mu_, __FILE__, __LINE__);
     const std::int64_t now = now_unix();
     if (now - pair_window_start_ > 60) { pair_window_start_ = now; pair_attempts_ = 0; }
     if (++pair_attempts_ > 5) { error = "trop d'essais, réessayez dans une minute"; return false; }
-    if (code != pair_code_) { error = "code incorrect"; return false; }
+    Json friend_code;  // invitation d'ami (10 min, usage unique) : l'appareil ne reçoit que ces droits, jusqu'à cette date
+    {
+        Json kept = Json::array();
+        for (const auto& c : friend_codes_.items()) {
+            if (c["valid_until"].as_int() <= now) continue;
+            if (friend_code.is_null() && c["code"].as_string() == code) { friend_code = c; continue; }
+            kept.push(c);
+        }
+        friend_codes_ = kept;
+    }
+    if (friend_code.is_null() && code != pair_code_) { error = "code incorrect"; return false; }
     Json d = Json::object();
     d.set("id", random_id(4));
     d.set("name", name.empty() ? std::string("Navigateur") : name.substr(0, 48));
+    if (!friend_code.is_null()) {
+        d.set("scope", "friend");
+        d.set("rights", friend_code["rights"]);
+        d.set("expires", friend_code["until"]);
+    }
     d.set("token", random_id(16));
     d.set("created", iso_time(now));
     device_token = d["token"].as_string();
@@ -5397,6 +8132,8 @@ Json Engine::devices_json() const {
         x.set("id", d["id"]);
         x.set("name", d["name"]);
         x.set("created", d["created"]);
+        x.set("scope", d["scope"].as_string().empty() ? std::string("family") : d["scope"].as_string());
+        if (d["scope"].as_string() == "friend") { x.set("rights", d["rights"]); x.set("expires", d["expires"]); }
         a.push(x);
     }
     return a;
@@ -5505,7 +8242,15 @@ bt::Config Engine::bt_config(const Settings& s) const {
 
 Settings Engine::settings() const { MuGuard l(mu_, __FILE__, __LINE__); return settings_; }
 
+bool Engine::update_settings(const std::function<void(Settings&)>& change) {
+    std::lock_guard<std::recursive_mutex> w(settings_rw_mu_);
+    Settings c = settings();
+    change(c);
+    return set_settings(c);
+}
+
 bool Engine::set_settings(const Settings& s) {
+    std::lock_guard<std::recursive_mutex> w(settings_rw_mu_);
     {
         MuGuard l(mu_, __FILE__, __LINE__);
         settings_ = s;
@@ -5513,11 +8258,247 @@ bool Engine::set_settings(const Settings& s) {
     autostart::write_launchers_file(dir_, s.launchers);  // lu par l'appli télé, même moteur arrêté
     updater_->set_channel(s.update_channel == "beta");
     updater_->set_source(s.update_source);
+    center_updater_->set_channel(s.update_channel == "beta");
+    center_updater_->set_source(s.update_source);
     fetcher_->set_enabled(s.covers_online);
-    if (link_) link_->wan_configure(s.wan_enabled, static_cast<std::uint16_t>(s.wan_port), s.wan_public_host);
+    if (link_) link_->wan_configure(s.wan_enabled, static_cast<std::uint16_t>(s.wan_port), s.wan_public_host, s.wan_upnp);
     if (bt_) bt_->configure(bt_config(s));
     ++revision_;
     return fs::write_atomic(fs::host(fs::join(dir_, "settings.json")), s.to_json().dump(true) + "\n");
+}
+
+// --- Menu « Commencer » ---------------------------------------------------------------------------------------------
+
+namespace {
+bool full_task_has_vault(const tasks::Task& t) {
+    for (const auto& c : t.request["item"]["components"].items())
+        for (const auto& src : c["sources"].items()) if (src["relative"].as_string() == full::pbc_vault_rel) return true;
+    return false;
+}
+
+// Fichiers de connexion d'applis (jf-token…) écartés de l'archive : chemins seulement, 200 au plus.
+std::vector<std::string> full_task_secrets(const tasks::Task& t) {
+    std::vector<std::string> out;
+    for (const auto& c : t.request["item"]["components"].items())
+        for (const auto& p : c["meta"]["left_out"].items())
+            if (out.size() < 200 && p.as_string().rfind("/", 0) == 0 && full::secret_file(p.as_string())) out.push_back(p.as_string());
+    return out;
+}
+
+Json strings_json(const std::vector<std::string>& v) {
+    Json a = Json::array();
+    for (const auto& x : v) a.push(x);
+    return a;
+}
+}  // namespace
+
+std::vector<std::string> Engine::full_last_secrets() {
+    std::lock_guard<std::mutex> l(full_last_mu_);
+    return full_last_secrets_;
+}
+
+std::int64_t Engine::full_last_note(const tasks::Task& t) {
+    // Le nom de l'endroit, calculé avant de prendre le verrou : appareil réseau (son nom et son moyen), sinon le disque.
+    std::string where;
+    {
+        const std::string rid = t.request["remote"].as_string(), did = t.request["disk_id"].as_string();
+        store::Remote r;
+        if (!rid.empty() && remotes_->find(rid, r)) where = r.tagged();
+        else if (!did.empty()) { MuGuard m(mu_, __FILE__, __LINE__); for (const auto& p : places_) if (p.id == did) where = p.label; }
+    }
+    std::lock_guard<std::mutex> l(full_last_mu_);
+    const std::int64_t at = t.finished ? t.finished : now_unix();
+    if (at < full_last_at_) return 0;
+    full_last_at_ = at;
+    full_last_at_copy_.store(at);
+    full_last_vault_ = full_task_has_vault(t);
+    full_last_where_ = where;
+    full_last_verified_ = false;  // le bilan (full_report) le dira, depuis le fil qui suit la fin de la tâche
+    full_last_secrets_ = full_task_secrets(t);
+    full_last_save();
+    return at;
+}
+
+// Le petit fichier full-last.json (sous full_last_mu_).
+void Engine::full_last_save() {
+    Json j = Json::object();
+    j.set("at", full_last_at_);
+    j.set("vault", full_last_vault_);
+    j.set("where", full_last_where_);
+    j.set("verified", full_last_verified_);
+    j.set("secrets", strings_json(full_last_secrets_));
+    (void)fs::write_atomic(fs::host(fs::join(dir_, "full-last.json")), j.dump() + "\n");
+}
+
+// Le bilan de la dernière sauvegarde complète est lu : « vérifiée » seulement s'il s'agit toujours de celle-là.
+void Engine::full_last_verified(std::int64_t at, bool verified) {
+    std::lock_guard<std::mutex> l(full_last_mu_);
+    if (at != full_last_at_) return;  // une autre, plus récente, est arrivée entre-temps
+    full_last_verified_ = verified;
+    full_last_save();
+}
+
+// Au démarrage : le petit fichier, sinon les tâches gardées (une seule fois, avant que le service ne tourne pour de bon).
+void Engine::full_last_load() {
+    std::string text;
+    Json j;
+    std::lock_guard<std::mutex> l(full_last_mu_);
+    if (fs::read(fs::host(fs::join(dir_, "full-last.json")), text, 256u << 10) && Json::parse(text, j) && j.is_object()) {
+        full_last_at_ = j["at"].as_int();
+        full_last_at_copy_.store(full_last_at_);
+        full_last_vault_ = j["vault"].as_bool();
+        full_last_where_ = j["where"].as_string();
+        full_last_verified_ = j["verified"].as_bool();  // ancien fichier sans ce champ : non affirmé
+        for (const auto& p : j["secrets"].items()) if (full_last_secrets_.size() < 200 && full::secret_file(p.as_string())) full_last_secrets_.push_back(p.as_string());
+        return;
+    }
+    for (const auto& t : queue_->list())
+        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["item"]["key"].as_string() == "system:full-backup" && t.finished >= full_last_at_) {
+            full_last_at_ = t.finished;
+            full_last_at_copy_.store(full_last_at_);
+            full_last_vault_ = full_task_has_vault(t);
+            full_last_verified_ = false;  // sans le petit fichier, le bilan n'est pas connu : rien d'affirmé
+            full_last_secrets_ = full_task_secrets(t);
+        }
+}
+
+// Huit étapes. state : « done » (fait), « todo » (à faire), « warn » (à refaire), « skip » (rien à faire ici), « tip »
+// (conseil, jamais une alerte). Aucun secret, aucun nom de compte.
+Json Engine::start_steps() {
+    const auto rems = remotes_->list();
+    const auto pls = plans_->list();
+    std::int64_t paired = 0;
+    if (link_) { const Json pr = link_->peers(); for (const auto& p : pr.items()) paired += p["paired"].as_bool() && p["scope"].as_string().empty() ? 1 : 0; }
+    std::int64_t usb = 0, phones = 0;
+    {
+        MuGuard l(mu_, __FILE__, __LINE__);
+        for (const auto& p : places_) usb += p.type == Place::Type::usb ? 1 : 0;
+        for (const auto& d : devices_.items()) phones += d["scope"].as_string() == "friend" ? 0 : 1;
+    }
+    std::int64_t outside = usb, clouds = 0;
+    for (const auto& r : rems) {
+        if (r.type == "share" || r.type == "switch" || !r.for_backups()) continue;
+        ++outside;
+        clouds += r.type == "ftp" || r.type == "smb" || r.type == "sftp" || r.type == "nfs" || r.type == "webdav" ? 0 : 1;
+    }
+    std::int64_t auto_plans = 0;
+    for (const auto& p : pls) auto_plans += p.enabled && p.timing != plans::Timing::manual ? 1 : 0;
+    const bool has_vault = vault_exists();
+    const bool fresh = rems.empty() && pls.empty() && paired == 0;
+    std::int64_t last = 0;
+    bool last_vault = false;
+    std::string last_where;
+    bool last_verified = false;
+    { std::lock_guard<std::mutex> l(full_last_mu_); last = full_last_at_; last_vault = full_last_vault_; last_where = full_last_where_; last_verified = full_last_verified_; }
+    const std::int64_t now = now_unix();
+    const Settings cfg = settings();
+    Json steps = Json::array();
+    auto add = [&](const char* id, const char* state, Json extra = Json::object()) { extra.set("id", id); extra.set("state", state); steps.push(extra); };
+    add("restore", fresh && !has_vault ? "todo" : "skip");
+    { Json x = Json::object(); x.set("count", outside); add("places", outside > 0 ? "done" : "todo", x); }
+    add("vault", has_vault ? "done" : "todo");
+    {
+        Json x = Json::object();
+        x.set("at", last);
+        x.set("vault", last_vault);
+        x.set("where", last_where);  // nom de l'endroit seulement (fiche d'une console dans PS5 Center)
+        x.set("verified", last_verified);
+        const bool old = last && (now - last > 30 * 86400 || now < last);
+        x.set("old", old);
+        add("full", !last ? "todo" : old || (has_vault && !last_vault) ? "warn" : "done", x);
+    }
+    { Json x = Json::object(); x.set("count", auto_plans); add("plans", auto_plans ? "done" : "todo", x); }
+    { Json x = Json::object(); x.set("ps5", paired); x.set("phones", phones); add("pair", paired + phones ? "done" : "todo", x); }
+    { Json x = Json::object(); x.set("count", std::min<std::int64_t>(3, 1 + outside)); x.set("clouds", clouds); add("three", outside >= 2 ? "done" : "tip", x); }
+    {   // Sauvegarde système de Sony sur clé USB (reprise guidée, sony_backup.cpp) : faite si l'utilisateur en a confirmé une
+        // depuis moins de 90 jours ; sinon un conseil (elle efface la console à la restauration : jamais une alerte).
+        std::int64_t sony_at = 0;
+        {
+            std::lock_guard<std::mutex> l(sony_mu_);
+            sony_state_load_locked();
+            for (const auto& c : sony_state_["confirmed"].items()) sony_at = std::max(sony_at, c["at"].as_int());
+        }
+        Json x = Json::object();
+        x.set("at", sony_at);
+        x.set("usb", usb);
+        add("sony", sony_at && now - sony_at < 90 * 86400 ? "done" : "tip", x);
+    }
+    {   // C24 : l'autre appli de la suite, proposée tant qu'elle manque ici ; un conseil, jamais compté comme à faire.
+        Json missing = Json::array();
+        const std::string base(fs::dirname(app_dir_));
+        for (const char* tid : {kBackupCenterTid, kPs5CenterTid})
+            if (!fs::exists(fs::host(fs::join(fs::join(base, tid), "version.json")))) missing.push(std::string(tid));
+        Json x = Json::object();
+        x.set("missing", missing);
+        const bool offer = missing.size() > 0 && !cfg.suite_suggest_off;
+        add("suite", offer ? "tip" : "skip", x);
+        if (offer && !cfg.home_ack.count("suite_notice")) {  // une seule fois par PS5 (la règle « pendant une partie » s'applique)
+            if (update_settings([](Settings& c) { c.home_ack["suite_notice"] = {"1"}; })) {
+                const bool bc = missing[std::size_t{0}].as_string() == kBackupCenterTid;
+                notify::send(bc ? ui_text("Backup Center protège vos jeux et vos parties : l'installer ?") : ui_text("PS5 Center rassemble vos PS5 : l'installer ?"),
+                             bc ? ui_text("PS5 Center › Accueil › À faire") : ui_text("Backup Center › Paramètres › Mises à jour"));
+            }
+        }
+    }
+    std::int64_t done = 0, left = 0;
+    std::string next;
+    for (const auto& s : steps.items()) {
+        const std::string st = s["state"].as_string();
+        if (st == "done" || st == "skip") ++done;
+        else if (st != "tip") { ++left; if (next.empty()) next = s["id"].as_string(); }
+    }
+    Json out = Json::object();
+    out.set("steps", steps);
+    out.set("done", done);
+    out.set("total", static_cast<std::int64_t>(steps.size()));
+    out.set("left", left);   // étapes à faire, conseils non comptés
+    out.set("next", next);
+    out.set("fresh", fresh);
+    out.set("hidden", cfg.home_ack.count("start_card") > 0);
+    return out;
+}
+
+// 2/12 : l'écran de départ commun. Quatre écrans, dans cet ordre ; « L'essentiel » est propre à chaque appli, les trois
+// autres sont communs (passés dans l'une, jamais reposés dans l'autre).
+Json Engine::first_screen(const std::string& app, bool look) {
+    const Settings cfg = settings();
+    const std::string me = app == kPs5CenterTid ? kPs5CenterTid : kBackupCenterTid;
+    Json left = Json::array();
+    for (const std::string& id : {std::string("welcome"), "essentials:" + me, std::string("sister"), std::string("phone")})
+        if (std::find(cfg.first_seen.begin(), cfg.first_seen.end(), id) == cfg.first_seen.end()) left.push(id.rfind("essentials:", 0) == 0 ? std::string("essentials") : id);
+    Json out = Json::object();
+    out.set("open", cfg.first_screen && left.size() > 0);
+    out.set("left", left);
+    Json seen = Json::array();
+    for (const auto& id : cfg.first_seen) seen.push(id);
+    out.set("seen", seen);
+    out.set("auto_install", cfg.update_auto_install);
+    std::int64_t vaults = 0, fulls = 0;
+    if (look && cfg.first_screen && left.size() && left[std::size_t{0}].as_string() == "welcome") {
+        // Seulement sur une console neuve, à l'écran de bienvenue : les coffres des disques d'ici (vault_find, chaque endroit
+        // borné à 5 s) et les sauvegardes complètes qu'ils portent. Jamais un NAS ici : il n'y en a pas encore.
+        Json f;
+        if (vault_find(Json::object(), f).empty()) vaults = static_cast<std::int64_t>(f["files"].size());
+        const Json arch = full_archives();  // gardée le temps de la boucle (pas un temporaire)
+        for (const auto& a : arch["archives"].items()) fulls += a["state"].as_string() != "partial" ? 1 : 0;
+    }
+    out.set("vaults", vaults);
+    out.set("fulls", fulls);
+    return out;
+}
+
+bool Engine::first_seen_add(const std::string& id) {
+    if (!first_screen_id(id)) return false;
+    return update_settings([id](Settings& c) {
+        if (std::find(c.first_seen.begin(), c.first_seen.end(), id) == c.first_seen.end() && c.first_seen.size() < 8) c.first_seen.push_back(id);
+    });
+}
+
+bool Engine::start_hide(bool hide) {
+    return update_settings([hide](Settings& c) {
+        if (hide) c.home_ack["start_card"] = {"1"};
+        else c.home_ack.erase("start_card");
+    });
 }
 
 }  // namespace pbc

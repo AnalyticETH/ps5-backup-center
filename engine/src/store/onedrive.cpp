@@ -98,14 +98,14 @@ public:
     }
     bool commit(std::string& err) override {
         done_ = true;
-        if (failed_) { err = "envoi interrompu vers OneDrive" + (err_.empty() ? std::string() : " (" + err_ + ")"); cancel(); return false; }
+        if (failed_) { err = (err_.empty() ? std::string("envoi interrompu vers OneDrive") : msgf("envoi interrompu vers OneDrive (%s)", msg_text(err_))); cancel(); return false; }
         if (session_.empty() && buf_.size() <= kSmall) {
             const http::Reply r = g_.send("PUT", g_.url(path_, "/content"), buf_, {{"Content-Type", "application/octet-stream"}});
-            if (!r.ok()) { err = "envoi refusé : " + cloud::api_error(r); return false; }
+            if (!r.ok()) { err = msgf("envoi refusé : %s", cloud::api_error(r)); return false; }
             return true;
         }
         if (!total_ || sent_ + buf_.size() != total_) total_ = sent_ + buf_.size();  // taille réelle (annonce absente ou fausse)
-        while (!buf_.empty()) if (!send_chunk(std::min(kChunk, buf_.size()))) { err = "envoi refusé : " + err_; cancel(); return false; }
+        while (!buf_.empty()) if (!send_chunk(std::min(kChunk, buf_.size()))) { err = msgf("envoi refusé : %s", err_); cancel(); return false; }
         if (!finished_) { err = "envoi incomplet vers OneDrive"; cancel(); return false; }
         kept_drop(key_);
         return true;
@@ -230,7 +230,7 @@ public:
         http::Headers h;
         if (offset) h.push_back({"Range", "bytes=" + std::to_string(offset) + "-"});
         http::Reply head;
-        if (!g_.api().download(g_.url(clean(path), "/content"), h, r->dl, head)) { err = "lecture refusée : " + cloud::api_error(head); return nullptr; }
+        if (!g_.api().download(g_.url(clean(path), "/content"), h, r->dl, head)) { err = msgf("lecture refusée : %s", cloud::api_error(head)); return nullptr; }
         if (offset && head.status != 206) {
             char buf[65536];
             while (offset) {
@@ -291,7 +291,7 @@ public:
             const std::string item = cloud::provider("onedrive")->api_base + "/me/drive/items/" + ij["id"].as_string();
             const http::Reply r = g_.send("GET", item + "/permissions");
             Json j;
-            if (!r.ok() || !Json::parse(r.body, j)) { err = "OneDrive : liens illisibles (" + std::to_string(r.status) + ")"; return false; }
+            if (!r.ok() || !Json::parse(r.body, j)) { err = msgf("OneDrive : liens illisibles (%d)", r.status); return false; }
             for (const auto& x : j["value"].items())
                 if (x["link"]["scope"].as_string() == "anonymous") g_.send("DELETE", item + "/permissions/" + x["id"].as_string());
             return true;
@@ -306,7 +306,7 @@ public:
         body.set("scope", "anonymous");
         const http::Reply r = g_.send_json("POST", item + "/createLink", body);
         Json j;
-        if (!r.ok() || !Json::parse(r.body, j) || j["link"]["webUrl"].as_string().empty()) { err = "OneDrive a refusé le partage (" + std::to_string(r.status) + ") : " + r.body.substr(0, 240); return false; }
+        if (!r.ok() || !Json::parse(r.body, j) || j["link"]["webUrl"].as_string().empty()) { err = msgf("OneDrive a refusé le partage (%d) : %s", r.status, r.body.substr(0, 240)); return false; }
         link = j["link"]["webUrl"].as_string();
         return true;
     }

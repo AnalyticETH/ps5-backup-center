@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -36,7 +37,7 @@ struct Item {
     bool ignored = false;   // ignoré : plus sauvegardé ni proposé (Paramètres › Éléments ignorés)
     pbc::Json via = pbc::Json();  // arrivé par Orbit / BlackBox : {app, app_name, format, at, place_label, saved} (sinon nul)
 };
-struct Place { std::string id, type, mount, label; std::uint64_t free = 0, total = 0; bool marked = false; std::string protocol, same_as, use, same_backups_as, service; bool readonly = false; std::int64_t expires = 0; };  // readonly : partage reçu (lien), expires : date de retrait  // same_as : synchro du même dossier du même NAS par un autre appareil ; use : « both », « backups » ou « sync »
+struct Place { std::string id, type, mount, label; std::uint64_t free = 0, total = 0; bool marked = false; std::string protocol, same_as, use, same_backups_as, service; bool readonly = false; std::int64_t expires = 0; std::int64_t accesses = 0; };  // accesses (3.2.65) : accès à un même dossier (un NAS en FTP, WebDAV, NFS)  // readonly : partage reçu (lien), expires : date de retrait  // same_as : synchro du même dossier du même NAS par un autre appareil ; use : « both », « backups » ou « sync »
 struct Task {
     std::string id, type, state, title, error;
     std::uint64_t done = 0, total = 0;
@@ -49,7 +50,9 @@ struct Task {
     std::uint64_t phase_done = 0, phase_total = 0;
     std::int64_t started = 0, finished = 0;  // heures (Unix) de début et de fin
     std::string to_place, from_place, origin;
-    std::uint64_t phase_eta = 0;  // secondes restantes de l'étape (vérification)  // où elle va / d'où elle vient (lieux), qui l'a lancée (« plan:<nom> », « sync »)
+    std::uint64_t phase_eta = 0;
+    bool full_backup = false;
+    std::int64_t first = 0;  // « Passer en premier » : la plus grande part avant les autres en attente  // sauvegarde complète de la PS5 : Détails › « Voir le bilan »  // secondes restantes de l'étape (vérification)  // où elle va / d'où elle vient (lieux), qui l'a lancée (« plan:<nom> », « sync »)
     // Texte et fraction de l'étape à part (vide / -1 s'il n'y en a pas).
     std::string phase_text() const;
     double phase_fraction() const { return phase.empty() || !phase_total ? -1.0 : std::min(1.0, static_cast<double>(phase_done) / static_cast<double>(phase_total)); }
@@ -83,12 +86,20 @@ struct Snapshot {
     bool connected = false;        // dernière requête réussie
     bool ever_connected = false;
     std::int64_t revision = -1;
+    std::int64_t base_revision = -1;  // sans l'avancement des tâches ; -1 = moteur plus ancien
     std::string version, pair_code, default_place;
+    std::string address;            // 3.2.64 : adresse de cette PS5 sur le réseau local (Réseau › En bref)
+    // PS5 Center (appli sœur) sur cette console : version installée, vide si absente ; suite_known : le moteur le dit.
+    std::string center_version;
+    std::string center_update_available;  // une version plus récente trouvée (vide : à jour)
+    bool suite_known = false;
     std::string send_place;          // « Envoyer vers… » par défaut (vide : demander)
     bool ask_where = true;           // demander où ranger à chaque action
+    bool transfers_expert = false;   // B13 : Transferts en mode expert
     bool update_auto_check = true;
     bool update_auto_install = false;
     std::string update_channel = "stable";  // « stable » ou « beta »
+    std::vector<std::string> home_ack_bc;  // 29/11 : tuiles de l'Accueil masquées jusqu'au prochain changement (leur signature)
     std::vector<std::string> home_ack_sync;  // carte Synchro de l'Accueil acquittée : ce qu'elle montrait (réglages du moteur)
     std::string tv_seen_version;  // dernière version dont la télé a montré « Quoi de neuf »
     std::string theme;            // thème choisi (Paramètres › Général), vide : moteur sans thèmes
@@ -126,6 +137,7 @@ public:
 private:
     void loop();
     bool refresh(bool force);
+    std::chrono::steady_clock::time_point full_at_{};  // dernière relecture complète
     int misses_ = 0;  // échecs d'affilée de /status : « injoignable » seulement après 3
     Endpoint ep_;
     mutable std::mutex mu_;

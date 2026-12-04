@@ -69,7 +69,7 @@ int dial(const std::string& host, std::uint16_t port, std::string& err) {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
-        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) { err = "adresse introuvable : " + host; return -1; }
+        if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) { err = msgf("adresse introuvable : %s", host); return -1; }
         a.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
         ::freeaddrinfo(res);
     }
@@ -89,7 +89,7 @@ int dial(const std::string& host, std::uint16_t port, std::string& err) {
         if (rc == 0 && (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &len) != 0 || e != 0)) rc = -1;
     }
     ::fcntl(fd, F_SETFL, flags);
-    if (rc != 0) { ::close(fd); err = "connexion impossible à " + host + ":" + std::to_string(port); return -1; }
+    if (rc != 0) { ::close(fd); err = msgf("connexion impossible à %s:%d", host, port); return -1; }
     return fd;
 }
 
@@ -124,14 +124,16 @@ public:
     // moins selon les serveurs) : la connexion est coupée, le magasin en rouvre une propre à la commande suivante.
     void drop() { ctl_.abort(); buf_.clear(); broken_ = true; }
     bool broken() const { return broken_; }
+    const std::string& seen() const { return seen_; }  // empreinte du certificat présenté (vide sans FTPS)
+    const std::string& data_error() const { return data_err_; }  // dernier canal de données impossible à ouvrir
 
     bool open(const FtpConfig& c, std::string& err) {
         host_ = c.host;
         ctl_.fd = dial(c.host, c.port, err);
         if (ctl_.fd < 0) return false;
-        if (reply() / 100 != 2) { err = "l'appareil ne répond pas en FTP (" + last_ + ")"; return false; }
-        // FTPS explicite : on chiffre avant d'envoyer le mot de passe. Certificat des NAS souvent
-        // auto-signé : accepté sur le réseau local, empreinte journalisée.
+        if (reply() / 100 != 2) { err = msgf("l'appareil ne répond pas en FTP (%s)", last_); return false; }
+        // FTPS explicite : on chiffre avant d'envoyer le mot de passe. Certificat des NAS souvent auto-signé : son
+        // empreinte est retenue à l'ajout (ftp_trust, cfg.pin) et vérifiée ensuite à chaque connexion.
         if (c.tls != "off") {
             if (cmd("AUTH TLS") == 234) {
                 tls::Options o;
@@ -140,13 +142,19 @@ public:
                 if (!ctl_.s) return false;
                 buf_.clear();
                 secure_ = cmd("PBSZ 0") / 100 == 2 && cmd("PROT P") / 100 == 2;
-                if (!secure_) { err = "chiffrement des données refusé (" + last_ + ")"; return false; }
-                log("ftp tls host=%s fingerprint=%s", c.host.c_str(), tls::fingerprint(ctl_.s).c_str());
+                if (!secure_) { err = msgf("chiffrement des données refusé (%s)", last_); return false; }
+                seen_ = tls::fingerprint(ctl_.s);
+                if (!c.pin.empty() && c.pin != seen_) {
+                    log("ftp tls certificate changed host=%s fingerprint=%s", c.host.c_str(), seen_.c_str());
+                    err = "le certificat du NAS a changé (empreinte différente) : vérifiez l'appareil puis reconnectez-le";
+                    return false;
+                }
             } else if (c.tls == "on") { err = "l'appareil ne propose pas le FTP chiffré (FTPS)"; return false; }
+            else if (!c.pin.empty()) { err = "l'appareil ne propose plus le FTP chiffré (FTPS) : vérifiez-le puis reconnectez-le"; return false; }
         }
         int code = cmd("USER " + c.user);
         if (code == 331) code = cmd("PASS " + c.password);
-        if (code / 100 != 2) { err = "identifiant ou mot de passe refusé (" + last_ + ")"; return false; }
+        if (code / 100 != 2) { err = msgf("identifiant ou mot de passe refusé (%s)", last_); return false; }
         cmd("TYPE I");
         mlsd_ = true;
         return true;
@@ -154,7 +162,7 @@ public:
 
     int cmd(const std::string& line) {
         const std::string l = line + "\r\n";
-        if (!ctl_.send(l.data(), l.size())) { last_ = "connexion perdue"; return 0; }
+        if (!ctl_.send(l.data(), l.size())) { last_ = msgf("connexion perdue"); broken_ = true; return 0; }  // (b) 4/12 : rouverte au prochain appel (FtpStore::c)
         return reply();
     }
 
@@ -163,7 +171,7 @@ public:
         std::string line;
         int code = 0;
         for (;;) {
-            if (!read_line(line)) { last_ = "connexion perdue"; return 0; }
+            if (!read_line(line)) { last_ = msgf("connexion perdue"); broken_ = true; return 0; }
             if (line.size() >= 3 && std::isdigit(static_cast<unsigned char>(line[0]))) {
                 const int c = std::atoi(line.substr(0, 3).c_str());
                 if (!code) code = c;
@@ -183,12 +191,19 @@ public:
                 if (c.fd >= 0) return c;
             }
         }
-        if (cmd("PASV") != 227) { err = "mode passif refusé (" + last_ + ")"; return c; }
+        if (cmd("PASV") != 227) { err = msgf("mode passif refusé (%s)", last_); return c; }
         const auto p = last_.find('(');
         int h1, h2, h3, h4, p1, p2;
         if (p == std::string::npos || std::sscanf(last_.c_str() + p + 1, "%d,%d,%d,%d,%d,%d", &h1, &h2, &h3, &h4, &p1, &p2) != 6) { err = "réponse PASV illisible"; return c; }
         // Certains serveurs annoncent une adresse interne : on garde l'hôte de la connexion de contrôle.
-        c.fd = dial(host_, static_cast<std::uint16_t>(p1 * 256 + p2), err);
+        const int port = p1 * 256 + p2;
+        c.fd = dial(host_, static_cast<std::uint16_t>(port), err);
+        if (c.fd < 0) {
+            // Le contrôle (port 21) passe, pas les données : presque toujours un pare-feu qui ne laisse pas passer les
+            // ports passifs du NAS (en FTPS, il ne peut pas lire ce port dans l'échange chiffré pour l'ouvrir seul).
+            data_err_ = msgf("canal de données FTP bloqué (port %d) : autorisez les ports passifs du NAS dans le pare-feu", port);
+            log("ftp data failed host=%s port=%d tls=%d", host_.c_str(), port, secure_ ? 1 : 0);
+        }
         return c;
     }
     // FTPS : la poignée de main TLS du canal de données se fait après « 150 », en reprenant la session
@@ -221,6 +236,7 @@ public:
 
     bool list(const std::string& dir, std::vector<fs::Entry>& out) {
         out.clear();
+        data_err_.clear();
         std::string text, err;
         // On se place dans le dossier puis on liste sans argument : certains serveurs (Synology)
         // prennent les crochets d'un chemin pour un motif (« [PS5] … » ne se listait pas).
@@ -355,7 +371,8 @@ private:
     }
 
     Conn ctl_;
-    std::string host_, buf_, last_;
+    std::string seen_;
+    std::string host_, buf_, last_, data_err_;
     bool mlsd_ = true, secure_ = false, broken_ = false;
 };
 
@@ -368,9 +385,9 @@ public:
     bool commit(std::string& err) override {
         if (!d_.ok()) { err = "déjà fermé"; return false; }
         d_.close();
-        if (f_.reply() / 100 != 2) { err = "envoi refusé (" + f_.last() + ")"; f_.cmd("DELE " + path_ + ".part"); return false; }
+        if (f_.reply() / 100 != 2) { err = msgf("envoi refusé (%s)", f_.last()); f_.cmd("DELE " + path_ + ".part"); return false; }
         f_.cmd("DELE " + path_);  // RNTO n'écrase pas partout
-        if (f_.cmd("RNFR " + path_ + ".part") != 350 || f_.cmd("RNTO " + path_) / 100 != 2) { err = "renommage refusé (" + f_.last() + ")"; return false; }
+        if (f_.cmd("RNFR " + path_ + ".part") != 350 || f_.cmd("RNTO " + path_) / 100 != 2) { err = msgf("renommage refusé (%s)", f_.last()); return false; }
         return true;
     }
     void abort() override {
@@ -421,10 +438,10 @@ public:
     std::string label() const override { return (f_->secure() ? "FTPS " : "FTP ") + cfg_.host; }
     bool mkdirs(const std::string& dir) override { return c().mkdirs(dir); }
     std::unique_ptr<Writer> create(const std::string& p, std::string& err) override {
-        if (!c().mkdirs(std::string(fs::dirname(p)))) { err = "dossier impossible à créer (" + c().last() + ")"; return nullptr; }
+        if (!c().mkdirs(std::string(fs::dirname(p)))) { err = msgf("dossier impossible à créer (%s)", c().last()); return nullptr; }
         Conn d = c().data(err);
         if (!d.ok()) return nullptr;
-        if (c().cmd("STOR " + p + ".part") / 100 != 1) { d.close(); err = "envoi refusé (" + c().last() + ")"; return nullptr; }
+        if (c().cmd("STOR " + p + ".part") / 100 != 1) { d.close(); err = msgf("envoi refusé (%s)", c().last()); return nullptr; }
         if (!c().secure(d)) { d.close(); c().reply(); err = "chiffrement du transfert impossible"; return nullptr; }
         return std::make_unique<FtpWriter>(*f_, p, d);
     }
@@ -435,7 +452,7 @@ public:
         if (!c().size(p + ".part", sz) || sz == 0) return nullptr;
         Conn d = c().data(err);
         if (!d.ok()) return nullptr;
-        if (c().cmd("APPE " + p + ".part") / 100 != 1) { d.close(); err = "reprise refusée (" + c().last() + ")"; return nullptr; }
+        if (c().cmd("APPE " + p + ".part") / 100 != 1) { d.close(); err = msgf("reprise refusée (%s)", c().last()); return nullptr; }
         if (!c().secure(d)) { d.close(); c().reply(); err = "chiffrement du transfert impossible"; return nullptr; }
         have = sz;
         return std::make_unique<FtpWriter>(*f_, p, d);
@@ -444,7 +461,7 @@ public:
     std::unique_ptr<Reader> open(const std::string& p, std::string& err) override {
         Conn d = c().data(err);
         if (!d.ok()) return nullptr;
-        if (c().cmd("RETR " + p) / 100 != 1) { d.close(); err = "lecture refusée (" + c().last() + ")"; return nullptr; }
+        if (c().cmd("RETR " + p) / 100 != 1) { d.close(); err = msgf("lecture refusée (%s)", c().last()); return nullptr; }
         if (!c().secure(d)) { d.close(); c().reply(); err = "chiffrement du transfert impossible"; return nullptr; }
         return std::make_unique<FtpReader>(*f_, d);
     }
@@ -452,7 +469,7 @@ public:
         Conn d = c().data(err);
         if (!d.ok()) return nullptr;
         if (offset && c().cmd("REST " + std::to_string(offset)) != 350) { d.close(); return Store::open_at(p, offset, err); }
-        if (c().cmd("RETR " + p) / 100 != 1) { d.close(); err = "lecture refusée (" + c().last() + ")"; return nullptr; }
+        if (c().cmd("RETR " + p) / 100 != 1) { d.close(); err = msgf("lecture refusée (%s)", c().last()); return nullptr; }
         if (!c().secure(d)) { d.close(); c().reply(); err = "chiffrement du transfert impossible"; return nullptr; }
         return std::make_unique<FtpReader>(*f_, d);
     }
@@ -480,6 +497,7 @@ public:
         return false;
     }
     bool list(const std::string& dir, std::vector<fs::Entry>& out) override { return c().list(dir, out); }
+    std::string list_error() const override { return f_ ? f_->data_error() : std::string(); }
     bool space(const std::string&, fs::Space&) override { return false; }  // FTP ne le dit pas de façon standard
     bool remove(const std::string& p) override {
         std::vector<fs::Entry> l;
@@ -508,6 +526,16 @@ private:
 };
 
 }  // namespace
+
+bool ftp_trust(FtpConfig& cfg, std::string& err) {
+    FtpConfig probe = cfg;
+    probe.pin.clear();
+    Ftp f;
+    if (!f.open(probe, err)) { log("ftp open failed host=%s error=%s", cfg.host.c_str(), err.c_str()); return false; }
+    cfg.pin = f.seen();
+    if (!cfg.pin.empty()) log("ftp tls certificate accepted host=%s sha256=%s", cfg.host.c_str(), cfg.pin.substr(0, 16).c_str());
+    return true;
+}
 
 std::unique_ptr<Store> ftp(const FtpConfig& cfg, std::string& err) {
     auto f = std::make_unique<Ftp>();

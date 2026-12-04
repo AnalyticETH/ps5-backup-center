@@ -29,9 +29,14 @@ struct Plan {
     std::vector<std::string> parts;  // composants (vide = tout)
     std::string place;               // destination ("" = par défaut)
     int keep = 5;                    // versions gardées par élément (0 = toutes)
+    bool after_game = false;         // B25 (1/12) : aussi la partie d'un jeu, 1 min après sa fermeture
     std::int64_t last_run = 0, next_run = 0;
     std::int64_t retry_at = 0;      // remis à plus tard (une autre PS5 tient le verrou) : réessayé à cette heure ; next_run reste dû
     std::string last_result;
+    // Automatisations (PS5 Center, docs/CONCEPTION-ps5-center-automatisations.md) : kind « maintenance » et une action
+    // (reboot, update_self, update_peers) ; tries : remises de 30 min cette nuit (3 au plus) ; stage 1 : prévenu (redémarrage).
+    std::string kind, action;
+    int tries = 0, stage = 0;
     Json to_json() const;
     static Plan from_json(const Json&);
 };
@@ -47,8 +52,11 @@ public:
     bool get(const std::string& id, Plan& out) const;
     std::string put(Plan p);              // ajoute ou remplace ; renvoie l'id
     bool remove(const std::string& id);
+    bool set_all(const std::vector<Plan>& all);  // coffre : retour à l'état d'avant
     void postpone(const std::string& id, std::int64_t when);  // « une autre PS5 fait ce plan » : réessayé plus tard
     void mark_run(const std::string& id, std::int64_t when, const std::string& result, std::int64_t utc_offset);
+    // Automatisation remise ou prévenue : réessayée à `when`, sans passer au jour suivant.
+    void progress(const std::string& id, int tries, int stage, std::int64_t when, const std::string& result);
     // Plans dus à `now` (activés, prochaine exécution passée).
     std::vector<Plan> due(std::int64_t now) const;
     void refresh_next(std::int64_t now, std::int64_t utc_offset);

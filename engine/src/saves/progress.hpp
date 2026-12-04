@@ -41,14 +41,22 @@ Json to_json(const Parsed& p);
 class Tracker {
 public:
     explicit Tracker(std::string path);
-    void tick(const std::string& running_title, std::int64_t now);  // à appeler régulièrement (≈ 30 s)
+    // `user` : l'utilisateur local au premier plan (hexadécimal, vide si inconnu), noté dans la session.
+    void tick(const std::string& running_title, std::int64_t now, const std::string& user = {});  // ≈ toutes les 30 s
     void save();
     std::int64_t seconds(const std::string& title_id) const;
     Json all() const;
+    // Sessions datées (≥ 1 min), les plus récentes d'abord : [{title, user, start, end, minutes, open?}] ; `title`
+    // vide : tous les jeux. La session en cours y figure avec "open": true. `since` : la plus ancienne gardée.
+    Json sessions(const std::string& title, std::size_t limit) const;
+    std::int64_t sessions_since() const { return first_seen_; }
 private:
-    std::string path_, current_;
-    std::int64_t since_ = 0, last_save_ = 0;
+    struct Session { std::string title, user; std::int64_t start = 0, end = 0; };
+    void close_session();
+    std::string path_, current_, user_;
+    std::int64_t since_ = 0, last_save_ = 0, start_ = 0, seen_ = 0, first_seen_ = 0;
     std::map<std::string, std::int64_t> total_;
+    std::vector<Session> sessions_;  // plus anciennes d'abord, 3000 au plus
     bool dirty_ = false;
 };
 

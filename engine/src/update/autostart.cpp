@@ -8,8 +8,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <mutex>
 
 #include "core/fs.hpp"
+#include "core/ours.hpp"
 #include "core/util.hpp"
 
 namespace pbc::autostart {
@@ -87,16 +89,62 @@ bool same_content(const std::string& a, const std::string& b) {
     std::string x, y;
     return fs::read(a, x, 64u << 20) && fs::read(b, y, 64u << 20) && x == y;
 }
+std::mutex pm_mu;  // sa liste et notre dossier chez lui : une écriture à la fois
+std::string off_file(const std::string& state_dir) { return fs::host(fs::join(state_dir, "pldmgr-autostart-off.txt")); }
+// Backup Center et PS5 Center embarquent chacun le moteur : le plus récent des deux (à égalité, celui d'app_dir).
+std::string engine_version_in(const std::string& dir) {
+    fs::Entry e;
+    std::string text;
+    Json j;
+    if (!fs::stat(fs::host(fs::join(dir, engine_file)), e) || e.dir) return {};
+    if (!fs::read(fs::host(fs::join(dir, "version.json")), text, 1u << 20) || !Json::parse(text, j)) return "0.0.0";
+    const std::string v = j["engine"].as_string().empty() ? j["version"].as_string() : j["engine"].as_string();
+    return v.empty() ? "0.0.0" : v;
+}
+std::string engine_dir(const std::string& app_dir) {
+    std::string best = app_dir, version = engine_version_in(app_dir);
+    for (const char* t : {kBackupCenterTid, kPs5CenterTid}) {
+        const std::string d = std::string("/data/homebrew/") + t, v = engine_version_in(d);
+        if (!v.empty() && (version.empty() || compare_versions(v, version) > 0)) { best = d; version = v; }
+    }
+    return best;
+}
+// Sa fiche (même format que celles de ses autres programmes) : Payload Manager montre le nom et la version. Le nom du fichier ne
+// change jamais : une seule copie, une seule ligne, quelle que soit la version.
+std::string meta_text(const std::string& version, const std::string& installed_at) {
+    const std::string v = version.empty() || version == "0.0.0" ? std::string() : "v" + version;
+    Json j = Json::object();
+    j.set("schema", static_cast<std::int64_t>(2));
+    j.set("kind", "local");
+    j.set("filename", engine_file);
+    j.set("installed_at", installed_at);
+    j.set("id", "pbc-backup-center");
+    j.set("name", "PBC Engine");
+    j.set("version", v);
+    j.set("category", "Tools");
+    j.set("description", "PS5 Backup Center + PS5 Center" + (v.empty() ? v : " · " + v));
+    j.set("author", "");
+    j.set("details_url", "");
+    return j.dump(true) + "\n";
+}
+std::string meta_path() { return fs::host(fs::join(pm_slot_dir, "meta.json")); }
 bool copy_engine(const std::string& app_dir, std::string& error) {
     std::string elf;
-    if (!fs::read(fs::host(fs::join(app_dir, engine_file)), elf, 64u << 20) || elf.size() < 64) { error = "moteur installé introuvable"; return false; }
+    const std::string from = engine_dir(app_dir);
+    if (!fs::read(fs::host(fs::join(from, engine_file)), elf, 64u << 20) || elf.size() < 64) { error = "moteur installé introuvable"; return false; }
     if (!fs::mkdirs(fs::host(pm_slot_dir))) { error = "dossier de Payload Manager inaccessible"; return false; }
     if (!fs::write_atomic(fs::host(fs::join(pm_slot_dir, engine_file)), elf)) { error = "copie du moteur impossible"; return false; }
-    // Sa fiche (même format que celles qu'il écrit) : il l'affiche dans sa liste comme un programme local.
-    const std::string meta = std::string("{\n  \"schema\": 2,\n  \"kind\": \"local\",\n  \"filename\": \"") + engine_file +
-                             "\",\n  \"installed_at\": \"" + iso_time(now_unix()) + "\"\n}\n";
-    if (!fs::write_atomic(fs::host(fs::join(pm_slot_dir, "meta.json")), meta)) { error = "fiche Payload Manager impossible"; return false; }
+    if (!fs::write_atomic(meta_path(), meta_text(engine_version_in(from), iso_time(now_unix())))) { error = "fiche Payload Manager impossible"; return false; }
     return true;
+}
+// La copie est la bonne : la fiche dit-elle la bonne version ? (fiche d'avant, sans version ; version seule changée)
+void refresh_meta(const std::string& app_dir) {
+    std::string text;
+    Json j;
+    const bool ok = fs::read(meta_path(), text, 64 * 1024) && Json::parse(text, j) && j.is_object();
+    const std::string when = ok && !j["installed_at"].as_string().empty() ? j["installed_at"].as_string() : iso_time(now_unix());
+    const std::string want = meta_text(engine_version_in(engine_dir(app_dir)), when);
+    if (text != want && fs::write_atomic(meta_path(), want)) log("autostart pldmgr meta refreshed");
 }
 }  // namespace
 
@@ -144,12 +192,13 @@ Json status(const std::string& app_dir, const std::vector<std::string>& order) {
     pm.set("autoload_enabled", pm_autoload_on());
     const bool ours = entry_present();
     pm.set("enabled", ours);
-    pm.set("copy_current", ours && same_content(fs::host(fs::join(app_dir, engine_file)), fs::host(fs::join(pm_slot_dir, engine_file))));
+    pm.set("copy_current", ours && same_content(fs::host(fs::join(engine_dir(app_dir), engine_file)), fs::host(fs::join(pm_slot_dir, engine_file))));
     j.set("pldmgr", pm);
     return j;
 }
 
 bool set_pldmgr(bool on, const std::string& app_dir, const std::string& state_dir, std::string& error) {
+    std::lock_guard<std::mutex> l(pm_mu);
     if (!fs::is_dir(fs::host(pm_dir))) { error = "Payload Manager n'est pas installé sur cette console"; return false; }
     std::string text;
     const bool had = fs::read(fs::host(pm_autoload), text, 64 * 1024);
@@ -172,14 +221,32 @@ bool set_pldmgr(bool on, const std::string& app_dir, const std::string& state_di
     }
     if ((on || present) && !fs::write_atomic(fs::host(pm_autoload), out)) { error = "liste de Payload Manager non modifiable"; return false; }
     if (!on) fs::remove_tree(fs::host(pm_slot_dir));  // seulement notre dossier
+    // Le choix du joueur, gardé : retiré chez nous, jamais remis tout seul.
+    if (on) ::unlink(off_file(state_dir).c_str());
+    else fs::write_atomic(off_file(state_dir), "off\n");
     log("autostart pldmgr %s", on ? "added" : "removed");
     return true;
 }
 
+bool ensure_pldmgr(const std::string& app_dir, const std::string& state_dir) {
+    if (!fs::is_dir(fs::host(pm_dir)) || fs::exists(off_file(state_dir))) return false;
+    if (entry_present()) {  // inscrit : sa copie doit être là et suivre (taille seulement ici ; contenu complet au démarrage du moteur)
+        fs::Entry here, there;
+        if (fs::stat(fs::host(fs::join(engine_dir(app_dir), engine_file)), here) &&
+            (!fs::stat(fs::host(fs::join(pm_slot_dir, engine_file)), there) || there.size != here.size)) refresh_pldmgr_copy(app_dir);
+        return false;
+    }
+    std::string err;
+    if (set_pldmgr(true, app_dir, state_dir, err)) return true;
+    log("autostart pldmgr : %s", err.c_str());
+    return false;
+}
+
 void refresh_pldmgr_copy(const std::string& app_dir) {
     if (!entry_present()) return;
-    const std::string src = fs::host(fs::join(app_dir, engine_file)), dst = fs::host(fs::join(pm_slot_dir, engine_file));
-    if (same_content(src, dst)) return;
+    std::lock_guard<std::mutex> l(pm_mu);
+    const std::string src = fs::host(fs::join(engine_dir(app_dir), engine_file)), dst = fs::host(fs::join(pm_slot_dir, engine_file));
+    if (same_content(src, dst)) { refresh_meta(app_dir); return; }
     std::string err;
     if (copy_engine(app_dir, err)) log("autostart pldmgr copy refreshed");
     else log("autostart pldmgr copy: %s", err.c_str());

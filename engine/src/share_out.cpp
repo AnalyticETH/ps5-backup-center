@@ -230,6 +230,37 @@ Json Engine::share_create(const Json& b, std::string& error) {
         j.set("job", job);
         return j;
     }
+    if (b["kind"].as_string() == "gallery") {  // 29/11 (PS5 Center › Galerie › Partager) : un lien sur la capture elle-même, en lecture seule
+        const std::string id = b["id"].as_string();
+        std::string host;
+        std::uint64_t size = 0;
+        std::string type;
+        if (!gallery_file(id, host, size, type)) { error = "capture introuvable (ou galerie coupée)"; return Json(); }
+        const int hours = std::clamp(static_cast<int>(b["hours"].as_int(24)), 1, 24 * 7);
+        Json s = Json::object();
+        s.set("token", random_id(12));
+        s.set("gallery", id);  // servie depuis la galerie de la console, jamais modifiée
+        s.set("title", b["title"].as_string().empty() ? std::string(fs::basename(id)) : b["title"].as_string());
+        s.set("file", safe_name(std::string(fs::basename(id))));
+        s.set("created", now_unix());
+        s.set("expires", now_unix() + static_cast<std::int64_t>(hours) * 3600);
+        s.set("downloads", 0);
+        {
+            std::lock_guard<std::mutex> l(g_out_mu);
+            Json all = shares_out_load();
+            all.push(s);
+            if (!fs::write_atomic(shares_out_path(), all.dump(true))) { error = "impossible d'enregistrer le lien"; return Json(); }
+        }
+        const std::string ip = link::local_ipv4();
+        if (ip.empty()) { error = "la console n'a pas d'adresse sur le réseau"; share_stop(s["token"].as_string()); return Json(); }
+        const std::string url = share_url(ip, http_port_, s["token"].as_string(), s["file"].as_string());
+        s.set("url", url);
+        s.set("qr", qr_code(url));
+        s.set("kind", "local");
+        add_public(s, share_public_host(), http_port_, s["token"].as_string(), s["file"].as_string());
+        log("partage : lien sur la capture %s (%d h)", id.c_str(), hours);
+        return s;
+    }
     const std::string place = b["place"].as_string(), bundle = b["bundle"].as_string(), kind0 = b["kind"].as_string();
     const std::string kind = kind0.empty() ? std::string("local") : kind0;
     std::string path;
@@ -516,7 +547,14 @@ bool Engine::share_zip(const std::string& token, ShareZip& z, std::string& error
     }
     if (!s.is_object()) { error = "lien expiré ou arrêté"; return false; }
     std::string path;
-    std::shared_ptr<store::Store> st(version_store(s["place"].as_string(), s["bundle"].as_string(), path, error).release());
+    std::shared_ptr<store::Store> st;
+    if (!s["gallery"].as_string().empty()) {  // 29/11 : une capture de la galerie, lue en place (la galerie coupée : plus de lien)
+        std::string host, type;
+        std::uint64_t size = 0;
+        if (!gallery_file(s["gallery"].as_string(), host, size, type)) { error = "capture introuvable"; return false; }
+        path = gallery_path(s["gallery"].as_string());  // 30/11 : la galerie ou une de nos copies
+        st.reset(store::local().release());
+    } else st.reset(version_store(s["place"].as_string(), s["bundle"].as_string(), path, error).release());
     if (!st) return false;
     const std::string root = s["file"].as_string();
     struct F { std::string src, name; std::uint64_t size; };
@@ -530,7 +568,7 @@ bool Engine::share_zip(const std::string& token, ShareZip& z, std::string& error
             auto [dir, rel] = todo.back();
             todo.pop_back();
             std::vector<fs::Entry> es;
-            if (!st->list(dir, es)) { error = "lecture impossible : " + dir; return false; }
+            if (!st->list(dir, es)) { error = msgf("lecture impossible : %s", dir); return false; }
             for (const auto& e : es) {
                 if (e.name == "." || e.name == "..") continue;
                 if (e.dir) todo.push_back({fs::join(dir, e.name), rel + "/" + e.name});

@@ -1,4 +1,5 @@
 #include "core/tls.hpp"
+#include "core/util.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -124,7 +125,7 @@ Session* open(int fd, const std::string& host, std::string& error, const Options
         br_ssl_engine_set_session_parameters(&s->cc.eng, &p);
     }
     if (!br_ssl_client_reset(&s->cc, opt.verify ? host.c_str() : nullptr, opt.resume ? 1 : 0)) {
-        error = "TLS : démarrage impossible (" + std::to_string(br_ssl_engine_last_error(&s->cc.eng)) + ")";
+        error = msgf("TLS : démarrage impossible (%d)", br_ssl_engine_last_error(&s->cc.eng));
         delete s;
         return nullptr;
     }
@@ -133,7 +134,7 @@ Session* open(int fd, const std::string& host, std::string& error, const Options
     const unsigned st = br_ssl_engine_current_state(&s->cc.eng);
     if (st == BR_SSL_CLOSED) {
         const int err = br_ssl_engine_last_error(&s->cc.eng);
-        error = "TLS : connexion refusée avec " + host + " (erreur " + std::to_string(err) + (err >= 32 && err < 64 ? ", certificat" : "") + ")";
+        error = (err >= 32 && err < 64 ? msgf("TLS : connexion refusée avec %s (erreur %d, certificat)", host, err) : msgf("TLS : connexion refusée avec %s (erreur %d)", host, err));
         delete s;
         return nullptr;
     }

@@ -64,7 +64,8 @@ Json compare_versions(const Json& versions);
 // Renvoie le tableau des comptes rendus d'image ; erreur (et tableau vide) si une image ne peut être lue.
 // Version du lecteur d'avancée (catalogue + lecteur générique). Une analyse notée avec une version plus ancienne
 // est relue à la prochaine comparaison ; le résumé des backups compte ce jeu comme « pas encore comparé ».
-constexpr int kReaderVersion = 3;
+constexpr int kReaderVersion = 4;      // écrit dans chaque lecture
+constexpr int kReaderMin = 3;          // en dessous : relu. Jeux du catalogue : relus aussi en dessous de kReaderVersion
 bool reader_outdated(const Json& images_or_version);
 
 Json inspect_images(const std::vector<std::string>& image_paths, std::string& error,

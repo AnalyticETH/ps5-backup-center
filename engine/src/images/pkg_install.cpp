@@ -2,6 +2,7 @@
 // (src/engine/platform_ps5.cpp, GPL-3.0-or-later), ps5-web-file-manager et shsrv : tailles vérifiées (0x38, 0x2700), le
 // système écrit toute la structure PlayGo. Les fonctions sont cherchées à l'exécution dans libSceAppInstUtil.sprx.
 #include "images/pkg_install.hpp"
+#include "core/util.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -97,7 +98,7 @@ bool available(std::string& note) {
 
 bool install(const std::string& path, const std::string& content_id, const std::string& title, std::string& error) {
     std::string note;
-    if (!available(note)) { error = "installeur de la console introuvable : " + note; return false; }
+    if (!available(note)) { error = msgf("installeur de la console introuvable : %s", note); return false; }
     char code[16];
     if (const int rc = init_once(); rc != 0) {
         std::snprintf(code, sizeof code, "0x%08x", static_cast<unsigned>(rc));

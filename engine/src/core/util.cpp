@@ -62,6 +62,11 @@ void set_log_file(const std::string& host_path) {
     if (!g_log_path.empty()) log_open_locked();
 }
 
+std::string log_file_path() {
+    std::lock_guard<std::mutex> l(g_log_mu);
+    return g_log_path;
+}
+
 void log_line(const char* line) {
 #if defined(PBCK_PS5)
     sceKernelDebugOutText(0, line);

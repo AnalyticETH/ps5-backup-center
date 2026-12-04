@@ -4,8 +4,12 @@
 #include <unistd.h>
 #include <cstdio>
 
+#include "core/fs.hpp"
+
 #if defined(PBCK_PS5)
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <cstdint>
@@ -37,6 +41,41 @@ int spawn_elf(const std::string& elf, const char* procname, std::string& error) 
     error = "relance du moteur indisponible ici";
     return -1;
 #endif
+}
+
+int spawn_elf_file(const std::string& host_path, const char* procname, std::string& error) {
+#if defined(PBCK_PS5)
+    const int fd = ::open(host_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        struct ::stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size >= 64) {
+            void* m = ::mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                ::close(fd);
+                const auto* p = static_cast<const std::uint8_t*>(m);
+                const std::size_t n = static_cast<std::size_t>(st.st_size);
+                int pid = -1;
+                if (elfldr_sanity_check(p, n) != 0) error = "moteur installé illisible (ELF invalide)";
+                else {
+                    const int out = ::open("/dev/null", O_WRONLY);
+                    char name[64];
+                    std::snprintf(name, sizeof name, "%s", procname);
+                    char* argv[] = {name, nullptr};
+                    pid = elfldr_spawn(out, argv, p, n);
+                    if (out >= 0) ::close(out);
+                    if (pid < 0) error = "lancement du nouveau moteur impossible";
+                    else log("self-launch %s pid=%d bytes=%zu (projeté)", procname, static_cast<int>(pid), n);
+                }
+                ::munmap(m, n);
+                return pid < 0 ? -1 : pid;
+            }
+        }
+        ::close(fd);
+    }
+#endif
+    std::string elf;  // projection impossible : comme avant
+    if (!fs::read(host_path, elf, 64u << 20) || elf.size() < 64) { error = "moteur installé introuvable"; return -1; }
+    return spawn_elf(elf, procname, error);
 }
 
 namespace {

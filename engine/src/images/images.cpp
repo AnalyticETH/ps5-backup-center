@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -550,7 +551,7 @@ bool verify_image_against(const std::string& image_host, const std::string& ffpf
         unsigned char want[PFS_VHASH_HASH_SIZE], got[PFS_VHASH_HASH_SIZE];
         if (!pread_all(fd, buf.data(), static_cast<std::size_t>(useful), i * block_size) || pfs_vhash_reader_read_hash(&vr, i, want, e, sizeof e) != 0) { err = "lecture de vérification impossible"; ok = false; break; }
         pfs_sha256(buf.data(), static_cast<std::size_t>(useful), got);
-        if (std::memcmp(want, got, sizeof want) != 0) { err = "l'image produite diffère de l'original (bloc " + std::to_string(i) + ")"; ok = false; break; }
+        if (std::memcmp(want, got, sizeof want) != 0) { err = msgf("l'image produite diffère de l'original (bloc %d)", i); ok = false; break; }
         if (i % 64 == 0) pbc_gc_job_set_progress(i * block_size, img.nested_size);
     }
     ::close(fd);
@@ -723,7 +724,7 @@ private:
 bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t& copied, std::uint64_t total, std::atomic<bool>& interrupt,
                       std::string& hex, std::string& err, std::vector<unsigned char>& buf, Checkpoints* ck = nullptr, const std::string& key = {}) {
     const int in = ::open(s.c_str(), O_RDONLY);
-    if (in < 0) { err = "lecture impossible : " + C(s); return false; }
+    if (in < 0) { err = msgf("lecture impossible : %s", C(s)); return false; }
     // Reprise au milieu du fichier : l'empreinte reprend son état, la copie repart à l'octet noté.
     Sha256 h;
     std::uint64_t at = 0;
@@ -734,7 +735,7 @@ bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t&
         else { at = 0; h = Sha256(); }
     }
     const int out = ::open(d.c_str(), at ? O_WRONLY : (O_WRONLY | O_CREAT | O_TRUNC), 0666);
-    if (out < 0) { ::close(in); err = "écriture impossible : " + C(d); return false; }
+    if (out < 0) { ::close(in); err = msgf("écriture impossible : %s", C(d)); return false; }
     {   // mêmes droits que la source (un eboot.bin 0777 reste exécutable)
         struct ::stat sm {};
         if (::fstat(in, &sm) == 0) ::fchmod(out, sm.st_mode & 07777);
@@ -749,7 +750,7 @@ bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t&
         if (cancelled(interrupt)) { err = "annulé"; ok = false; break; }
         const ssize_t r = ::read(in, buf.data(), buf.size());
         if (r == 0) break;
-        if (r < 0) { if (errno == EINTR) continue; err = "lecture impossible : " + C(s); ok = false; break; }
+        if (r < 0) { if (errno == EINTR) continue; err = msgf("lecture impossible : %s", C(s)); ok = false; break; }
         h.add(buf.data(), static_cast<std::size_t>(r));
         yield_to_ui();
         const unsigned char* p = buf.data();
@@ -757,7 +758,7 @@ bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t&
         while (left) {
             const ssize_t w = ::write(out, p, left);
             if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { err = "écriture impossible : " + C(d); ok = false; break; }
+            if (w <= 0) { err = msgf("écriture impossible : %s", C(d)); ok = false; break; }
             p += w; left -= static_cast<std::size_t>(w);
         }
         if (!ok) break;
@@ -767,7 +768,7 @@ bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t&
         pbc_gc_job_set_progress(copied, total);
         if (ck && since >= kCheckpointEvery && ::fsync(out) == 0) { ck->set(key, at, h.state()); since = 0; }  // écrit sur le disque, puis noté
     }
-    if (ok && ::fsync(out) != 0) { err = "écriture impossible : " + C(d); ok = false; }
+    if (ok && ::fsync(out) != 0) { err = msgf("écriture impossible : %s", C(d)); ok = false; }
     if (!ok && ck && at && ::fsync(out) == 0) ck->set(key, at, h.state());  // arrêt : on garde le point atteint
     ::close(in);
     ::close(out);
@@ -779,9 +780,9 @@ bool copy_file_hashed(const std::string& s, const std::string& d, std::uint64_t&
 bool copy_tree_resumable(const std::string& src, const std::string& dst, const std::string& rel, HashLog& log, std::uint64_t& copied,
                          std::uint64_t total, std::atomic<bool>& interrupt, std::string& err, std::vector<unsigned char>& buf, Checkpoints* ck = nullptr, int depth = 0) {
     if (depth > 32) { err = "arborescence trop profonde"; return false; }
-    if (::mkdir(dst.c_str(), 0777) != 0 && errno != EEXIST) { err = "création impossible : " + C(dst); return false; }
+    if (::mkdir(dst.c_str(), 0777) != 0 && errno != EEXIST) { err = msgf("création impossible : %s", C(dst)); return false; }
     std::vector<fs::Entry> entries;
-    if (!fs::list(src, entries)) { err = "lecture impossible : " + C(src); return false; }
+    if (!fs::list(src, entries)) { err = msgf("lecture impossible : %s", C(src)); return false; }
     for (const auto& e : entries) {
         if (cancelled(interrupt)) { err = "annulé"; return false; }
         const std::string s = fs::join(src, e.name), d = fs::join(dst, e.name), r = rel.empty() ? e.name : rel + "/" + e.name;
@@ -810,10 +811,10 @@ bool verify_copy(const std::string& src, const std::string& dst, HashLog& log, H
     std::function<bool(const std::string&, const std::string&, const std::string&, int)> walk = [&](const std::string& a, const std::string& b, const std::string& rel, int depth) {
         if (depth > 32) { err = "arborescence trop profonde"; return false; }
         struct ::stat sa {}, sb {};
-        if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0) { err = "fichier manquant : " + C(b); return false; }
-        if (S_ISDIR(sa.st_mode) != S_ISDIR(sb.st_mode)) { err = "nature différente : " + C(b); return false; }
+        if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0) { err = msgf("fichier manquant : %s", C(b)); return false; }
+        if (S_ISDIR(sa.st_mode) != S_ISDIR(sb.st_mode)) { err = msgf("nature différente : %s", C(b)); return false; }
         if (!S_ISDIR(sa.st_mode)) {
-            if (sa.st_size != sb.st_size) { err = "taille différente : " + C(b); return false; }
+            if (sa.st_size != sb.st_size) { err = msgf("taille différente : %s", C(b)); return false; }
             const std::uint64_t n = static_cast<std::uint64_t>(sa.st_size);
             if (done_log.find(rel)) already += n;
             list.push_back({rel, a, b, n});
@@ -821,7 +822,7 @@ bool verify_copy(const std::string& src, const std::string& dst, HashLog& log, H
             return true;
         }
         std::vector<fs::Entry> ea, eb;
-        if (!fs::list(a, ea) || !fs::list(b, eb) || ea.size() != eb.size()) { err = "contenu de dossier différent : " + C(b); return false; }
+        if (!fs::list(a, ea) || !fs::list(b, eb) || ea.size() != eb.size()) { err = msgf("contenu de dossier différent : %s", C(b)); return false; }
         for (const auto& e : ea)
             if (!walk(fs::join(a, e.name), fs::join(b, e.name), rel.empty() ? e.name : rel + "/" + e.name, depth + 1)) return false;
         return true;
@@ -893,18 +894,18 @@ bool verify_copy(const std::string& src, const std::string& dst, HashLog& log, H
 
 bool copy_tree(const std::string& src, const std::string& dst, std::uint64_t& copied, std::uint64_t total, std::atomic<bool>& interrupt, std::string& err, int depth = 0) {
     if (depth > 32) { err = "arborescence trop profonde"; return false; }
-    if (::mkdir(dst.c_str(), 0777) != 0 && errno != EEXIST) { err = "création impossible : " + C(dst); return false; }
+    if (::mkdir(dst.c_str(), 0777) != 0 && errno != EEXIST) { err = msgf("création impossible : %s", C(dst)); return false; }
     std::vector<fs::Entry> entries;
-    if (!fs::list(src, entries)) { err = "lecture impossible : " + C(src); return false; }
+    if (!fs::list(src, entries)) { err = msgf("lecture impossible : %s", C(src)); return false; }
     std::vector<unsigned char> buf(4u << 20);
     for (const auto& e : entries) {
         if (cancelled(interrupt)) { err = "annulé"; return false; }
         const std::string s = fs::join(src, e.name), d = fs::join(dst, e.name);
         if (e.dir) { if (!copy_tree(s, d, copied, total, interrupt, err, depth + 1)) return false; continue; }
         const int in = ::open(s.c_str(), O_RDONLY);
-        if (in < 0) { err = "lecture impossible : " + C(s); return false; }
+        if (in < 0) { err = msgf("lecture impossible : %s", C(s)); return false; }
         const int out = ::open(d.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (out < 0) { ::close(in); err = "écriture impossible : " + C(d); return false; }
+        if (out < 0) { ::close(in); err = msgf("écriture impossible : %s", C(d)); return false; }
         {   // mêmes droits que la source (un eboot.bin 0777 reste exécutable)
             struct ::stat sm {};
             if (::fstat(in, &sm) == 0) ::fchmod(out, sm.st_mode & 07777);
@@ -914,20 +915,20 @@ bool copy_tree(const std::string& src, const std::string& dst, std::uint64_t& co
             if (cancelled(interrupt)) { err = "annulé"; ok = false; break; }
             const ssize_t r = ::read(in, buf.data(), buf.size());
             if (r == 0) break;
-            if (r < 0) { if (errno == EINTR) continue; err = "lecture impossible : " + C(s); ok = false; break; }
+            if (r < 0) { if (errno == EINTR) continue; err = msgf("lecture impossible : %s", C(s)); ok = false; break; }
             const unsigned char* p = buf.data();
             std::size_t left = static_cast<std::size_t>(r);
             while (left) {
                 const ssize_t w = ::write(out, p, left);
                 if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) { err = "écriture impossible : " + C(d); ok = false; break; }
+                if (w <= 0) { err = msgf("écriture impossible : %s", C(d)); ok = false; break; }
                 p += w; left -= static_cast<std::size_t>(w);
             }
             if (!ok) break;
             copied += static_cast<std::uint64_t>(r);
             pbc_gc_job_set_progress(copied, total);
         }
-        if (ok && ::fsync(out) != 0) { err = "écriture impossible : " + C(d); ok = false; }
+        if (ok && ::fsync(out) != 0) { err = msgf("écriture impossible : %s", C(d)); ok = false; }
         ::close(in);
         ::close(out);
         if (!ok) return false;
@@ -1078,7 +1079,6 @@ Kind kind_of(const std::string& p) {
 }
 
 void set_state_dir(const std::string& d) { g_state_dir = d; }
-void set_running_title_probe(std::function<std::string()> p) { g_running_probe = std::move(p); }
 
 bool foreground_app(int& app_id, std::string& title_id) {
     app_id = -1;
@@ -1091,6 +1091,7 @@ bool foreground_app(int& app_id, std::string& title_id) {
     title_id = tid;
     return true;
 #else
+    if (g_running_probe) { title_id = g_running_probe(); return !title_id.empty(); }  // Mac (essais) : la même sonde que running_title
     return false;
 #endif
 }
@@ -1115,6 +1116,52 @@ std::string running_title() {
 #else
     return {};
 #endif
+}
+
+namespace {
+// Une seule question à la fois : si la console ne répond pas, un seul fil reste bloqué, jamais un par demande.
+struct Probe {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool asking = false, warned = false;
+    std::chrono::steady_clock::time_point since{};
+    std::string answer;
+    std::uint64_t done = 0;
+    std::chrono::steady_clock::time_point at{};  // dernière réponse : reprise pendant 0,5 s (une question par liste, pas par ligne)
+};
+Probe& probe() { static Probe* p = new Probe; return *p; }  // jamais détruit : un fil bloqué peut encore y écrire
+}  // namespace
+
+void set_running_title_probe(std::function<std::string()> f) {
+    std::lock_guard<std::mutex> l(probe().mu);
+    g_running_probe = std::move(f);
+    probe().at = {};
+}
+
+std::string running_title_soon() {
+    Probe& p = probe();
+    std::unique_lock<std::mutex> l(p.mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (p.asking && now - p.since > std::chrono::seconds(2)) return "?";  // déjà bloquée : réponse immédiate
+    if (!p.asking && p.done && now - p.at < std::chrono::milliseconds(500)) return p.answer;
+    if (!p.asking) {
+        p.asking = true;
+        p.since = now;
+        std::thread([&p] {
+            std::string t = running_title();
+            std::lock_guard<std::mutex> g(p.mu);
+            p.answer = std::move(t);
+            p.asking = false;
+            if (p.warned) { p.warned = false; log("console : l'application ouverte est de nouveau connue"); }
+            ++p.done;
+            p.at = std::chrono::steady_clock::now();
+            p.cv.notify_all();
+        }).detach();
+    }
+    const std::uint64_t seen = p.done;
+    if (p.cv.wait_for(l, std::chrono::seconds(2), [&] { return p.done != seen; })) return p.answer;
+    if (!p.warned) { p.warned = true; log("console : l'application ouverte ne répond pas depuis 2 s (service système bloqué ?)"); }
+    return "?";
 }
 
 namespace {
@@ -1224,76 +1271,132 @@ Json Info::to_json() const {
     return j;
 }
 
+namespace {
+// Identités lues dans les fichiers (3.2.62) : chemin → (sorte, taille:date, résultat). Borné : vidé au-delà de 2000.
+struct Ident {
+    std::string stamp;
+    Kind kind = Kind::unknown;
+    bool ok = false;
+    std::string error;
+    Info info;
+};
+std::mutex g_ident_mu;
+std::map<std::string, Ident>& idents() { static auto* m = new std::map<std::string, Ident>; return *m; }
+bool ident_get(const std::string& p, Kind kind, const std::string& stamp, Ident& out) {
+    std::lock_guard<std::mutex> l(g_ident_mu);
+    const auto it = idents().find(p);
+    if (it == idents().end() || it->second.stamp != stamp || it->second.kind != kind) return false;
+    out = it->second;
+    return true;
+}
+void ident_put(const std::string& p, Kind kind, const std::string& stamp, bool ok, const std::string& error, const Info& info) {
+    std::lock_guard<std::mutex> l(g_ident_mu);
+    if (idents().size() > 2000) idents().clear();
+    Ident& d = idents()[p];
+    d.stamp = stamp;
+    d.kind = kind;
+    d.ok = ok;
+    d.error = error;
+    d.info = info;
+}
+}  // namespace
+
 bool inspect(const std::string& p, Info& out, std::string& error, bool measure) {
     out = Info{};
     out.path = p;
     if (!safe_console_path(p)) { error = "chemin invalide"; return false; }
     out.kind = kind_of(p);
     fs::Entry e;
-    if (!fs::stat(H(p), e)) { error = "introuvable : " + p; return false; }
-    char err[256] = {0};
-    switch (out.kind) {
-        case Kind::folder: {
-            int cat = 0;
-            if (!scan::read_param(fs::join(p, "sce_sys/param.json"), out.title_id, out.title, cat)) { error = "dossier sans sce_sys/param.json"; return false; }
-            out.apr_indexed = fs::exists(H(fs::join(p, "ampr_emu.index")));
-            if (measure) out.size = out.data_size = tree_bytes(H(p));
-            break;
-        }
-        case Kind::ffpfsc: {
-            pfs_decompress_info_t d{};
-            out.size = e.size;
-            if (pfs_decompress_detect_nested(H(p).c_str(), &d, err, sizeof err) != 0) { error = std::string("conteneur .ffpfsc illisible : ") + err; return false; }
-            out.inner = d.nested_type == PFS_NESTED_EXFAT ? "exfat" : "pfs";
-            out.inner_name = d.nested_name;
-            out.data_size = d.nested_size;
-            out.has_hashes = fs::exists(H(p + ".vhash"));
-            out.title_id = title_in_name(std::string(fs::basename(p)));
-            if (out.title_id.empty()) out.title_id = title_in_name(out.inner_name);
-            break;
-        }
-        case Kind::exfat:
-        case Kind::ffpfs: {
-            pfs_app_info_t a{};
-            out.size = out.data_size = e.size;
-            if (pfs_image_probe(H(p).c_str(), &a, err, sizeof err) != 0) { error = std::string("image invalide : ") + err; return false; }
-            out.title_id = a.title_id;
-            break;
-        }
-        case Kind::fpkg:  // paquet .pkg : identifiant dans l'en-tête ; vérifié par la bibliothèque des paquets
-            out.size = out.data_size = e.size;
-            {   // identité lue par la bibliothèque des paquets (le conteneur est plus loin dans le fichier) ; sinon l'en-tête
-                char inf[1024] = {0};
-                Json id;
-                if (pbc_fpkg_info(H(p).c_str(), inf, sizeof inf) == 0 && Json::parse(inf, id)) {
-                    out.content_id = id["content_id"].as_string();
-                    out.title = id["title"].as_string();
-                }
-                if (out.content_id.empty()) out.content_id = fpkg_content_id(p);
+    if (!fs::stat(H(p), e)) { error = msgf("introuvable : %s", p); return false; }
+    // 3.2.62 (PS5-02 : la liste prenait 20 s) : ce qu'on lit dans le fichier (en-tête du .pkg, image, param.json) est gardé
+    // tant que le fichier ne change pas (taille et date) ; seuls l'inscription, le montage et le jeu ouvert sont relus.
+    const bool folder_like = out.kind == Kind::folder || out.kind == Kind::native;
+    std::string stamp;
+    if (!folder_like) stamp = std::to_string(e.size) + ":" + std::to_string(e.mtime);
+    else if (!measure) { fs::Entry pe; if (fs::stat(H(fs::join(p, "sce_sys/param.json")), pe)) stamp = "p" + std::to_string(pe.size) + ":" + std::to_string(pe.mtime); }
+    auto identify = [&]() -> bool {
+        char err[256] = {0};
+        switch (out.kind) {
+            case Kind::folder: {
+                int cat = 0;
+                if (!scan::read_param(fs::join(p, "sce_sys/param.json"), out.title_id, out.title, cat)) { error = "dossier sans sce_sys/param.json"; return false; }
+                out.apr_indexed = fs::exists(H(fs::join(p, "ampr_emu.index")));
+                if (measure) out.size = out.data_size = tree_bytes(H(p));
+                break;
             }
-            out.title_id = out.content_id.size() == 36 ? out.content_id.substr(7, 9) : title_in_name(std::string(fs::basename(p)));
-            break;
-        case Kind::ffpkg:  // paquet monté par ShadowMountPlus : format non décodé par le moteur
-            out.size = out.data_size = e.size;
-            out.title_id = title_in_name(std::string(fs::basename(p)));
-            break;
-        case Kind::native: {
-            int cat = 0;
-            if (!scan::read_param(fs::join(p, "sce_sys/param.json"), out.title_id, out.title, cat)) out.title_id = title_in_name(std::string(fs::basename(p)));
-            if (measure) out.size = out.data_size = tree_bytes(H(p));
-            break;
+            case Kind::ffpfsc: {
+                pfs_decompress_info_t d{};
+                out.size = e.size;
+                if (pfs_decompress_detect_nested(H(p).c_str(), &d, err, sizeof err) != 0) { error = std::string("conteneur .ffpfsc illisible : ") + err; return false; }
+                out.inner = d.nested_type == PFS_NESTED_EXFAT ? "exfat" : "pfs";
+                out.inner_name = d.nested_name;
+                out.data_size = d.nested_size;
+                out.has_hashes = fs::exists(H(p + ".vhash"));
+                out.title_id = title_in_name(std::string(fs::basename(p)));
+                if (out.title_id.empty()) out.title_id = title_in_name(out.inner_name);
+                break;
+            }
+            case Kind::exfat:
+            case Kind::ffpfs: {
+                pfs_app_info_t a{};
+                out.size = out.data_size = e.size;
+                if (pfs_image_probe(H(p).c_str(), &a, err, sizeof err) != 0) { error = std::string("image invalide : ") + err; return false; }
+                out.title_id = a.title_id;
+                break;
+            }
+            case Kind::fpkg:  // paquet .pkg : identifiant dans l'en-tête ; vérifié par la bibliothèque des paquets
+                out.size = out.data_size = e.size;
+                {   // identité lue par la bibliothèque des paquets (le conteneur est plus loin dans le fichier) ; sinon l'en-tête
+                    char inf[1024] = {0};
+                    Json id;
+                    if (pbc_fpkg_info(H(p).c_str(), inf, sizeof inf) == 0 && Json::parse(inf, id)) {
+                        out.content_id = id["content_id"].as_string();
+                        out.title = id["title"].as_string();
+                    }
+                    if (out.content_id.empty()) out.content_id = fpkg_content_id(p);
+                }
+                out.title_id = out.content_id.size() == 36 ? out.content_id.substr(7, 9) : title_in_name(std::string(fs::basename(p)));
+                break;
+            case Kind::ffpkg:  // paquet monté par ShadowMountPlus : format non décodé par le moteur
+                out.size = out.data_size = e.size;
+                out.title_id = title_in_name(std::string(fs::basename(p)));
+                break;
+            case Kind::native: {
+                int cat = 0;
+                if (!scan::read_param(fs::join(p, "sce_sys/param.json"), out.title_id, out.title, cat)) out.title_id = title_in_name(std::string(fs::basename(p)));
+                if (measure) out.size = out.data_size = tree_bytes(H(p));
+                break;
+            }
+            default: error = "ni dossier de jeu, ni image .exfat / .ffpfs / .ffpfsc / .ffpkg, ni paquet .pkg, ni jeu installé"; return false;
         }
-        default: error = "ni dossier de jeu, ni image .exfat / .ffpfs / .ffpfsc / .ffpkg, ni paquet .pkg, ni jeu installé"; return false;
-    }
-    if (out.title.empty() && !out.title_id.empty()) {
-        std::string tid, name;
-        int cat = 0;
-        if (scan::read_param(fs::join("/user/app/" + out.title_id, "sce_sys/param.json"), tid, name, cat)) out.title = name;
+        if (out.title.empty() && !out.title_id.empty()) {
+            std::string tid, name;
+            int cat = 0;
+            if (scan::read_param(fs::join("/user/app/" + out.title_id, "sce_sys/param.json"), tid, name, cat)) out.title = name;
+        }
+        return true;
+    };
+    Ident known;
+    if (!stamp.empty() && ident_get(p, out.kind, stamp, known)) {
+        if (!known.ok) { error = known.error; return false; }
+        out.title_id = known.info.title_id;
+        out.title = known.info.title;
+        out.content_id = known.info.content_id;
+        out.inner = known.info.inner;
+        out.inner_name = known.info.inner_name;
+        out.size = known.info.size;
+        out.data_size = known.info.data_size;
+        if (out.kind == Kind::folder) out.apr_indexed = fs::exists(H(fs::join(p, "ampr_emu.index")));
+        if (out.kind == Kind::ffpfsc) out.has_hashes = fs::exists(H(p + ".vhash"));
+    } else {
+        const bool ok = identify();
+        if (!stamp.empty()) ident_put(p, out.kind, stamp, ok, error, out);
+        if (!ok) return false;
     }
     out.registered = registered_at(p, out.kind, out.title_id);
     out.mounted = live_mount(p, out.kind, out.title_id, out.mount_path);
-    const std::string run = running_title();
-    out.running = !out.title_id.empty() && run == out.title_id;
+    const std::string run = running_title_soon();
+    out.running = !out.title_id.empty() && (run == out.title_id || run == "?");  // inconnu : prudence
     out.validation = known_validation(p);
     return true;
 }
@@ -1301,7 +1404,7 @@ bool inspect(const std::string& p, Info& out, std::string& error, bool measure) 
 std::vector<Info> discover(bool measure_folders) {
     std::vector<std::string> roots = {"/data/homebrew", "/data/etaHEN/games"};
     for (const char* base : {"/mnt/ext0", "/mnt/ext1", "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3", "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7"})
-        for (const char* sub : {"", "/homebrew", "/etaHEN/games"}) roots.push_back(std::string(base) + sub);
+        for (const char* sub : {"", "/homebrew", "/etaHEN/games", "/PS5-PKG"}) roots.push_back(std::string(base) + sub);
     std::vector<std::string> paths;
     auto add = [&](const std::string& p) { if (std::find(paths.begin(), paths.end(), p) == paths.end()) paths.push_back(p); };
     for (const auto& r : roots) {
@@ -1310,6 +1413,15 @@ std::vector<Info> discover(bool measure_folders) {
         for (const auto& e : entries) {
             if (e.name.empty() || e.name[0] == '.') continue;  // fichiers temporaires cachés
             const std::string p = fs::join(r, e.name);
+            // Dossier « Titre [PPSA…] [v01.000.000].pkg » qui contient le paquet (rangement fréquent sur les clés) :
+            // on prend les .pkg qu'il contient, un niveau seulement.
+            if (e.dir && ends_with_ci(e.name, ".pkg")) {
+                std::vector<fs::Entry> in;
+                if (fs::list(H(p), in))
+                    for (const auto& f : in)
+                        if (!f.dir && !f.name.empty() && f.name[0] != '.' && ends_with_ci(f.name, ".pkg") && is_fpkg_file(fs::join(p, f.name))) add(fs::join(p, f.name));
+                continue;
+            }
             if (e.dir ? fs::exists(H(fs::join(p, "sce_sys/param.json"))) && (fs::exists(H(fs::join(p, "eboot.bin"))) || fs::exists(H(fs::join(p, "iboot.bin"))))
                       : (ends_with_ci(e.name, ".ffpfsc") || ends_with_ci(e.name, ".exfat") || ends_with_ci(e.name, ".ffpfs") || ends_with_ci(e.name, ".ffpkg") ||
                          (ends_with_ci(e.name, ".pkg") && is_fpkg_file(p))))
@@ -1333,11 +1445,20 @@ std::vector<Info> discover(bool measure_folders) {
         }
     }
     std::vector<Info> out;
+    const auto t0 = std::chrono::steady_clock::now();
+    long long slow_ms = 0;
+    std::string slow;
     for (const auto& p : paths) {
         Info i;
         std::string err;
+        const auto t1 = std::chrono::steady_clock::now();
         if (inspect(p, i, err, measure_folders)) out.push_back(std::move(i));
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        if (ms > slow_ms) { slow_ms = ms; slow = p; }
     }
+    // 3.2.62 : une liste lente (disque USB endormi, montage coincé…) laisse sa trace, avec le chemin le plus lent.
+    const long long all_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (all_ms > 5000) log("images : liste lue en %lld ms (%zu chemins ; le plus lent : %s, %lld ms)", all_ms, paths.size(), slow.c_str(), slow_ms);
     return out;
 }
 
@@ -1378,7 +1499,7 @@ bool smp_post(const std::string& route, const Json& body, Json& out, std::string
         const std::string why = out["error"].as_string();
         const bool busy = out["status"].as_int(-1) == 16 || why.find("busy") != std::string::npos;
         if (busy && attempt < 60) { std::this_thread::sleep_for(std::chrono::seconds(3)); continue; }
-        err = "ShadowMountPlus refuse : " + (why.empty() ? std::to_string(out["status"].as_int(-1)) : why);
+        err = msgf("ShadowMountPlus refuse : %s", (why.empty() ? std::to_string(out["status"].as_int(-1)) : why));
         return false;
     }
 }
@@ -1456,7 +1577,7 @@ std::string games_root(const std::string& mount) {
 bool Options::from_json(const Json& b, Options& o, std::string& error) {
     o = Options{};
     const std::string t = b["type"].as_string().empty() ? b["op"].as_string() : b["type"].as_string();
-    if (!parse_task_type(t, o.op) && !parse_op(t, o.op)) { error = "opération inconnue : " + t; return false; }
+    if (!parse_task_type(t, o.op) && !parse_op(t, o.op)) { error = msgf("opération inconnue : %s", t); return false; }
     o.source = b["source"].as_string();
     o.target_dir = b["target_dir"].as_string();
     o.output = b["output"].as_string();
@@ -2228,9 +2349,9 @@ Result run_set_read_only(Ctx& c) {
 bool copy_one_file(const std::string& src, const std::string& dst, std::uint64_t& copied, std::uint64_t total, std::atomic<bool>& interrupt, std::string& err) {
     // Réutilise copy_tree sur un dossier temporaire d'un seul fichier serait détourné : copie directe.
     const int in = ::open(src.c_str(), O_RDONLY);
-    if (in < 0) { err = "lecture impossible : " + C(src); return false; }
+    if (in < 0) { err = msgf("lecture impossible : %s", C(src)); return false; }
     const int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (out < 0) { ::close(in); err = "écriture impossible : " + C(dst); return false; }
+    if (out < 0) { ::close(in); err = msgf("écriture impossible : %s", C(dst)); return false; }
     {
         struct ::stat sm {};
         if (::fstat(in, &sm) == 0) ::fchmod(out, sm.st_mode & 07777);
@@ -2241,20 +2362,20 @@ bool copy_one_file(const std::string& src, const std::string& dst, std::uint64_t
         if (cancelled(interrupt)) { err = "annulé"; ok = false; break; }
         const ssize_t r = ::read(in, buf.data(), buf.size());
         if (r == 0) break;
-        if (r < 0) { if (errno == EINTR) continue; err = "lecture impossible : " + C(src); ok = false; break; }
+        if (r < 0) { if (errno == EINTR) continue; err = msgf("lecture impossible : %s", C(src)); ok = false; break; }
         const unsigned char* p = buf.data();
         std::size_t left = static_cast<std::size_t>(r);
         while (ok && left) {
             const ssize_t w = ::write(out, p, left);
             if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { err = "écriture impossible : " + C(dst); ok = false; break; }
+            if (w <= 0) { err = msgf("écriture impossible : %s", C(dst)); ok = false; break; }
             p += w; left -= static_cast<std::size_t>(w);
         }
         if (!ok) break;
         copied += static_cast<std::uint64_t>(r);
         pbc_gc_job_set_progress(copied, total);
     }
-    if (ok && ::fsync(out) != 0) { err = "écriture impossible : " + C(dst); ok = false; }
+    if (ok && ::fsync(out) != 0) { err = msgf("écriture impossible : %s", C(dst)); ok = false; }
     ::close(in);
     ::close(out);
     return ok;
@@ -2351,7 +2472,7 @@ Result run_transfer(Ctx& c) {
         else {  // un seul fichier : même règle, sur ce fichier
             struct ::stat sa {}, sb {};
             vok = ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 && sa.st_size == sb.st_size;
-            if (!vok) err = "taille différente : " + C(b);
+            if (!vok) err = msgf("taille différente : %s", C(b));
             files = 1;
             if (vok && !quick) {  // une image : relue seule, reprenable au milieu, « Arrêter la vérification » possible
                 set_phase("verify", static_cast<std::uint64_t>(sb.st_size));
@@ -2362,13 +2483,13 @@ Result run_transfer(Ctx& c) {
                 clear_phase();
                 if (hr == 0 && g_skip_verify) verify_skipped = true;
                 else if (hr == 0) { vok = false; err = "annulé"; }
-                else if (hr < 0) { vok = false; err = "relecture impossible : " + C(b); }
-                else if (want && *want != got) { vok = false; err = "contenu différent : " + C(b); }
+                else if (hr < 0) { vok = false; err = msgf("relecture impossible : %s", C(b)); }
+                else if (want && *want != got) { vok = false; err = msgf("contenu différent : %s", C(b)); }
                 else if (!want) {  // pas d'empreinte notée à la copie (ancienne version) : on relit l'original
                     std::string sh;
                     std::uint64_t dummy = 0;
                     if (!hash_file_plain(a, sh, c.interrupt, dummy)) { vok = false; err = cancelled(c.interrupt) ? "annulé" : "relecture impossible : " + C(a); }
-                    else if (sh != got) { vok = false; err = "contenu différent : " + C(b); }
+                    else if (sh != got) { vok = false; err = msgf("contenu différent : %s", C(b)); }
                 }
             }
         }
@@ -2537,7 +2658,7 @@ Result run(const Options& in, const std::function<void(const Progress&)>& progre
     }
     if (!p.output.empty() && o.op != Op::ampr_index && !fs::mkdirs(H(std::string(fs::dirname(p.output))))) {
         r.code = "failed";
-        r.error = "dossier de destination impossible à créer : " + std::string(fs::dirname(p.output));
+        r.error = msgf("dossier de destination impossible à créer : %s", std::string(fs::dirname(p.output)));
         return r;
     }
     pbc_gc_set_logger(gc_logger);

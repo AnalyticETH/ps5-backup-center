@@ -1,6 +1,7 @@
 #include "core/appdb.hpp"
 
 #include <cstdlib>
+#include <mutex>
 
 #include "core/fs.hpp"
 #include "core/util.hpp"
@@ -11,7 +12,20 @@ namespace pbc::appdb {
 std::map<std::string, Info> read(const std::string& console_path) {
     std::map<std::string, Info> out;
     const std::string path = fs::host(console_path);
-    if (!fs::exists(path)) return out;
+    // 2/12 (passe de performance) : relue à chaque relevé (toutes les minutes), la base entière passait par SQLite et
+    // écrivait une ligne de journal. Gardée en mémoire tant que le fichier garde la même date et la même taille
+    // (immutable=1 ne lit que ce fichier, jamais le journal WAL : c'est donc bien lui qui dit si quelque chose a changé).
+    static std::mutex mu;
+    static std::string c_path;
+    static std::int64_t c_mtime = -1;
+    static std::uint64_t c_size = 0;
+    static std::map<std::string, Info> c_out;
+    fs::Entry e;
+    if (!fs::stat(path, e)) return out;
+    {
+        std::lock_guard<std::mutex> l(mu);
+        if (c_path == path && c_mtime == e.mtime && c_size == e.size) return c_out;
+    }
     // immutable=1 : aucun verrou, aucune écriture, même si le système l'utilise en même temps.
     const std::string uri = "file:" + path + "?immutable=1";
     sqlite3* db = nullptr;
@@ -34,6 +48,8 @@ std::map<std::string, Info> read(const std::string& console_path) {
     sqlite3_finalize(st);
     sqlite3_close(db);
     log("appdb titles=%zu", out.size());
+    // Un fichier modifié il y a moins de 3 s n'est pas gardé : une écriture dans la même seconde, à taille égale, passerait inaperçue.
+    if (rc == SQLITE_OK && now_unix() - e.mtime >= 3) { std::lock_guard<std::mutex> l(mu); c_path = path; c_mtime = e.mtime; c_size = e.size; c_out = out; }
     return out;
 }
 

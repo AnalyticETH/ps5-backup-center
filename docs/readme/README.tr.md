@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- Yerleşik ShadowMount'umuz (ShadowMountPlus 1.7, bizim derlememiz): yüklü ShadowMountPlus çalışmıyorsa oyun görüntüleri ve klasörleri yine de bağlanır ve kaydedilir — sisteme kanca yok, port yok; yüklü olan çalışır çalışmaz önceliklidir (Ayarlar › Oyunların bağlanması). Ayarları asla değiştirilmez.
-- Başka yerdeki bir oyun için “Kur…” (NAS, bulut, diğer PS5), Dosyalar'dan: hedef PS5'i ve sürücüsünü seçersiniz; doğrulanmış kopya, ardından bağlama veya konsol ile kurulum. NAS ve bulut kaynaktır, asla hedef değildir.
-- Web: “Bu PC'den kur…” (Dosyalar) — PC'deki bir oyun dosyası (.pkg veya görüntü) seçilen PS5'e ve sürücüye parça parça gönderilir, kesintiden sonra sürer, ardından bağlanır veya konsol ile kurulur.
-- Ayarlar › Konsol araçları: Payload Manager'ın payload'ları ve çalışanlar — buradan başlatın veya durdurun (kstuff ve motorumuz korumalı, ShadowMountPlus düzgünce durdurulur) ve Payload Manager'ı açın; bir aracı yeniden başlatmak için artık konsolu yeniden başlatmaya gerek yok.
-- Oyun kitaplıkları: NAS, bulut, USB sürücü veya diğer PS5 üzerindeki bir klasör Dosyalar'dan belirlenir; kurulu olmayan oyunları Ana Sayfa ve Kitaplık'ta («Yüklenecekler») görünür, seçilen PS5 ve sürücüye yüklenmeye hazırdır. Arka planda okunur, orada hiçbir şey değiştirilmez. Her .pkg başlığından tanınır: oyun, güncelleme ya da DLC (asla oyun sanılmaz: altına yerleştirilir, oyun yüklendikten sonra konsolla yüklenebilir), PS4 ya da PS5, fake PKG ya da resmî paket; Kraken yalnızca fake PKG biçimindeki bir PS5 oyunu için önerilir, aksi hâlde nedeni söylenir.
-- Başka yerden «Yükle…»: biçimi seçin (kalıp, oyunun Kraken ile başlatılan ya da konsolla yüklenen .pkg'si ya da .pkg'ye dönüştürülüp yüklenen kalıp), tahmini süreyle; ardından numaralı adımlardan (kopyalama, doğrulama, dönüştürme, yükleme) oluşan tek bir görev, her adımın çubuğu, hızı ve kalan süresiyle. Her adımda durdurulabilir.
-- İndirmeler'de “+ Bağlantı ekle” bir magnet bağlantısı veya .torrent dosyası da alır: kaydedileceği diski seçersiniz (önce Ayarlar › Ağ'daki), sonra ilerlemeyi (kaynaklar, hız, kalan süre) izler, duraklatır, sürdürür veya kaldırırsınız (TV ve web).
-- İndirmeler › Bağlantılarım: konsoldan verilen tüm bağlantılar (BitTorrent, konsol .zip, MEGA, OneDrive), QR kodu, adresi ve durdurma seçeneğiyle. MEGA ve OneDrive bağlantıları orada saklanır.
-- Planlar: hedefte zaten bulunan bir kayıt ya da oyun (aynı içerik, hangi PS5 kopyalamış olursa olsun) artık yeniden kopyalanmaz; özet “zaten güncel” der. Bunun için hiçbir şey yeniden okunmaz.
-- İndirmeler › “ORBIT VE BLACKBOX”: Orbit ve BlackBox'ın konsola indirdikleri (durum, sürücü, boyut, dosya bulunamadı) ve geçici dosyaları (tutulan arşiv, süren indirme, kalan), onların tarafında hiçbir şey değiştirilmeden okunur.
-- Bir oyunun araçlarında, .pkg paketlerinde ve İndirilenler › Orbit ve BlackBox'ta “Yükle…”: bulunduğu yerde bağla (diskinin oyun klasörüne taşınır, kopya yok, ShadowMount bağlar) ya da başka bir diske veya başka bir PS5'e yükle (doğrulanmış kopya, orijinal korunur veya silinir).
-- Kraken .pkg için “Kur… › Olduğu yerde bağla”: oyun konsola bildirilir ve paketinden, hiçbir şey açılmadan çalışır — yüklüyse Kraken Mount ile, değilse yerleşik sürümümüzle (Kraken Mount'un işi motorumuzda; ampr-emu-ng, pgo_stub ve dlc_emu bizim tarafımızdan derlendi; kstuff gerekir). ShadowMount'un zaten aldığı veya konsolun kurduğu bir oyuna dokunulmaz. İlk sürüm, denenmek üzere.
-
-Dropbox üretim onayı bekleniyor. PS5’ler arası otomatik eşitleme ve başka konsola kurulum, konsol testleri tamamlanmamış ilk sürümlerdir.
+- Yedekler: bir Tam yedek kartı (son arşiv, Yedekle, Geri yükle, plan, konsola göre arşivler); Çöp Kutusu ≡ Eylemler'e geçer.
+- Tam yedek: oyunları işaretlemek tüm oyunları alır (dahili, harici diskler, konsolun kurdukları, .pkg paketleri), gerçek toplamla.
+- Aktarımlar › Tam yedek › Geri yükle: bir tam yedek seçin (diskler, NAS), raporunu görün — «SSD'niz sağlamsa» ve «SSD'niz kaybolduysa» — ardından her kategoriyi hiçbir şeye dokunmadan konsolla karşılaştıran bir plan.
+- Güvenli sırayla geri yükleme (ayarlar, kayıtlar, uygulamalar, oyunlar, çekimler): konsolda daha yeni olan dosya korunur, değiştirilen önce bir kenara alınır, oyun sırasında asla. Hesaplar ve sistem: daha sonra rehberli.
+- Tam yedek › Geri yükle: kayıtlar doğrulanmış içe aktarmayla tek tek geri yüklenir (oyun kapalı, güvenlik kopyası, son kontrol), seçilen profile; başka bir PS5'ten gelince yedekteki her profil buradaki bir profille eşleştirilir (TV'de Options, web'de menüler), yeniden imzalanarak.
+- Geri yükle: "Arşivi kontrol et" tam yedeğin her dosyasını yeniden okur (manifest parmak izleri) ve hiçbir şey geri yüklenmeden önce eksik veya bozuk dosyaları adlandırır.
+- Tam yedek: Backup Center ayarları (planlar, emülatörler, eşitleme tercihleri, parolaları olmadan cihazlar) arşivde; geri yüklemede eksik planlar geri gelir ve yeniden bağlanacak cihazlar belirtilir.
+- Tam yedek › rapor › Kendiniz yapın: devam listesi sırayla (konsol adı, başlatma, hesap kimlikleri, uygulamalar, kayıtlar, bağlantılar, Uzaktan Oynatma, cihazlar, Sony yedeği), her adım konsolda denetlenir.
+- Planlar: «Her oyundan sonra», az önce kapattığınız oyunun kaydını 1 dk sonra planın hedefine yedekler.
+- Sony yedeği: dahili depolamaya, başka bir belleğe, NAS'a, buluta ya da diğer PS5'e kopyalanır, sonra geri yüklemek için USB belleğe geri konur.
+- Başla › USB belleğe Sony yedeği: Sony ekranına kadar rehberlik, dönüşte yeni yedek tanınır, onay, ardından NAS'a veya buluta doğrulanmış kopya.
+- Tam yedek › rapor › Kupalar: rehberli geri yükleme, kaynak ve hedef profil seçimi, önceden kopya ve geri alma; başka bir PS5'ten yalnızca aynı hesapla.
+- Aktarımlar: varsayılan olarak basit mod (Kopyala veya Taşı); Sıkıştır, Eşitle, tam yedek ve dosyalar için ≡ Eylemler › Uzman mod.
+- Süren aktarımlar bir yöneticiye dönüşüyor: Sürüyor, Bekliyor, Bitti, Başarısız; duraklat, sürdür, “Öne al”, tümünü duraklat.
+- Aktarımlar › .pkg paketleri: konsolun yüklediği oyunlar görünür, kopyalanabilir, taşınabilir (tek onay) ve kaldırılabilir; oyun kartından da (Üçgen › Gönder… / Kaldır).
+- Aktarımlar: bir NAS'tan diğerine, Dosyalar üzerinden (doğrulanmış kopya).
+- Çöp Kutusu: “Tümünü geri koy” aynı gün oraya gönderilen her şeyi tek seferde geri getirir.
+- Bir NAS'a küçük dosyalar üç bağlantıdan paralel gider: tam yedek daha hızlı çalışır.
+- Uzaktaki PS5: PS5 modemdeki portunu kendisi açıyor (UPnP, NAT-PMP) ve neyin engellediğini söylüyor.
+- Yeni cihazlar: SFTP ile NAS (parola veya anahtar; NAS'ın anahtarı her bağlantıda denetlenir) ve NFS ile (paylaşım kendiliğinden bulunur), TV'de ve web'de.
+- Bir arkadaşınıza kayıt veya oyun gönderin, her zaman onun TV'sinde “Kabul et”ten sonra: önce onun kaydı yedeklenir ve verilen erişim yalnızca o gönderim içindir.
+- PS4 kayıtları: PS5 kayıtları gibi konsola geri yüklenir (kayıt görüntüsü ve anahtarı), bir kopyadan veya tam yedekten, aynı güvenlik kopyası ve aynı denetimle.
+- İlk kurulumda dört ekran: Hoş geldiniz, Temeller, Kardeş uygulama, Telefon. Güncellemeden sonra asla.
+- Ayarlar: PS5 Center'ın adları ve sırasıyla 11 bölüm; her ayar yerinde kalır, □ (ya da web'deki haplar) bir bölümün parçaları arasında geçer.
+- Bildirimler: her biri görüldü olarak işaretlenir veya silinir; en yeniler üstte; «Hepsini görüldü olarak işaretle».
+- PS5 Center, tüm konsollarınızı yönetmek için kardeş uygulama: Backup Center'ın motorunu paylaşır, kendi web sayfası vardır (bağlantı noktası 52372) ve Backup Center'dan kurulur.
 
 <p align="center">
   <img src="../assets/screenshots/en-oled-home.png" alt="PS5 Backup Center — Ana ekran" width="88%">
@@ -31,7 +43,7 @@ Dropbox üretim onayı bekleniyor. PS5’ler arası otomatik eşitleme ve başka
 
 **Oyunlarınızı indirin, kurun ve aktarın.** Yerel ağınızdaki eşleştirilmiş PS5’ten oyun alın. TV veya tarayıcıdan PS5, USB sürücüler, NAS ve bulut depolama arasında kayıtları yedekleyin, karşılaştırın, eşitleyin ve geri yükleyin. PS5 uygulamalarını, DLC’leri ve Switch ile uyumlu emülatör kayıtlarını yönetin.
 
-[Yenilikler 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Yenilikler 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 **Koleksiyonunuz. Oyun ilerlemeniz. Yedekleriniz.**
 

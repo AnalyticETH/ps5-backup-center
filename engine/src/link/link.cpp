@@ -1,4 +1,5 @@
 #include "link/link.hpp"
+#include "core/listener.hpp"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -138,9 +139,10 @@ void Link::update_park_targets() {
 }
 
 void Link::set_serve_http(std::function<void(int)> fn) { serve_http_ = std::move(fn); }
-void Link::wan_configure(bool enabled, std::uint16_t port, const std::string& public_host) {
+void Link::wan_configure(bool enabled, std::uint16_t port, const std::string& public_host, bool upnp) {
     { std::lock_guard<std::mutex> l(pub_mu_); wan_public_host_ = public_host; wan_port_ = port; }
     if (wan_) wan_->configure(enabled, port);
+    portmap_.configure(enabled && upnp, port);
 }
 
 Json Link::wan_status() const {
@@ -151,6 +153,7 @@ Json Link::wan_status() const {
     j.set("error", wan_ ? wan_->listen_error() : std::string());
     j.set("observed_ip", wan_ ? wan_->observed_ip() : std::string());
     j.set("invites", wan_ ? wan_->invites() : Json::array());
+    j.set("box", portmap_.state().to_json());  // C29a : état de la box (port ouvert, autre box devant, opérateur…)
     return j;
 }
 
@@ -292,6 +295,13 @@ void Link::on_announce(const std::string& host, const std::string& payload) {
 
 void Link::start() {
     if (running_.exchange(true)) return;
+    open_socket();
+    thread_ = std::thread([this] { loop(); });
+    http::set_dialer([this](const std::string& inst, std::string& err) { return wan_dial(inst, err); });
+    log("link start port=%u instance=%s", port_, self_.instance.c_str());
+}
+
+void Link::open_socket() {
     sock_ = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock_ >= 0) {
         int one = 1;
@@ -308,9 +318,6 @@ void Link::start() {
         a.sin_addr.s_addr = htonl(INADDR_ANY);
         if (::bind(sock_, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0) log("link bind failed port=%u", port_);
     }
-    thread_ = std::thread([this] { loop(); });
-    http::set_dialer([this](const std::string& inst, std::string& err) { return wan_dial(inst, err); });
-    log("link start port=%u instance=%s", port_, self_.instance.c_str());
 }
 
 void Link::stop() {
@@ -323,10 +330,18 @@ void Link::loop() {
     std::int64_t next = 0;
     char buf[2048];
     while (running_) {
-        if (sock_ < 0) { std::this_thread::sleep_for(std::chrono::seconds(1)); continue; }
+        if (sock_ < 0) {  // réseau coupé : une nouvelle socket, de loin en loin
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (running_) { open_socket(); if (sock_ >= 0) { ++net_epoch(); next = 0; } }
+            continue;
+        }
         const std::int64_t now = now_unix();
         if (now >= next) {  // annonce toutes les 5 s
             next = now + 5;
+            if (const std::string ip = local_ipv4(); !ip.empty() && ip != ip_) {  // autre adresse, Wi-Fi ↔ câble : annoncé tout de suite avec la nouvelle
+                if (!ip_.empty()) { log("link: le réseau a changé (nouvelle adresse)"); ++net_epoch(); }
+                ip_ = ip;
+            }
             const std::string msg = announce_payload();
             auto send_to = [&](const std::string& ip) {
                 sockaddr_in d{};
@@ -357,6 +372,11 @@ void Link::loop() {
             ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
             on_announce(ip, std::string(buf, static_cast<std::size_t>(n)));
         }
+        else if (n < 0 && !net_transient(errno)) {  // socket morte (réseau tombé) : jamais de boucle à vide, on en refait une
+            log("link: réseau coupé (errno=%d), nouvelle socket", errno);
+            ::close(sock_);
+            sock_ = -1;
+        }
     }
 }
 
@@ -378,7 +398,10 @@ Json Link::peers() const {
         const bool lan = p.lan_seen > 0 && now - p.lan_seen < 20;
         const bool wan_up = p.wan && wan_ && (wan_->has_parked(id) || wan_->parking(id) || (p.last_seen > 0 && now - p.last_seen < 90));
         j.set("online", (!p.wan && p.last_seen > 0 && now - p.last_seen < 20) || lan || wan_up);
-        j.set("paired", !p.token.empty());
+        // « paired » : une de NOS consoles (famille). Invitée chez un ami : « guest » (jamais une destination, jamais
+        // comptée parmi nos consoles ; seuls les envois entre amis lui parlent).
+        j.set("paired", !p.token.empty() && p.scope.empty());
+        j.set("guest", !p.token.empty() && !p.scope.empty());
         j.set("remote", p.wan);  // PS5 à distance (par Internet)
         j.set("via", lan ? "lan" : wan_up ? "wan" : "");
         j.set("wan_channel", p.wan && wan_ && (wan_->has_parked(id) || wan_->parking(id)));  // connexion ouverte en continu
@@ -386,11 +409,45 @@ Json Link::peers() const {
         j.set("seen_ip", p.seen_ip);
         j.set("lan_ip", p.lan_ip);
         if (p.wan) j.set("wan_dir", p.wan_dir);
+        if (!p.scope.empty()) { j.set("scope", p.scope); j.set("rights", p.rights); j.set("expires", p.expires); }  // invitée chez elle (ami)
         j.set("wan_port", static_cast<std::int64_t>(p.wan_port));
         if (p.rtt_ms >= 0 && now - p.rtt_at < 120) j.set("rtt_ms", static_cast<std::int64_t>(p.rtt_ms));
         out.push(j);
     }
+    // Une de nos PS5 remise à zéro revient avec une nouvelle identité : l'ancienne fiche (jumelée, muette) et la nouvelle
+    // (en ligne, pas jumelée) portent le même nom. On les relie pour proposer « Rejumeler » au lieu de « jamais vue ».
+    for (std::size_t i = 0; i < out.items().size(); ++i) {
+        const Json& o = out.items()[i];
+        if (!o["paired"].as_bool() || o["online"].as_bool() || o["name"].as_string().empty()) continue;
+        for (std::size_t k = 0; k < out.items().size(); ++k) {
+            const Json& n = out.items()[k];
+            if (k == i || n["paired"].as_bool() || n["guest"].as_bool() || !n["online"].as_bool() || n["name"].as_string() != o["name"].as_string()) continue;
+            const std::string oi = o["instance"].as_string(), ni = n["instance"].as_string();
+            Json a = out.items()[i], b = out.items()[k];
+            a.set("replaced_by", ni);
+            b.set("replaces", oi);
+            Json rebuilt = Json::array();
+            for (std::size_t m = 0; m < out.items().size(); ++m) rebuilt.push(m == i ? a : m == k ? b : out.items()[m]);
+            out = std::move(rebuilt);
+            break;
+        }
+    }
     return out;
+}
+
+// Après un jumelage avec `keep` : les anciennes fiches de la même console (même nom, jumelées, muettes depuis plus d'une
+// heure) sont retirées — c'est elle, revenue avec une nouvelle identité. Sous mu_.
+void Link::drop_replaced_locked(const std::string& keep) {
+    const auto it = peers_.find(keep);
+    if (it == peers_.end() || it->second.name.empty() || !it->second.scope.empty()) return;
+    const std::string name = it->second.name;
+    const std::int64_t now = now_unix();
+    for (auto p = peers_.begin(); p != peers_.end();) {
+        const bool stale = p->first != keep && p->second.name == name && !p->second.token.empty() && p->second.scope.empty() &&
+                           (p->second.last_seen == 0 || now - p->second.last_seen > 3600);
+        if (stale) { log("link: ancienne fiche de %s retirée (remplacée par %s)", p->first.c_str(), keep.c_str()); p = peers_.erase(p); }
+        else ++p;
+    }
 }
 
 bool Link::pair(const std::string& host, std::uint16_t port, const std::string& code, std::string& instance, std::string& error) {
@@ -400,6 +457,7 @@ bool Link::pair(const std::string& host, std::uint16_t port, const std::string& 
     std::string text;
     Json st;
     if (http::get_text(base + "/api/v2/status", text, 1 << 16).status != 200 || !Json::parse(text, st)) { error = "console injoignable"; return false; }
+    bool friend_pair = false;
     Json b = Json::object(), r;
     b.set("code", code);
     b.set("name", (self_.name ? self_.name() : std::string("PS5")) + " (" + self_.app + ")");
@@ -417,13 +475,20 @@ bool Link::pair(const std::string& host, std::uint16_t port, const std::string& 
         p.port = port ? port : 52370;
         if (p.app.empty()) p.app = st["engine"].as_string();
         if (p.version.empty()) p.version = st["version"].as_string();
+        if (p.name.empty()) p.name = st["name"].as_string().substr(0, 64);  // son nom (sans annonce : invitée chez un ami)
         p.token = r["token"].as_string();
         p.last_seen = now_unix();  // on vient de lui parler : en ligne
+        p.scope = r["scope"].as_string() == "friend" ? "friend" : "";
+        p.rights = r["rights"].is_array() ? r["rights"] : Json::array();
+        p.expires = r["expires"].as_int();
+        friend_pair = !p.scope.empty();
+        if (!friend_pair) drop_replaced_locked(instance);
     }
     save();
     log("link paired instance=%s host=%s", instance.c_str(), host.c_str());
-    // Jumelage mutuel : on donne à l'autre un jeton pour nous joindre (un seul code pour les deux sens).
-    if (self_.mint_token) {
+    // Jumelage mutuel : on donne à l'autre un jeton pour nous joindre (un seul code pour les deux sens). Jamais avec un
+    // code d'ami : l'ami nous a donné un accès limité, il ne reçoit AUCUN accès à cette console en retour.
+    if (self_.mint_token && !friend_pair) {
         std::string other;
         { std::lock_guard<std::mutex> l(mu_); other = peers_[instance].name; }
         const std::string back = self_.mint_token(other.empty() ? host : other);
@@ -460,6 +525,7 @@ bool Link::accept(const std::string& host, const Json& hello, std::string& error
         p.caps = hello["caps"].is_array() ? hello["caps"] : Json::array();
         p.token = token;
         if (!p.last_seen) p.last_seen = now_unix();
+        if (p.scope.empty()) drop_replaced_locked(inst);  // l'autre côté aussi : son ancienne fiche part
     }
     save();
     log("link accepted instance=%s host=%s", inst.c_str(), host.c_str());
@@ -612,6 +678,7 @@ void Link::load() {
         p.seen_ip = x["seen_ip"].as_string();
         p.lan_ip = x["lan_ip"].as_string();
         p.wan_dir = x["wan_dir"].as_string().empty() ? "auto" : x["wan_dir"].as_string();
+        if (x["scope"].as_string() == "friend") { p.scope = "friend"; p.rights = x["rights"].is_array() ? x["rights"] : Json::array(); p.expires = x["expires"].as_int(); }
         peers_[p.instance] = p;
     }
 }
@@ -630,6 +697,7 @@ void Link::save() const {
             x.set("host", p.host);
             x.set("port", static_cast<std::int64_t>(p.port));
             x.set("token", p.token);
+            if (!p.scope.empty()) { x.set("scope", p.scope); x.set("rights", p.rights); x.set("expires", p.expires); }
             if (p.wan) {
                 x.set("wan", true);
                 x.set("wan_host", p.wan_host);

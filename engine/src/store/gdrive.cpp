@@ -127,7 +127,7 @@ public:
     }
     bool commit(std::string& err) override {
         done_ = true;
-        if (failed_ || !send_chunk(buf_.size(), true)) { err = "envoi refusé : " + err_; kept_drop(key_); cancel(); return false; }
+        if (failed_ || !send_chunk(buf_.size(), true)) { err = msgf("envoi refusé : %s", err_); kept_drop(key_); cancel(); return false; }
         kept_drop(key_);
         return true;
     }
@@ -253,7 +253,7 @@ public:
         http::Headers h;
         if (offset) h.push_back({"Range", "bytes=" + std::to_string(offset) + "-"});
         http::Reply head;
-        if (!d_.api().download(d_.base() + "/files/" + id + "?alt=media", h, r->dl, head)) { err = "lecture refusée : " + cloud::api_error(head); return nullptr; }
+        if (!d_.api().download(d_.base() + "/files/" + id + "?alt=media", h, r->dl, head)) { err = msgf("lecture refusée : %s", cloud::api_error(head)); return nullptr; }
         if (offset && head.status != 206) {
             char buf[65536];
             while (offset) {
@@ -325,14 +325,14 @@ public:
         if (!d_.resolve(path, id, &meta) || id == "root") { err = "introuvable sur Google Drive"; return false; }
         if (off) {
             const http::Reply r = d_.send("DELETE", d_.base() + "/files/" + id + "/permissions/anyoneWithLink");
-            if (!r.ok() && r.status != 404) { err = "Google Drive a refusé de retirer le lien (" + std::to_string(r.status) + ")"; return false; }
+            if (!r.ok() && r.status != 404) { err = msgf("Google Drive a refusé de retirer le lien (%d)", r.status); return false; }
             return true;
         }
         Json body = Json::object();
         body.set("role", "reader");
         body.set("type", "anyone");
         const http::Reply r = d_.send_json("POST", d_.base() + "/files/" + id + "/permissions?fields=id", body);
-        if (!r.ok()) { err = "Google Drive a refusé le partage (" + std::to_string(r.status) + ") : " + r.body.substr(0, 240); return false; }
+        if (!r.ok()) { err = msgf("Google Drive a refusé le partage (%d) : %s", r.status, r.body.substr(0, 240)); return false; }
         link = meta["mimeType"].as_string() == kFolder ? "https://drive.google.com/drive/folders/" + id : "https://drive.google.com/file/d/" + id + "/view";
         return true;
     }

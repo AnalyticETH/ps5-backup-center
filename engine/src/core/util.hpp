@@ -11,10 +11,41 @@ extern "C" {
 
 namespace pbc {
 
+// Message d'erreur à partie variable, traduisible par les applis (docs/MESSAGES-MOTEUR-A-REVOIR.md) :
+// msgf("pas assez de place sur %s", label) donne le français rempli (journal, anciennes applis), puis, après \x1f, le
+// texte fixe et ses paramètres séparés par \x1e. Le serveur le renvoie en "error" / "error_key" / "error_args".
+// %s : texte ; %d : nombre (entier). i18n.py relève msgf("…") pour les catalogues.
+inline void msgf_arg(std::string& filled, std::string& tail, const std::string& v) { filled += v; tail += '\x1e'; tail += v; }
+inline void msgf_arg(std::string& filled, std::string& tail, const char* v) { msgf_arg(filled, tail, std::string(v ? v : "")); }
+template <class N, class = decltype(static_cast<long long>(N{}))>
+inline void msgf_arg(std::string& filled, std::string& tail, N v) { msgf_arg(filled, tail, std::to_string(static_cast<long long>(v))); }
+inline void msgf_fill(const char*& f, std::string& filled) {
+    while (*f) {
+        if (f[0] == '%' && f[1] == '%') { filled += '%'; f += 2; continue; }
+        if (f[0] == '%' && (f[1] == 's' || f[1] == 'd')) return;
+        filled += *f++;
+    }
+}
+inline std::string msgf(const char* fmt) { std::string out; const char* f = fmt; while (*f) { if (f[0] == '%' && f[1] == '%') { out += '%'; f += 2; } else out += *f++; } return out; }
+template <class A, class... R>
+std::string msgf(const char* fmt, const A& a, const R&... rest) {
+    std::string filled, tail;
+    const char* f = fmt;
+    msgf_fill(f, filled);
+    if (*f) { f += 2; msgf_arg(filled, tail, a); }
+    ((msgf_fill(f, filled), (*f ? (f += 2, msgf_arg(filled, tail, rest)) : void())), ...);
+    msgf_fill(f, filled);
+    return filled + '\x1f' + fmt + tail;
+}
+// Le français seul d'un message (sans clé ni paramètres) : pour le journal et les comparaisons.
+inline std::string msg_text(const std::string& m) { const auto p = m.find('\x1f'); return p == std::string::npos ? m : m.substr(0, p); }
+
 // Une ligne « PBC2 … » : sur la console vers le journal système, sur le Mac vers stderr.
 void log_line(const char* line);
 // Journal aussi dans ce fichier (chemin hôte ; vide : arrêté). Appelé par le moteur une fois démarré pour de bon.
 void set_log_file(const std::string& host_path);
+// Chemin du journal sur fichier (vide si aucun) ; le précédent est ce chemin + « .1 ».
+std::string log_file_path();
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 class Sha256 {

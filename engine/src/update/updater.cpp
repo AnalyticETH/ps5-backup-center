@@ -1,4 +1,6 @@
 #include "update/updater.hpp"
+#include "core/ours.hpp"
+#include "images/images.hpp"
 
 #include <map>
 #include <mutex>
@@ -113,7 +115,7 @@ std::string fetch_file(const std::string& src, const std::string& rel, const std
     char buf[65536];
     std::string err;
     for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) if (!sink(buf, n)) { err = "abandon"; break; }
-    if (err.empty() && std::ferror(f)) err = "lecture impossible : " + rel;
+    if (err.empty() && std::ferror(f)) err = msgf("lecture impossible : %s", rel);
     std::fclose(f);
     return err;
 }
@@ -145,16 +147,16 @@ std::string sibling(const std::string& src, const std::string& name) {
 bool read_json(const std::string& where, Json& out, std::string& error) {
     std::string body;
     if (where.empty()) { error = "aucune source"; return false; }
-    if (where[0] == '/') { if (!fs::read(fs::host(where), body, 4u << 20)) { error = "introuvable : " + where; return false; } }
+    if (where[0] == '/') { if (!fs::read(fs::host(where), body, 4u << 20)) { error = msgf("introuvable : %s", where); return false; } }
     else { const auto r = http::get_text(where, body); if (!r.error.empty()) { error = r.error; return false; } }
-    if (!Json::parse(body, out)) { error = "illisible : " + where; return false; }
+    if (!Json::parse(body, out)) { error = msgf("illisible : %s", where); return false; }
     return true;
 }
 }  // namespace
 
 Json Updater::versions(std::string& error) {
     std::string src;
-    { std::lock_guard<std::mutex> l(mu_); src = configured_.empty() ? auto_source() : configured_; }
+    { std::lock_guard<std::mutex> l(mu_); src = for_product(configured_.empty() ? auto_source() : configured_); }
     Json list;
     if (!read_json(sibling(src, "versions.json"), list, error) || !list.is_array()) {
 #if defined(PBC_UPDATE_URL)
@@ -165,7 +167,7 @@ Json Updater::versions(std::string& error) {
 #endif
         {
             if (error.empty()) error = "liste illisible";
-            error = "cette source ne propose pas de liste de versions (" + error + ")";
+            error = msgf("cette source ne propose pas de liste de versions (%s)", msg_text(error));
             return Json();
         }
     }
@@ -184,7 +186,7 @@ Json Updater::versions(std::string& error) {
 
 bool Updater::install_version(const std::string& version, std::string& error) {
     std::string src;
-    { std::lock_guard<std::mutex> l(mu_); src = configured_.empty() ? auto_source() : configured_; }
+    { std::lock_guard<std::mutex> l(mu_); src = for_product(configured_.empty() ? auto_source() : configured_); }
     Json list;
     if (!read_json(sibling(src, "versions.json"), list, error)) {
 #if defined(PBC_UPDATE_URL)
@@ -198,7 +200,7 @@ bool Updater::install_version(const std::string& version, std::string& error) {
     }
     std::string manifest;
     for (const auto& v : list.items()) if (v["version"].as_string() == version) manifest = v["manifest"].as_string();
-    if (manifest.empty()) { error = "version absente de la liste : " + version; return false; }
+    if (manifest.empty()) { error = msgf("version absente de la liste : %s", version); return false; }
     const std::string target = manifest.rfind("http", 0) == 0 || manifest[0] == '/' ? manifest : sibling(src, manifest);
     const std::string leaving = installed_version();
     const bool older = !leaving.empty() && compare_versions(version, leaving) < 0;
@@ -261,7 +263,13 @@ std::string Updater::channel_source(const std::string& src) const {
     return src.substr(0, src.size() - kLatest.size()) + "beta.json";
 }
 
-void Updater::set_source(const std::string& url) { std::lock_guard<std::mutex> l(mu_); configured_ = url; source_ = url.empty() ? auto_source() : url; }
+std::string Updater::for_product(const std::string& src) const {
+    if (product_.empty() || src.empty()) return src;
+    const auto slash = src.rfind('/');
+    return slash == std::string::npos ? product_ + "/" + src : src.substr(0, slash + 1) + product_ + src.substr(slash);
+}
+
+void Updater::set_source(const std::string& url) { std::lock_guard<std::mutex> l(mu_); configured_ = url; source_ = for_product(url.empty() ? auto_source() : url); }
 
 bool Updater::busy() const { return state_ == "checking" || state_ == "downloading" || state_ == "installing"; }
 
@@ -349,7 +357,7 @@ bool Updater::check(std::string& error) {
     {
         std::lock_guard<std::mutex> l(mu_);
         if (busy()) { error = "une opération est déjà en cours"; return false; }
-        source_ = channel_source(configured_.empty() ? auto_source() : configured_);  // toujours la source réglée (pas celle d'une fois : autre PS5, « Revenir »)  // aucun réglage : recherche automatique à chaque vérification
+        source_ = channel_source(for_product(configured_.empty() ? auto_source() : configured_));  // toujours la source réglée (pas celle d'une fois : autre PS5, « Revenir »)  // aucun réglage : recherche automatique à chaque vérification
         if (source_.empty()) { error = "aucune mise à jour trouvée (clé USB avec un dossier « PBC Update », ou source en ligne)"; return false; }
         state_ = "checking";
         message_.clear();
@@ -367,7 +375,7 @@ bool Updater::check_auto(int min_age_s) {
         std::lock_guard<std::mutex> l(mu_);
         if (busy() || state_ == "installed") return false;
         if (attempted_at_ && now_unix() - attempted_at_ < min_age_s) return false;
-        source_ = channel_source(configured_.empty() ? auto_source() : configured_);  // toujours la source réglée (pas celle d'une fois : autre PS5, « Revenir »)
+        source_ = channel_source(for_product(configured_.empty() ? auto_source() : configured_));  // toujours la source réglée (pas celle d'une fois : autre PS5, « Revenir »)
         if (source_.empty()) return false;
         quiet_prev_state_ = state_;
         quiet_prev_message_ = message_;
@@ -443,6 +451,15 @@ Json Updater::self_manifest() {
     return m;
 }
 
+// 3.2.63 (mémoire, PS5-02) : le chemin d'un fichier de l'app, pour l'envoyer par morceaux ; le moteur (40 Mo) lu en entier
+// à chaque PS5 qui se mettait à jour d'ici restait pris (le malloc de la console ne rend rien).
+bool Updater::self_file_path(const std::string& rel, std::string& host_path) {
+    if (!safe_rel(rel) || rel.find(".pbc-") != std::string::npos) return false;
+    host_path = fs::host(fs::join(app_dir_, rel));
+    fs::Entry e;
+    return fs::stat(host_path, e) && !e.dir;
+}
+
 bool Updater::self_file(const std::string& rel, std::string& out) {
     if (!safe_rel(rel) || rel.find(".pbc-") != std::string::npos) return false;
     return fs::read(fs::host(fs::join(app_dir_, rel)), out, 64u << 20);
@@ -466,7 +483,7 @@ void Updater::run_check() {
             url = next;
             body.clear();
             const std::string e2 = fetch_manifest(url, body);
-            if (!e2.empty()) { set_state("error", "source injoignable : " + e2); return; }
+            if (!e2.empty()) { set_state("error", "source injoignable : " + msg_text(e2)); return; }
         }
     }
     if (!fetch_error.empty()) {
@@ -474,11 +491,11 @@ void Updater::run_check() {
         std::string prev, prev_msg;
         { std::lock_guard<std::mutex> l(mu_); quiet = quiet_; prev = quiet_prev_state_; prev_msg = quiet_prev_message_; }
         if (quiet) {  // recherche automatique : on garde ce qui était affiché
-            log("update auto-check: source injoignable : %s", fetch_error.c_str());
+            log("update auto-check: source injoignable : %s", msg_text(fetch_error).c_str());
             set_state(prev.empty() || prev == "checking" ? "idle" : prev, prev_msg);
             return;
         }
-        set_state("error", "source injoignable : " + fetch_error);
+        set_state("error", "source injoignable : " + msg_text(fetch_error));
         return;
     }
     if (!Json::parse(body, m) || !m["files"].is_array() || m["version"].as_string().empty()) {
@@ -605,7 +622,7 @@ void Updater::run_install() {
                 h.add(p, n);
                 got += n;
                 { std::lock_guard<std::mutex> l(mu_); done_ += n; }
-                if ((got & ((1u << 20) - 1)) < n) ++revision_;  // environ un avancement par Mo
+                if ((got & ((1u << 20) - 1)) < n) { ++revision_; ++progress_; }  // environ un avancement par Mo
                 return true;
             });
             const bool flushed = std::fflush(out) == 0 && ::fsync(fileno(out)) == 0;
@@ -676,20 +693,32 @@ void Updater::run_install() {
     }
     // « Démarrer avec la console » : la copie chez Payload Manager suit dès l'installation. Avant : seulement à la
     // relance du moteur ; une console plantée entre les deux redémarrait sur l'ancienne version (test console B, 2.92.2).
-    autostart::refresh_pldmgr_copy(app_dir_);
+    if (owns_engine()) autostart::refresh_pldmgr_copy(app_dir_);
     set_state("installed", "version " + version + " installée");
 }
 
 bool Updater::restart_engine(std::string& error) {
-    std::string elf;
-    if (!fs::read(fs::host(fs::join(app_dir_, engine_file)), elf, 64u << 20) || elf.size() < 64) { error = "moteur installé introuvable"; return false; }
-    log("update restart engine bytes=%zu", elf.size());
+    if (!owns_engine()) { error = "le moteur se relance depuis Backup Center"; return false; }
+    // 1/12 (PS5-02) : l'installation automatique et une demande de la page ont relancé le moteur à une seconde d'écart ;
+    // les deux lancements simultanés sont restés bloqués dans la console (elfldr_spawn jamais revenu), l'ancien moteur aussi.
+    // Une seule relance à la fois : une seconde demande dans les 90 s répond « déjà en cours » sans rien lancer.
+    static std::mutex one;
+    static std::int64_t started = 0;
+    std::unique_lock<std::mutex> guard(one, std::try_to_lock);
+    if (!guard.owns_lock() || (started && now_unix() - started < 90)) { log("update restart engine: déjà en cours, rien de relancé"); return true; }
+    started = now_unix();
+    // 3.2.63 (mémoire, PS5-02 : +92 Mo à chaque relance) : le moteur n'est plus lu dans le tas (40 Mo gardés pour de bon
+    // par le malloc de la console) ; il est projeté (mmap) le temps du lancement, puis rendu au système.
+    const std::string elf_path = fs::host(fs::join(app_dir_, engine_file));
+    fs::Entry elf_e;
+    if (!fs::stat(elf_path, elf_e) || elf_e.dir || elf_e.size < 64) { error = "moteur installé introuvable"; return false; }
+    log("update restart engine bytes=%llu", static_cast<unsigned long long>(elf_e.size));
     // Marqueur : le nouveau moteur a le droit de remplacer celui-ci (sinon il s'en irait, croyant à un doublon).
     const std::string marker = fs::host(fs::join(dir_, "takeover-request"));
     fs::write_atomic(marker, std::to_string(static_cast<long long>(now_unix())));
     autostart::refresh_pldmgr_copy(app_dir_);  // « Démarrer avec la console » : la copie chez Payload Manager suit
     // Notre propre lanceur (elfldr compilé dans le moteur) : aucun chargeur externe, aucun port.
-    if (spawn_elf(elf, engine_file, error) < 0) { ::unlink(marker.c_str()); return false; }
+    if (spawn_elf_file(elf_path, engine_file, error) < 0) { ::unlink(marker.c_str()); return false; }
     { std::lock_guard<std::mutex> l(mu_); restart_error_.clear(); }
     // Le nouveau moteur consomme le marqueur dès son départ. S'il est encore là 45 s plus tard, la relance n'a pas pris :
     // on le dit (au lieu de rester muet) ; ce moteur-ci continue, la version installée sera active au prochain démarrage.
@@ -705,10 +734,21 @@ bool Updater::restart_engine(std::string& error) {
     return true;  // le nouveau moteur demande à celui-ci de s'arrêter
 }
 
-bool Updater::relaunch_app(int delay_s, std::string& error) {
+bool Updater::relaunch_app(int delay_s, std::string& error, const std::string& title_id) {
 #if defined(PBC_CAN_LAUNCH)
     error.clear();
-    std::thread([delay_s] {
+    const std::string tid = pbc::is_ours(title_id) ? title_id : std::string(pbc::kBackupCenterTid);
+    // 2/12 : jamais par-dessus un jeu ou une autre application que les nôtres (elle serait mise en pause).
+    {
+        int fg_id = -1;
+        std::string fg_tid;
+        if (images::foreground_app(fg_id, fg_tid) && !fg_tid.empty() && !pbc::is_ours(fg_tid)) {
+            error = "un jeu ou une autre application est ouvert : rien n'est relancé";
+            log("update relaunch refused: %s is in front", fg_tid.c_str());
+            return false;
+        }
+    }
+    std::thread([delay_s, tid] {
         // L'app se ferme elle-même juste après cette demande : on attend qu'elle ait vraiment
         // disparu (plus d'app au premier plan), sinon la console refuse le lancement (0x80aa001a).
         const int before = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -720,17 +760,37 @@ bool Updater::relaunch_app(int delay_s, std::string& error) {
             if (now_id != before || now_id < 0) break;
         }
         log("update relaunch wait before=0x%x after=0x%x waited_ms=%d", static_cast<unsigned>(before), static_cast<unsigned>(now_id), waited * 100);
+        // 2/12 : l'appli à relancer est restée ouverte (demande venue de la page web, ou appli qui ne s'est pas fermée) :
+        // la lancer ne ferait que la ramener devant, sans la relancer. On la ferme (seulement elle, seulement l'une des
+        // nôtres), on attend qu'elle ait disparu, puis on la lance.
+        if (now_id == before && before >= 0) {
+            int fg_id = -1;
+            std::string fg_tid;
+            if (images::foreground_app(fg_id, fg_tid) && fg_tid == tid && pbc::is_ours(fg_tid)) {
+                const int kr = images::kill_app(fg_id);
+                int gone = 0;
+                for (; gone < 50; ++gone) {
+                    ::usleep(100 * 1000);
+                    if (sceSystemServiceGetAppIdOfRunningBigApp() != before) break;
+                }
+                log("update relaunch: %s still open, closed (rc=%d, %d ms)", tid.c_str(), kr, gone * 100);
+            } else if (!fg_tid.empty() && !pbc::is_ours(fg_tid)) {
+                log("update relaunch skipped: %s is in front now", fg_tid.c_str());
+                return;
+            }
+        }
         ::sleep(static_cast<unsigned>(delay_s));
         (void)sceUserServiceInitialize(nullptr);
         int user = -1;
         const int u = sceUserServiceGetForegroundUser(&user);
         PbcLaunchAppParam p{sizeof(PbcLaunchAppParam), user, 0, 0, 0};
-        const int rc = sceSystemServiceLaunchApp("PPSA99950", nullptr, &p);
-        log("update relaunch app user_rc=%d user=%d rc=0x%08x", u, user, static_cast<unsigned>(rc));
+        const int rc = sceSystemServiceLaunchApp(tid.c_str(), nullptr, &p);
+        log("update relaunch app=%s user_rc=%d user=%d rc=0x%08x", tid.c_str(), u, user, static_cast<unsigned>(rc));
     }).detach();
     return true;
 #else
     (void)delay_s;
+    (void)title_id;
     error = "relance automatique indisponible ici";
     return false;
 #endif

@@ -3,17 +3,38 @@
 // transferts, et sauvegarde complète de la console (cases à cocher par catégorie).
 // Règle : un jeu en cours d'utilisation n'est jamais touché — le moteur refuse et la tâche attend.
 #include <algorithm>
+#include "core/ours.hpp"
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
+#include <ctime>
 
 #include "ui.hpp"
 #include "ui_util.hpp"
+#include "vault_flow.cpp"  // le parcours du coffre
 
 namespace app {
 
 using pbc::Json;
 using namespace ui_util;
+
+// « cette PS5 · Interne », « PS5 du salon · Interne » : noms d'endroits venus du moteur, en français ; seuls ces deux
+// mots sont traduits (jamais le nom donné à une console ou à un disque).
+static std::string place_text(const std::string& s) {
+    std::string out, part;
+    std::size_t a = 0;
+    for (;;) {
+        const std::size_t b = s.find(" · ", a);
+        part = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (part == "Interne" || part == "cette PS5") part = tr(part.c_str());
+        out += part;
+        if (b == std::string::npos) break;
+        out += " · ";
+        a = b + 4;  // « · » fait deux octets en UTF-8, plus les deux espaces
+    }
+    return out;
+}
 
 std::string Task::phase_text() const {
     const double f = phase_fraction();
@@ -37,8 +58,9 @@ constexpr int action_count = 4;
 
 // Catégories du choix des éléments (clé du moteur, libellé).
 struct Cat { const char* kind; const char* name; };
-const Cat cats[] = {{"game_ps5", N_("Jeux PS5")}, {"game_ps4", N_("Jeux PS4")}, {"app", N_("Applications")}, {"rom", "ROM"}};
-constexpr int cat_count = 4;
+const Cat cats[] = {{"game_ps5", N_("Jeux PS5")}, {"game_ps4", N_("Jeux PS4")}, {"app", N_("Applications")}, {"rom", "ROM"}, {"pkg", N_("Fichiers d'installation")}};
+constexpr int cat_count = 5;
+const char* const native_type = N_("installé (.pkg)");  // image_type d'un jeu installé par la console (moteur, scan)
 
 // Sauvegarde complète : catégories dans l'ordre de restauration.
 struct FullCat { const char* id; const char* name; const char* text; bool expert; bool on; };
@@ -46,7 +68,7 @@ const FullCat full_cats[] = {
     {"accounts", N_("Comptes"), N_("utilisateurs, identifiant de compte, activation hors ligne"), false, true},
     {"saves", N_("Sauvegardes de jeux"), N_("images chiffrées + versions lisibles"), false, true},
     {"games", N_("Jeux"), N_("leurs inscriptions (les images restent sur vos disques)"), false, true},
-    {"images", N_("Images des jeux"), N_(".ffpfsc · seulement celles qui ne sont pas déjà sur un disque"), false, false},
+    {"images", N_("Tous les jeux (images et installés)"), N_("l'interne, les clés USB, l'étendu et ceux installés par la console"), false, false},
     {"homebrew", N_("Applications homebrew et leurs données"), N_("émulateurs, profils, thèmes, BIOS (/data)"), false, true},
     {"settings", N_("Démarrage et réglages"), N_("payloads au démarrage, shadowmount, kstuff"), false, true},
     {"captures", N_("Captures et vidéos"), N_("photos, clips"), false, true},
@@ -171,11 +193,11 @@ std::vector<const Item*> Ui::tr_items() const {
     std::vector<const Item*> v;
     if (!from || (from->kind != "ps5" && from->kind != "usb" && from->kind != "internal")) return v;
     const char* kind = tr_action_ == 2 ? "game_ps5" : cats[tr_cat_].kind;  // Compresser : jeux PS5 seulement
-    for (const auto& it : snap_->items) {
-        if (it.kind != kind) continue;
-        if (from->kind != "ps5" && it.place != from->id) continue;
-        v.push_back(&it);
-    }
+    const bool pkgs = std::string(kind) == "pkg";
+    auto take = [&](const Item& it) { if (from->kind == "ps5" || it.place == from->id) v.push_back(&it); };
+    for (const auto& it : pkgs ? tr_pkgs_ : snap_->items) if (it.kind == kind) take(it);
+    // Paquets .pkg : aussi les jeux installés par la console (même clé que dans Jeux PS5 / PS4 : une seule sélection)
+    if (pkgs) for (const auto& it : snap_->items) if (it.image_type == native_type) take(it);
     std::sort(v.begin(), v.end(), [](const Item* a, const Item* b) { return a->title < b->title; });
     return v;
 }
@@ -246,7 +268,7 @@ void Ui::open_image_tools(const Item& it) {
     const std::string st = g["storage"].as_string(), ct = g["container"].as_string();
     std::vector<std::pair<std::string, std::string>> a;  // (action, libellé)
     if (st == "native") {
-        a = {{"speed", tr("Test de vitesse de lecture")}, {"native", tr("Copier / déplacer : par le menu Stockage de la PS5")}};
+        a = {{"native_send", tr("Envoyer vers…")}, {"speed", tr("Test de vitesse de lecture")}};
     } else if (st == "image" && ct == "ffpfsc") {
         a = {{"validate", tr("Vérifier l'image")}, {"repair", tr("Vérifier et réparer")}, {"uncompress", tr("Décompresser en dossier")},
              {"uncompress_exfat", tr("Décompresser en image .exfat")}, {"make_pkg", tr("Créer un paquet .pkg (Kraken)")}, {"read_only", tr("Lecture seule (ShadowMount)")},
@@ -262,6 +284,9 @@ void Ui::open_image_tools(const Item& it) {
              {"speed", tr("Test de vitesse de lecture")}, {"transfer", tr("Copier ou déplacer vers un autre disque…")}};
     }
     if (st != "native") a.insert(a.begin(), {"install", tr("Installer…")});  // le monter là où il est, ou ailleurs
+    // Désinstaller d'ici, comme dans la Bibliothèque (jamais Backup Center ni PS5 Center).
+    if (it.key.rfind("save:", 0) != 0 && it.title_id.size() == 9 && !pbc::is_ours(it.title_id) && (it.title_id.rfind("PPSA", 0) == 0 || it.title_id.rfind("CUSA", 0) == 0))
+        a.push_back({"uninstall", tr("Désinstaller de cette PS5…")});
     img_item_ = it.key;
     img_actions_.clear();
     std::vector<std::string> labels;
@@ -305,8 +330,32 @@ void Ui::load_packages() {
         if (!e.empty() || !Json::parse(body, j)) return;
         Json list = Json::array();
         for (const auto& x : j["images"].items()) if (x["container"].as_string() == "pkg") list.push(x);
-        post_ui([this, list] { pk_list_ = list; });
+        post_ui([this, list] { set_packages(list); });
     });
+}
+
+// Les paquets .pkg des disques deviennent des lignes de Transferts › Copier (catégorie « Paquets .pkg ») : on les envoie
+// vers un autre disque, le NAS, le nuage ou une autre PS5 comme le reste.
+void Ui::set_packages(const Json& list) {
+    pk_list_ = list;
+    pk_loaded_ = true;
+    tr_pkgs_.clear();
+    for (const auto& x : list.items()) {
+        Item it;
+        it.key = "pkg:" + x["path"].as_string();
+        it.kind = "pkg";
+        it.title = x["title"].as_string().empty() ? x["title_id"].as_string() : x["title"].as_string();
+        if (it.title.empty()) it.title = x["path"].as_string().substr(x["path"].as_string().rfind('/') + 1);
+        it.title_id = x["title_id"].as_string();
+        it.place = x["disk"]["id"].as_string();
+        it.image_type = ".pkg";
+        it.location = x["path"].as_string();
+        it.components.push_back({"game", ".pkg", static_cast<std::uint64_t>(x["size"].as_int())});
+        tr_pkgs_.push_back(std::move(it));
+    }
+    std::vector<std::string> gone;
+    for (const auto& k : tr_sel_) if (k.rfind("pkg:", 0) == 0 && std::none_of(tr_pkgs_.begin(), tr_pkgs_.end(), [&](const Item& i) { return i.key == k; })) gone.push_back(k);
+    for (const auto& k : gone) tr_sel_.erase(k);
 }
 
 std::string Ui::package_line(const Json& x) const {
@@ -332,13 +381,13 @@ void Ui::open_packages() {
         Json list = Json::array();
         for (const auto& x : j["images"].items()) if (x["container"].as_string() == "pkg") list.push(x);
         post_ui([this, list] {
-            pk_list_ = list;
+            set_packages(list);
             pk_at_ = now_;
             std::vector<std::pair<std::string, std::function<void()>>> acts;
             for (const auto& i : list.items()) { const Json x = i; acts.push_back({package_line(x), [this, x] { open_package(x); }}); }
             if (acts.empty()) { toast(tr("Aucun paquet .pkg sur les disques : Outils d'un jeu › Créer un paquet .pkg")); return; }
             acts.push_back({tr("Fermer"), [] {}});
-            open_actions(tr("Paquets .pkg"), std::move(acts));
+            open_actions(tr("Fichiers d'installation"), std::move(acts));
             popup_note_ = tr("Les paquets .pkg des disques de cette console (créés ici, Orbit…) : choisissez-en un pour le vérifier, le copier, le déplacer ou le supprimer.");
         });
     });
@@ -389,10 +438,10 @@ void Ui::open_install(const std::string& path, const std::string& name, std::uin
         if (p.readonly || p.id == disk_id) continue;
         const bool local = p.type == "internal" || p.type == "usb", peer = p.type == "peer";
         if (!local && !peer) continue;
-        const std::string pid = p.id, label = p.label, dir = (p.mount == "/user" || p.mount.empty() ? std::string("/data") : p.mount) + "/homebrew";
+        const std::string pid = p.id, label = place_text(p.label);
         const bool small = bytes && p.free && p.free < need;
         const std::string line = trf("L'installer sur %s", label.c_str()) + " · " + (small ? trf("%s libres · trop petit", size_text(p.free).c_str()) : p.free ? trf("%s libres", size_text(p.free).c_str()) : std::string());
-        acts.push_back({line, [this, path, name, pid, label, dir, local, small] {
+        acts.push_back({line, [this, path, name, pid, label, local, small, disk_id, bytes, pkg] {
             if (small) { toast(trf("Pas assez de place sur %s", label.c_str())); return; }
             if (!local) {  // une autre PS5 : copie vérifiée dans son dossier de jeux, montée là-bas
                 Json b = Json::object();
@@ -402,18 +451,19 @@ void Ui::open_install(const std::string& path, const std::string& name, std::uin
                 });
                 return;
             }
-            auto go = [this, path, dir](const char* mode) {
+            // Copie vérifiée puis montage ou inscription (Kraken Mount, notre Kraken, ShadowMount) : une tâche à étapes, reprise
+            // après un redémarrage du moteur (install_jobs.cpp).
+            auto go = [this, path, name, pid, disk_id, bytes, pkg](const char* mode) {
+                auto ends = [&](const char* x) { const std::size_t n = std::strlen(x); return path.size() > n && strcasecmp(path.c_str() + path.size() - n, x) == 0; };
                 Json b = Json::object();
-                b.set("type", "transfer"); b.set("source", path); b.set("target_dir", dir); b.set("mode", mode);
-                model_.command("POST", "/api/v2/images/plan", b.dump(), [this, b](const std::string& e, const std::string& resp) {
-                    Json pl;
-                    if (!e.empty()) { post_toast(e); return; }
-                    if (Json::parse(resp, pl) && !pl["ok"].as_bool(true)) { post_toast(pl["error"].as_string()); return; }
-                    model_.command("POST", "/api/v2/tasks", b.dump(), [this](const std::string& e2, const std::string&) {
-                        post_toast(e2.empty() ? tr("Ajouté aux tâches : suivez-le dans Transferts › Transferts en cours") : e2);
-                        std::lock_guard<std::mutex> l(async_mu_);
-                        pk_at_ = 0;
-                    });
+                b.set("src_place", disk_id); b.set("path", path); b.set("dst_place", pid); b.set("how", "mount");
+                b.set("as", pkg ? "pkg" : "image"); b.set("size", static_cast<std::int64_t>(bytes)); b.set("title", name);
+                b.set("dir", !pkg && !ends(".exfat") && !ends(".ffpkg") && !ends(".ffpfsc") && !ends(".ffpfs"));
+                b.set("move", std::string(mode) == "move");
+                model_.command("POST", "/api/v2/install/from", b.dump(), [this](const std::string& e, const std::string&) {
+                    post_toast(e.empty() ? tr("Installation lancée : suivez ses étapes dans Transferts en cours") : e);
+                    std::lock_guard<std::mutex> l(async_mu_);
+                    pk_at_ = 0;
                 });
             };
             open_actions(tr("Après la copie, que fait-on de l'original ?"), {
@@ -542,7 +592,29 @@ void Ui::run_image_tool(const std::string& a) {
         popup_note_ = tr("Le paquet est relu et vérifié avant d'être gardé ; l'original reste. Sans compression : plus gros, mais lu par toutes les consoles.");
         return;
     }
-    if (a == "native") { toast(tr("Jeu installé par la PS5 : Réglages › Stockage pour le déplacer, ou extrayez-le d'abord en dossier.")); return; }
+    if (a == "uninstall") {
+        for (const auto& x : snap_->items)
+            if (x.key == img_item_) {
+                const std::string detail = std::string(tr(x.image_type.c_str())) + (x.location.empty() ? std::string() : "  ·  " + x.location);
+                uninstall_flow("", "", x.title_id, x.title, detail);
+            }
+        return;
+    }
+    if (a == "native_send") {  // Transferts › Paquets .pkg, depuis cette PS5, le jeu déjà coché : NAS, nuage, autre PS5 ; copier ou déplacer
+        const auto devs = tr_devices();
+        for (int i = 0; i < static_cast<int>(devs.size()); ++i) if (devs[static_cast<std::size_t>(i)].kind == "ps5") { tr_from_ = i; break; }
+        if (tr_to_ == tr_from_) tr_to_ = tr_from_ == 0 ? 1 : 0;
+        sheet_ = false;
+        tab_ = transfers;
+        tr_screen_ = 0;
+        tr_zone_ = 1;
+        tr_action_ = 0;
+        tr_cat_ = tr_pill_ = 4;  // Paquets .pkg
+        tr_sel_ = {img_item_};
+        tr_preset_ = true;
+        toast(tr("Choisissez la destination, puis Copier ou Déplacer."));
+        return;
+    }
     if (a == "transfer") {  // Transferts, source = disque du jeu, jeu déjà coché
         const auto devs = tr_devices();
         const auto f = tr_images_.find(img_item_);
@@ -554,7 +626,9 @@ void Ui::run_image_tool(const std::string& a) {
         tr_screen_ = 0;
         tr_zone_ = 1;
         tr_action_ = 0;
+        tr_cat_ = tr_pill_ = 0;
         tr_sel_ = {img_item_};
+        tr_preset_ = true;
         toast(tr("Choisissez la destination, puis Copier ou Déplacer."));
         return;
     }
@@ -694,15 +768,48 @@ void Ui::draw_tr_main(Surface& s) {
             if (other) s.rect(x, cy, cw, ch, rgb(6, 16, 29, 150), 20);
         }
     };
+    {   // Le mode, toujours visible : « Mode simple · ≡ Mode expert » (sinon on ne trouve pas le mode expert).
+        const std::string m = tr_expert() ? tr("Mode expert · ≡ pour le mode simple") : tr("Mode simple · ≡ pour le mode expert");
+        const int mw = Surface::measure(m, small) + 40, mx = 1920 - margin - mw;
+        s.rect(mx, 140, mw, 40, rgb(255, 255, 255, 20), 20);  // charte C35 : du verre, pas de fond plein
+        s.text(font_, mx + 20, 146, m, small, rgb(185, 203, 224));
+    }
+    {   // B14 : bandeau « En cours » sous le titre dès qu'un transfert tourne (jeu, %, vitesse, temps restant, et la file).
+        const Task* cur = nullptr;
+        int queued = 0;
+        for (const auto& t : snap_->tasks) { if (t.state == "running" && !cur) cur = &t; else if (t.state == "queued") ++queued; }
+        if (cur) {
+            std::string line = cur->title.empty() ? std::string(task_kind(cur->type)) : cur->title;
+            if (cur->total) {
+                const double f = std::min(1.0, static_cast<double>(cur->done) / static_cast<double>(cur->total));
+                line += " · " + std::to_string(static_cast<int>(f * 100)) + " %";
+                if (cur->speed > 0) line += trf(" · %s/s · reste %s", size_text(static_cast<std::uint64_t>(cur->speed)).c_str(), duration_text(static_cast<double>(cur->total - std::min(cur->done, cur->total)) / cur->speed).c_str());
+            }
+            if (queued) line += " · " + trf("et %d en attente", queued);
+            const int bx = margin, bwid = 1920 - 2 * margin;
+            s.rect(bx, 200, bwid, 46, rgb(11, 26, 46), 23);
+            spinner(s, bx + 30, 223, 12);
+            s.text(font_, bx + 56, 210, std::string(tr("EN COURS")) + " · " + line, small, color::text, bwid - 80);
+        }
+    }
     // Aéré : titres de section un peu plus loin des cartes, plus d'espace entre DEPUIS, VERS et QUE FAIRE.
-    const int y_from = 262, y_to = y_from + 30 + rows_h + 24, y_act = y_to + 30 + rows_h + 24;
-    row(tr("DEPUIS"), y_from, 0, tr_from_);
-    row(tr("VERS"), y_to, 1, tr_to_);
+    // B13 phase 2 (maquette « Quoi, puis Vers où ») : en mode simple, « Depuis » se déduit (cette PS5, tous ses disques) ;
+    // ≡ Actions › Choisir d'où ça part… pour un NAS ou une autre PS5. La rangée VERS OÙ ? remonte à sa place.
+    const bool simple = !tr_expert() && !tr_from_set_;
+    if (simple) for (int i = 0; i < n; ++i) if (devs[static_cast<std::size_t>(i)].kind == "ps5") { tr_from_ = i; break; }
+    if (simple && tr_zone_ == 0) tr_zone_ = 1;
+    const int y_from = 262, y_to = simple ? y_from : y_from + 30 + rows_h + 24, y_act = y_to + 30 + rows_h + 24;
+    if (!simple) row(tr("DEPUIS"), y_from, 0, tr_from_);
+    row(simple ? tr("VERS OÙ ?") : tr("VERS"), y_to, 1, tr_to_);
+    if (simple) s.text(font_, margin + Surface::measure(tr("VERS OÙ ?"), small) + 24, y_to, tr("depuis cette PS5, tous ses disques · ≡ pour partir d'ailleurs"), small, color::muted);
     s.text(font_, margin, y_act, tr("QUE FAIRE ?"), small, color::accent);
-    const int aw = (1920 - 2 * margin - 3 * gap) / 4, ah = lines > 1 ? 96 : 128;
-    for (int i = 0; i < action_count; ++i) {
+    // B13 : mode simple par défaut, Copier et Déplacer seulement (deux grandes cartes) ; le reste dans le mode expert.
+    const bool expert = tr_expert();
+    const int shown = expert ? action_count : 2, slot = expert ? 1 : 2;
+    const int aw0 = (1920 - 2 * margin - 3 * gap) / 4, aw = slot * aw0 + (slot - 1) * gap, ah = lines > 1 ? 96 : 128;
+    for (int i = 0; i < shown; ++i) {
         const int x = margin + i * (aw + gap), y = y_act + 30;
-        const bool focus = tr_zone_ == 2 && tr_action_ == i, chosen = tr_action_ == i;
+        const bool focus = tr_zone_ == 2 && tr_action_ == i, chosen = focus;  // un seul cadre à l écran : l action choisie n est plus encadrée quand le curseur est ailleurs (bug revu le 28/11)
         card_frame(s, x, y, aw, ah, focus, chosen);
         s.text(font_, x + 22, y + 18, tr(actions[i].name), large, color::text);
         s.text(font_, x + 22, y + 62, tr(actions[i].text), small, color::muted, aw - 44);
@@ -710,10 +817,14 @@ void Ui::draw_tr_main(Surface& s) {
     // En bas : sauvegarde complète et transferts en cours.
     int running = 0, waiting = 0;
     for (const auto& t : snap_->tasks) { if (t.state == "running") ++running; else if (active(t.state)) ++waiting; }
-    const int by = y_act + 30 + ah + 22, bw = (1920 - 2 * margin - 3 * gap) / 4, bh = lines > 1 ? 92 : 112;
+    const int by = y_act + 30 + ah + 22, bw0 = (1920 - 2 * margin - 3 * gap) / 4, bh = lines > 1 ? 92 : 112;
+    const int bw = expert ? bw0 : (1920 - 2 * margin - 2 * gap) / 3;  // mode simple : sauvegarde complète, paquets, en cours
+    (void)slot;
     if (now_ - pk_at_ > 10000) load_packages();
-    for (int i = 0; i < 4; ++i) {
-        const int x = margin + i * (bw + gap);
+    const std::vector<int> bottom = expert ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{0, 2, 3};
+    for (std::size_t bi = 0; bi < bottom.size(); ++bi) {
+        const int i = bottom[bi];
+        const int x = margin + static_cast<int>(bi) * (bw + gap);
         const bool focus = tr_zone_ == 3 && tr_opt_ == i;
         card_frame(s, x, by, bw, bh, focus);  // même bulle que les actions au-dessus
         if (i == 0) {
@@ -726,8 +837,8 @@ void Ui::draw_tr_main(Surface& s) {
             std::uint64_t total = 0;
             int n = 0;
             for (const auto& x : pk_list_.items()) { ++n; total += static_cast<std::uint64_t>(x["size"].as_int()); }
-            s.text(font_, x + 24, by + (bh - 74) / 2, tr("Paquets .pkg"), large, color::text, bw - 48);
-            s.text(font_, x + 24, by + (bh - 74) / 2 + 44, n ? trf("%d paquet(s) · %s", n, size_text(total).c_str()) : std::string(tr("aucun paquet sur les disques")), small, color::muted, bw - 48);
+            s.text(font_, x + 24, by + (bh - 74) / 2, tr("Fichiers d'installation"), large, color::text, bw - 48);  // les .pkg : réinstaller sans retélécharger
+            s.text(font_, x + 24, by + (bh - 74) / 2 + 44, n ? trf("%d fichier(s) d'installation (.pkg) · %s", n, size_text(total).c_str()) : std::string(pk_loaded_ ? tr("aucun sur les disques : ils servent à réinstaller un jeu sans le retélécharger") : tr("Recherche des paquets…")), small, color::muted, bw - 48);
         } else {
             const std::string b = trf("%d en cours · %d en attente", running, waiting);
             s.text(font_, x + 24, by + (bh - 74) / 2, tr("Transferts en cours"), large, color::text, bw - 120);
@@ -735,11 +846,11 @@ void Ui::draw_tr_main(Surface& s) {
             if (running) spinner(s, x + bw - 60, by + bh / 2, 20);
         }
     }
-    if (tr_zone_ == 0 && tr_open_[0] >= 0) draw_footer(s, {{0, tr("Choisir la source")}, {2, tr("Ajouter un service")}, {3, tr("Inverser")}, {1, tr("Refermer")}});
-    else if (tr_zone_ == 0) draw_footer(s, {{0, tr("Ouvrir / choisir")}, {2, tr("Ajouter un service")}, {3, tr("Inverser")}, {-1, tr("Bas : destination")}});
-    else if (tr_zone_ == 1) draw_footer(s, {{0, tr_open_[1] >= 0 ? tr("Choisir la destination") : tr("Ouvrir / choisir")}, {2, tr("Ajouter un service")}, {3, tr("Inverser")}, {1, tr_open_[1] >= 0 ? tr("Refermer") : tr("Retour")}});
-    else if (tr_zone_ == 2) draw_footer(s, {{0, tr_action_ == 3 ? tr("Ouvrir la synchronisation") : tr("Choisir les éléments")}, {3, tr("Inverser")}, {1, tr("Retour")}});
-    else draw_footer(s, {{0, tr("Ouvrir")}, {1, tr("Retour")}});
+    if (tr_zone_ == 0 && tr_open_[0] >= 0) draw_footer(s, {{0, tr("Choisir la source")}, {2, tr("Ajouter un service")}, {3, tr("Inverser")}, {-1, tr("Options : actions")}, {1, tr("Refermer")}});
+    else if (tr_zone_ == 0) draw_footer(s, {{0, tr("Ouvrir / choisir")}, {2, tr("Ajouter un service")}, {3, tr("Inverser")}, {-1, tr("Options : actions")}});
+    else if (tr_zone_ == 1) draw_footer(s, {{0, tr_open_[1] >= 0 ? tr("Choisir la destination") : tr("Ouvrir / choisir")}, {2, tr("Ajouter un service")}, {-1, tr("Options : actions")}, {1, tr_open_[1] >= 0 ? tr("Refermer") : tr("Retour")}});
+    else if (tr_zone_ == 2) draw_footer(s, {{0, tr_action_ == 3 ? tr("Ouvrir la synchronisation") : tr("Choisir les éléments")}, {3, tr("Inverser")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else draw_footer(s, {{0, tr("Ouvrir")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
 }
 
 void Ui::draw_tr_choice(Surface& s) {
@@ -756,14 +867,14 @@ void Ui::draw_tr_choice(Surface& s) {
     for (int i = 0; i < cat_count; ++i) {
         if (tr_action_ == 2 && i) break;
         int count = 0;
-        for (const auto& it : snap_->items) if (it.kind == cats[i].kind) ++count;
+        for (const auto& it : i == 4 ? tr_pkgs_ : snap_->items) if (it.kind == cats[i].kind) ++count;
+        if (i == 4) for (const auto& it : snap_->items) if (it.image_type == native_type) ++count;  // jeux installés (.pkg)
         char b[64];
         std::snprintf(b, sizeof b, "%s · %d", tr(cats[i].name), count);
         const int w = Surface::measure(b, body) + 40;
         const bool on = tr_cat_ == i, focus = tr_zone_ == 0 && tr_pill_ == i;
-        s.rect(x, py, w, 48, on ? color::text : color::panel2, 24);
-        if (focus) s.outline(x - 4, py - 4, w + 8, 56, color::accent, 28, 3);
-        s.text(font_, x + 20, py + 11, b, body, on ? color::bg : color::text);
+        pill(s, x, py + 2, w, 44, b, on);
+        if (focus) s.outline(x - 4, py - 2, w + 8, 52, color::accent, 26, 3);
         x += w + 14;
     }
     {
@@ -783,6 +894,7 @@ void Ui::draw_tr_choice(Surface& s) {
     if (items.empty()) {
         s.rect(lx, ly, lw, 180, color::panel, 20);
         s.text(font_, lx + 32, ly + 40, from.kind == "switch" || from.kind == "ftp" ? tr("Le contenu de cet appareil se choisit dans sa synchronisation (Transferts › Synchroniser).") : tr("Rien de ce type sur cet appareil."), body, color::muted, lw - 64);
+        s.text(font_, lx + 32, ly + 96, tr("≡ Parcourir les fichiers du disque pour choisir n'importe quels fichiers."), small, color::accent, lw - 64);
     }
     for (int i = tr_top_; i < static_cast<int>(items.size()) && i < tr_top_ + vis; ++i) {
         const Item& it = *items[static_cast<std::size_t>(i)];
@@ -813,7 +925,7 @@ void Ui::draw_tr_choice(Surface& s) {
             else if (g["mounted"].as_bool()) sub += std::string(" · ") + tr("monté");
         } else {
             sub = place;
-            if (!it.image_type.empty()) sub += " · " + it.image_type;
+            if (!it.image_type.empty()) sub += " · " + std::string(tr(it.image_type.c_str()));
         }
         s.text(font_, tx, y + 50, sub, small, color::muted, tw);
         const std::string sz = size_text(item_bytes(it, tr_saves_));
@@ -849,6 +961,7 @@ void Ui::draw_tr_choice(Surface& s) {
     std::uint64_t total = 0;
     int count = 0;
     for (const auto& it : snap_->items) if (tr_sel_.count(it.key)) { total += item_bytes(it, tr_saves_); ++count; }
+    for (const auto& it : tr_pkgs_) if (tr_sel_.count(it.key)) { total += item_bytes(it, true); ++count; }
     const int sy = 922, sh = 76;
     s.rect(margin, sy - 12, 1920 - 2 * margin, sh + 4, rgb(11, 26, 46), 18);
     const std::string b = count > 1 ? trf("%d éléments · %s → %s", count, size_text(total).c_str(), to.name.c_str())
@@ -864,39 +977,77 @@ void Ui::draw_tr_choice(Surface& s) {
     s.rect(gx, sy + 2, gw, 52, count && !tight ? color::accent2 : rgb(34, 52, 77), 26);
     if (focus) s.outline(gx - 4, sy - 2, gw + 8, 60, color::accent, 30, 3);
     s.text(font_, gx + 40, sy + 13, go, body, color::text);
-    if (tr_zone_ == 1) draw_footer(s, {{0, tr("Cocher")}, {-1, tr("Droite : options")}, {-1, tr("Bas : bouton Lancer")}, {1, tr("Retour")}});
+    if (tr_zone_ == 1) draw_footer(s, {{0, tr("Cocher")}, {2, tr("Catégorie suivante")}, {-1, tr("Options : actions")}, {-1, tr("Bas : bouton Lancer")}, {1, tr("Retour")}});
     else if (tr_zone_ == 2 && tr_opt_ == 0 && (tr_compress_ || tr_action_ == 2)) draw_footer(s, {{0, tr_action_ == 2 ? tr("Format") : tr("Choisir")}, {3, tr("Format")}, {1, tr("Retour")}});
     else draw_footer(s, {{0, tr_zone_ == 3 ? tr("Lancer") : tr("Choisir")}, {1, tr("Retour")}});
 }
 
-void Ui::draw_tr_progress(Surface& s) {
-    std::vector<const Task*> list;
-    int running = 0, waiting = 0;
-    for (const auto& t : snap_->tasks) if (active(t.state)) { list.push_back(&t); if (t.state == "running") ++running; else ++waiting; }
-    for (const auto& t : snap_->tasks) if (!active(t.state) && list.size() < 7) list.push_back(&t);
-    s.text(font_, margin, 112, tr("Transferts en cours"), title, color::text);
-    const std::string b = trf("%d en cours · %d en attente · ils continuent même si l'app est fermée", running, waiting);
-    s.text(font_, margin, 178, b, body, color::muted);
-    tr_task_ = std::min(tr_task_, std::max(0, static_cast<int>(list.size()) - 1));
-    const int w = 1920 - 2 * margin, h = 106;
-    if (list.empty()) {
-        s.rect(margin, 250, w, 140, color::panel, 20);
-        s.text(font_, margin + 32, 300, tr("Aucun transfert pour l'instant."), body, color::muted);
+// Gestionnaire des transferts (B14, maquette docs/maquettes/transferts-gestionnaire.html) : quatre onglets, □ pour passer
+// de l'un à l'autre. En attente : dans l'ordre où ils partiront (« Passer en premier » d'abord). Rien de lourd ici : la
+// liste vient de l'instantané déjà lu (snap_->tasks), filtrée à chaque image sans copie.
+int Ui::tr_mgr_tab() const {
+    if (tr_tab_ >= 0) return tr_tab_;
+    bool run = false, wait = false;
+    for (const auto& t : snap_->tasks) { if (t.state == "running" || t.state == "paused") run = true; else if (t.state == "queued") wait = true; }
+    return run ? 0 : wait ? 1 : 2;
+}
+
+std::vector<const Task*> Ui::tr_mgr_list(int tab) const {
+    std::vector<const Task*> v;
+    for (const auto& t : snap_->tasks) {
+        const bool in = tab == 0 ? (t.state == "running" || t.state == "paused") : tab == 1 ? t.state == "queued"
+                      : tab == 2 ? (t.state == "done" || t.state == "cancelled") : t.state == "failed";
+        if (in) v.push_back(&t);
     }
-    for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+    if (tab == 1) std::stable_sort(v.begin(), v.end(), [](const Task* x, const Task* y) { return x->first > y->first; });
+    if (tab >= 2) std::reverse(v.begin(), v.end());  // les plus récents en haut
+    return v;
+}
+
+void Ui::draw_tr_progress(Surface& s) {
+    const int tab = tr_mgr_tab();
+    const auto list = tr_mgr_list(tab);
+    int count[4] = {0, 0, 0, 0};
+    for (const auto& t : snap_->tasks)
+        ++count[t.state == "running" || t.state == "paused" ? 0 : t.state == "queued" ? 1 : t.state == "failed" ? 3 : 2];
+    s.text(font_, margin, 112, tr("Transferts en cours"), title, color::text);
+    s.text(font_, margin, 178, tr("Ils continuent même si l'app est fermée."), body, color::muted);
+    {   // Onglets, à droite du titre (comme les vues de Sauvegarde complète).
+        static const char* names[] = {N_("En cours (%d)"), N_("En attente (%d)"), N_("Terminés (%d)"), N_("Échecs (%d)")};
+        std::string lab[4];
+        int x = 1920 - margin;
+        for (int i = 0; i < 4; ++i) { lab[i] = trf(names[i], count[i]); x -= Surface::measure(lab[i], body) + 40 + 12; }
+        x += 12;
+        for (int i = 0; i < 4; ++i) {
+            const int w = Surface::measure(lab[i], body) + 40;
+            const bool on = tab == i;
+            pill(s, x, 126, w, 44, lab[i], on, !on && i == 3 && count[3] ? color::bad : 0);
+            x += w + 12;
+        }
+    }
+    tr_task_ = std::min(tr_task_, std::max(0, static_cast<int>(list.size()) - 1));
+    const int w = 1920 - 2 * margin, h = 106, rows = 6;
+    if (list.empty()) {
+        static const char* none[] = {N_("Rien ne tourne en ce moment."), N_("Rien en attente."), N_("Aucun transfert terminé."), N_("Aucun échec.")};
+        s.rect(margin, 250, w, 140, color::panel, 20);
+        s.text(font_, margin + 32, 300, tr(none[tab]), body, color::muted);
+    }
+    const int top = std::max(0, tr_task_ - (rows - 1));
+    for (int i = top; i < static_cast<int>(list.size()) && i < top + rows; ++i) {
         const Task& t = *list[static_cast<std::size_t>(i)];
-        const int y = 240 + i * (h + 12);
-        if (y + h > 990) break;
+        const int y = 240 + (i - top) * (h + 12);
         const bool focus = tr_task_ == i;
         s.rect(margin, y, w, h, focus ? color::panel2 : color::panel, 18);
         s.outline(margin, y, w, h, focus ? color::accent : color::line, 18, focus ? 3 : 1);
         const Item* it = nullptr;
         for (const auto& x : snap_->items) if (x.key == t.item) it = &x;
         int tx = margin + 24;
+        if (tab == 1) { const std::string n = std::to_string(i + 1) + "."; s.text(font_, tx, y + 32, n, large, color::muted); tx += 64; }
         if (it) { cover(s, *it, tx, y + 13, h - 26, false); tx += h; }
         s.text(font_, tx, y + 14, t.title.empty() ? std::string(task_kind(t.type)) : t.title, body, color::text, 900);
         const bool ph = t.state == "running" && t.phase_fraction() >= 0;  // vérification : sa propre barre
         std::string sub = std::string(task_kind(t.type)) + " · " + (ph ? t.phase_text() : t.state == "running" && !t.step.empty() ? t.step : std::string(state_name(t.state)));
+        if (t.state == "queued" && t.first) sub += " · " + std::string(tr("passe en premier"));
         if (!t.error.empty()) sub += " · " + t.error;
         s.text(font_, tx, y + 48, sub, small, t.state == "failed" ? color::bad : color::muted, 900);
         const int px = margin + w - 560, pw = 400;
@@ -919,20 +1070,73 @@ void Ui::draw_tr_progress(Surface& s) {
         }
         if (t.state == "running") spinner(s, margin + w - 60, y + h / 2, 18);
     }
-    {   // Triangle : « Annuler » sur un transfert en cours, « Retirer de la liste » sur un terminé ; Options : vider les terminés.
-        const bool fin = tr_task_ < static_cast<int>(list.size()) && !active(list[static_cast<std::size_t>(tr_task_)]->state);
-        int finished = 0;
-        for (const auto& t : snap_->tasks) if (!active(t.state)) ++finished;
-        const std::string clear = trf("Options : vider les terminés (%d)", finished);
-        (void)clear;
-        if (fin) draw_footer(s, {{-1, tr("Options : retirer, vider")}, {1, tr("Retour")}});
-        else draw_footer(s, {{3, tr("Pause / reprendre")}, {-1, tr("Options : arrêter la tâche…")}, {1, tr("Retour")}});
+    if (static_cast<int>(list.size()) > rows) s.text(font_, margin, 240 + rows * (h + 12) + 4, trf("%d en tout : Haut / bas pour les voir", static_cast<int>(list.size())), small, color::muted);
+    // Charte : ✕ l'action de la ligne, △ Passer en premier, □ onglet suivant, ≡ Actions, ○ Retour.
+    const Task* cur = tr_task_ < static_cast<int>(list.size()) ? list[static_cast<std::size_t>(tr_task_)] : nullptr;
+    const char* x = !cur ? nullptr : cur->state == "paused" ? tr("Reprendre") : cur->state == "running" || cur->state == "queued" ? tr("Pause")
+                  : cur->state == "failed" || cur->state == "cancelled" ? tr("Refaire") : tr("Détails");
+    if (x && cur->state == "queued") draw_footer(s, {{0, x}, {3, tr("Passer en premier")}, {2, tr("Onglet suivant")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else if (x) draw_footer(s, {{0, x}, {2, tr("Onglet suivant")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else draw_footer(s, {{2, tr("Onglet suivant")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+}
+
+// ≡ Actions du gestionnaire : d'abord la ligne choisie, puis toute la liste.
+void Ui::tr_mgr_menu(const Task* cur) {
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    if (cur && (cur->type == "files_copy" || cur->type == "files_move") && (cur->state == "cancelled" || cur->state == "failed")) {
+        const Task t = *cur;
+        acts.push_back({tr("Que faire de cette copie ?…"), [this, t] { files_task_menu(t); }});
     }
+    if (cur && cur->state == "running" && cur->phase == "verify") { const Task t = *cur; acts.push_back({tr("Vérification…"), [this, t] { verify_menu(t); }}); }
+    if (cur) { const Task t = *cur; acts.push_back({tr("Détails"), [this, t] { task_details(t); }}); }
+    if (cur && (cur->state == "failed" || cur->state == "paused")) { const std::string id = cur->id; acts.push_back({cur->state == "failed" ? tr("Refaire") : tr("Reprendre"), [this, id] { model_.command("POST", "/api/v2/tasks/" + id + "/resume", "{}"); }}); }
+    if (cur && active(cur->state)) {
+        const std::string id = cur->id, name = cur->title;
+        acts.push_back({tr("Annuler la tâche…"), [this, id, name] {
+            open_actions(trf("Arrêter « %s » ?", name.c_str()), {
+                {tr("Oui, arrêter la tâche"), [this, id] { model_.command("POST", "/api/v2/tasks/" + id + "/cancel", "{}"); post_toast(tr("Tâche arrêtée")); }},
+                {tr("Non, continuer"), [] {}},
+            });
+            popup_note_ = tr("Ce qui est déjà copié reste vérifié ; la tâche pourra être relancée.");
+        }});
+    }
+    if (cur && !active(cur->state)) { const std::string id = cur->id; acts.push_back({tr("Retirer de la liste"), [this, id] { model_.command("POST", "/api/v2/tasks/" + id + "/remove", "{}"); }}); }
+    std::vector<std::string> to_pause, to_resume;
+    int finished = 0;
+    for (const auto& t : snap_->tasks) {
+        if (t.state == "running" || t.state == "queued") to_pause.push_back(t.id);
+        else if (t.state == "paused") to_resume.push_back(t.id);
+        else if (!active(t.state)) ++finished;
+    }
+    if (!to_pause.empty()) acts.push_back({trf("Tout mettre en pause (%d)", static_cast<int>(to_pause.size())), [this, to_pause] {
+        for (const auto& id : to_pause) model_.command("POST", "/api/v2/tasks/" + id + "/pause", "{}");
+        post_toast(tr("Transferts en pause"));
+    }});
+    if (!to_resume.empty()) acts.push_back({trf("Tout reprendre (%d)", static_cast<int>(to_resume.size())), [this, to_resume] {
+        for (const auto& id : to_resume) model_.command("POST", "/api/v2/tasks/" + id + "/resume", "{}");
+        post_toast(tr("Transferts repris"));
+    }});
+    if (finished) acts.push_back({trf("Vider les terminés (%d)", finished), [this, finished] {
+        open_actions(tr("Vider les transferts terminés ?"), {
+            {trf("Oui, retirer les %d terminés de la liste", finished), [this] {
+                for (const char* st : {"done", "failed", "cancelled"})
+                    model_.command("POST", "/api/v2/tasks/clear", std::string("{\"state\":\"") + st + "\"}", [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+                post_toast(tr("Transferts terminés retirés de la liste"));
+                tr_task_ = 0;
+            }},
+            {tr("Annuler"), [] {}},
+        });
+        popup_note_ = tr("Seulement la liste : rien n'est retiré des disques. Les transferts en cours ne sont pas touchés.");
+    }});
+    if (!acts.empty()) open_actions(cur ? cur->title : std::string(tr("Transferts")), std::move(acts));
 }
 
 void Ui::draw_tr_full(Surface& s) {
     if (!tr_full_loading_ && (!tr_full_loaded_ || now_ - tr_full_loaded_ > (tr_full_info_["computing"].as_bool() || !tr_full_info_.is_object() ? 3000u : 60000u))) {
         tr_full_loading_ = true;
+        if (!tr_full_loaded_)  // 29/11 : les listes à cocher calculées d'avance (sinon le premier ✕ tombait sur « calcul en cours »)
+            for (const char* c : {"images", "homebrew", "saves", "captures", "accounts"})
+                model_.command("GET", std::string("/api/v2/fullbackup/details?cat=") + c, "", [](const std::string&, const std::string&) {});
         tr_full_loaded_ = now_;
         model_.command("GET", "/api/v2/fullbackup", "", [this](const std::string& e, const std::string& body) {
             Json j;
@@ -942,7 +1146,8 @@ void Ui::draw_tr_full(Surface& s) {
             has_pending_full_info_ = true;
         });
     }
-    s.text(font_, margin, 112, tr("TRANSFERTS · SAUVEGARDE COMPLÈTE"), small, color::accent);
+    // B22 : le fil d'Ariane suit le chemin (ouvert depuis Sauvegardes : ○ y ramène)
+    s.text(font_, margin, 112, tab_ == backups ? tr("SAUVEGARDES · SAUVEGARDE COMPLÈTE") : tr("TRANSFERTS · SAUVEGARDE COMPLÈTE"), small, color::accent);
     s.text(font_, margin, 140, tr("Tout ce qui est à vous sur cette PS5"), title, color::text);
     s.text(font_, margin, 206, tr("Cochez ce que vous voulez garder. Après une remise à zéro, rouvrez l'app : tout revient dans le bon ordre."), body, color::muted);
     static const char* modes[] = {N_("Sauvegarder"), N_("Restaurer"), N_("Vers une autre PS5")};
@@ -952,11 +1157,11 @@ void Ui::draw_tr_full(Surface& s) {
         const int w = Surface::measure(tr(modes[i]), body) + 40;
         mx -= w;
         const bool on = tr_full_mode_ == i, focus = tr_zone_ == 0 && on;
-        s.rect(mx, 268, w, 48, on ? color::text : color::panel2, 24);
-        if (focus) s.outline(mx - 4, 264, w + 8, 56, color::accent, 28, 3);
-        s.text(font_, mx + 20, 279, tr(modes[i]), body, on ? color::bg : color::text);
+        pill(s, mx, 270, w, 44, tr(modes[i]), on);
+        if (focus) s.outline(mx - 4, 266, w + 8, 52, color::accent, 26, 3);
         mx -= 12;
     }
+    if (tr_full_mode_ == 1) { draw_tr_full_restore(s); return; }
     const int gap = 18, cw = (1920 - 2 * margin - gap) / 2, ch = 96, y0 = 340;
     std::uint64_t total = 0;
     int checked = 0;
@@ -966,7 +1171,14 @@ void Ui::draw_tr_full(Surface& s) {
         const bool on = !tr_full_off_.count(i), focus = tr_zone_ == 1 && tr_full_ == i;
         const Json& info = tr_full_info_["categories"][c.id];
         const bool known = info.is_object();
-        if (on && known) { total += static_cast<std::uint64_t>(info["bytes"].as_int()); }
+        if (on && known) {
+            std::uint64_t b = static_cast<std::uint64_t>(info["bytes"].as_int());
+            for (const auto& [p, sz] : tr_full_excl_) {  // B21 : ce qui est décoché, catégorie par catégorie
+                const bool mine = std::string(c.id) == "homebrew" ? p[0] == '/' : p.rfind(std::string(c.id) + ":", 0) == 0;
+                if (mine) b -= std::min(b, sz);
+            }
+            total += b;
+        }
         if (on) ++checked;
         s.rect(x, y, cw, ch, focus ? color::panel2 : color::panel, 18);
         s.outline(x, y, cw, ch, focus ? color::accent : color::line, 18, focus ? 3 : 1);
@@ -976,7 +1188,20 @@ void Ui::draw_tr_full(Surface& s) {
             for (int d = 0; d < 13; ++d) s.rect(x + 36 + d, y + ch / 2 + 2 - d, 4, 4, color::text, 2);
         }
         s.text(font_, x + 84, y + 14, tr(c.name), large, color::text, cw - 220);
-        const std::string detail = known && !info["detail"].as_string().empty() ? info["detail"].as_string() : std::string(tr(c.text));
+        std::string detail = known && !info["detail"].as_string().empty() ? info["detail"].as_string() : std::string(tr(c.text));
+        if (known && std::string(c.id) == "images" && info["where"].is_object()) {  // B20 : tous les jeux, le vrai total par endroit
+            const Json& w = info["where"];
+            detail = trf("%d jeu(x) · interne %s · disques externes %s · installés par la console %s · paquets .pkg %s", static_cast<int>(info["count"].as_int()),
+                         size_text(static_cast<std::uint64_t>(w["internal"].as_int())).c_str(), size_text(static_cast<std::uint64_t>(w["usb"].as_int())).c_str(),
+                         size_text(static_cast<std::uint64_t>(w["installed"].as_int())).c_str(), size_text(static_cast<std::uint64_t>(w["pkg"].as_int())).c_str());
+        }
+        int n_out = 0;  // B21 : décochés dans cette catégorie
+        for (const auto& [p, sz] : tr_full_excl_) n_out += std::string(c.id) == "homebrew" ? p[0] == '/' : p.rfind(std::string(c.id) + ":", 0) == 0;
+        if (known && n_out) detail = trf("%d élément(s) décoché(s)", n_out) + " · " + detail;
+        else if (known && info["big"].size())  // le plus gros dossier : Détails pour l'écarter
+            detail += " · " + trf("le plus gros : %s (%s)", info["big"][0]["id"].as_string().c_str(), size_text(static_cast<std::uint64_t>(info["big"][0]["bytes"].as_int())).c_str());
+        if (known && info["secrets"].as_int())  // jetons, mots de passe : jamais copiés, à ressaisir
+            detail += " · " + trf("%d identifiant(s) non copié(s)", static_cast<int>(info["secrets"].as_int()));
         s.text(font_, x + 84, y + 56, detail, small, c.expert ? color::warn : color::muted, cw - 260);
         std::string sz = known ? size_text(static_cast<std::uint64_t>(info["bytes"].as_int())) : std::string("…");
         s.text(font_, x + cw - 28 - Surface::measure(sz, body), y + 32, sz, body, color::text);
@@ -990,7 +1215,15 @@ void Ui::draw_tr_full(Surface& s) {
     const std::string b = checked > 1 ? trf("%d catégories · %s → %s / PBC Backup / Cette PS5", checked, total ? size_text(total).c_str() : tr("taille en calcul"), dest.c_str())
                                       : trf("%d catégorie · %s → %s / PBC Backup / Cette PS5", checked, total ? size_text(total).c_str() : tr("taille en calcul"), dest.c_str());
     s.text(font_, margin + 28, by + 22, b, body, color::text, bw - 700);
-    s.text(font_, margin + 28, by + 62, tr("Une seule sauvegarde datée, vérifiée fichier par fichier."), small, color::muted, bw - 700);
+    {   // place libre et durée estimée (vitesse mesurée vers cette destination, sinon une valeur prudente)
+        const TrDevice* dv = tr_to_ < static_cast<int>(devs.size()) ? &devs[static_cast<std::size_t>(tr_to_)] : nullptr;
+        const bool tight = dv && dv->has_free && total > dv->free;
+        double bps = dv ? tr_full_info_["speeds"][dv->id].as_number() : 0;
+        if (bps < 1e5) bps = 30e6;
+        std::string l2 = tight ? trf("Pas assez de place : %s libres", size_text(dv->free).c_str()) : std::string(tr_full_info_["vault"].as_bool() ? tr("Avec le coffre : connexions gardées.") : tr_full_info_.has("vault") ? tr("Sans coffre : connexions pas gardées.") : "") + " " + tr("Une seule sauvegarde datée, vérifiée fichier par fichier.");
+        if (!tight && total) l2 = trf("≈ %s", duration_text(static_cast<double>(total) / bps).c_str()) + (dv && dv->has_free ? " · " + trf("%s libres", size_text(dv->free).c_str()) : std::string()) + " · " + l2;
+        s.text(font_, margin + 28, by + 62, l2, small, tight ? color::warn : color::muted, bw - 700);
+    }
     const char* go = tr_full_mode_ == 0 ? tr("Tout sauvegarder") : tr_full_mode_ == 1 ? tr("Restaurer") : tr("Transférer");
     const int gw = Surface::measure(go, body) + 80, gx = margin + bw - 28 - gw;
     const char* pick = tr("Destination…");
@@ -1001,8 +1234,10 @@ void Ui::draw_tr_full(Surface& s) {
     s.rect(gx, by + 29, gw, 52, color::accent2, 26);
     if (tr_zone_ == 2 && tr_opt_ == 1) s.outline(gx - 4, by + 25, gw + 8, 60, color::accent, 30, 3);
     s.text(font_, gx + 40, by + 41, go, body, color::text);
-    if (tr_zone_ == 1) draw_footer(s, {{0, tr("Cocher / décocher")}, {-1, tr("Bas : bouton Lancer")}, {1, tr("Retour")}});
-    else draw_footer(s, {{0, tr("Choisir")}, {-1, tr("Gauche / droite")}, {1, tr("Retour")}});
+    const char* next_mode = tr(modes[(tr_full_mode_ + 1) % 3]);
+    if (tr_zone_ == 1) draw_footer(s, {{0, tr("Cocher / décocher")}, {3, go}, {2, next_mode}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else if (tr_zone_ == 2) draw_footer(s, {{0, tr("Choisir")}, {3, go}, {2, next_mode}, {1, tr("Retour")}});
+    else draw_footer(s, {{0, tr("Choisir")}, {2, next_mode}, {1, tr("Retour")}});
 }
 
 // ---- Depuis un NAS : choisir des sauvegardes et les remettre sur la PS5 --------------------------
@@ -1125,7 +1360,7 @@ void Ui::tr_restore_launch() {
     }
     if (!queued && !saves_only) { toast(tr("Cochez au moins une sauvegarde.")); return; }
     tr_sel_.clear();
-    tr_screen_ = 2;
+    tr_screen_ = 2; tr_tab_ = -1;
     tr_task_ = 0;
     if (saves_only) toast(queued ? tr("Restaurations lancées ; les saves seules se remettent depuis l'onglet Parties.") : tr("Ce sont des saves : remettez-les sur un compte depuis l'onglet Parties."));
     else toast(queued > 1 ? tr("Restaurations ajoutées à la file") : tr("Restauration ajoutée à la file"));
@@ -1140,7 +1375,46 @@ void Ui::tr_launch() {
     std::vector<std::string> keys(tr_sel_.begin(), tr_sel_.end());
     if (keys.empty()) { toast(tr("Cochez au moins un élément.")); return; }
     static const char* modes[] = {"copy", "move"};
+    int natives = 0;
+    std::vector<std::pair<std::string, std::string>> moving;  // Déplacer des jeux installés : numéro, titre (une confirmation pour tous)
     for (const auto& key : keys) {
+        // Jeu installé par la console depuis un .pkg : il part en paquet « Titre [ID].pkg » (copie seulement, jamais retiré).
+        const Item* native = nullptr;
+        for (const auto& it : snap_->items) if (it.key == key && it.image_type == native_type) native = &it;
+        if (key.rfind("pkg:", 0) == 0) {  // un paquet .pkg d'un disque
+            const std::string path = key.substr(4);
+            if (tr_action_ == 2) { toast(tr("Un paquet .pkg est déjà compressé : copiez-le ou déplacez-le.")); continue; }
+            if (to.kind == "ps5") { toast(tr("Choisissez un disque précis, le NAS, le nuage ou une autre PS5.")); continue; }
+            Json b = Json::object();
+            if (to.kind == "internal" || to.kind == "usb") {  // un disque d'ici : copie (ou déplacement) vérifiée
+                std::string mount;
+                for (const auto& p : snap_->places) if (p.id == to.id) mount = p.mount;
+                b.set("type", "transfer"); b.set("source", path); b.set("target_dir", (mount == "/user" ? std::string("/data") : mount) + "/homebrew");
+                b.set("mode", tr_action_ == 1 ? "move" : "copy");
+                model_.command("POST", "/api/v2/tasks", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+            } else {  // NAS, nuage, autre PS5 : copie vérifiée, l'original reste
+                b.set("path", path); b.set("place", to.id);
+                model_.command("POST", "/api/v2/packages/send", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+            }
+            ++natives;
+            pk_at_ = 0;
+            continue;
+        }
+        if (native) {
+            if (tr_action_ == 2) { toast(tr("Jeu installé par la console : il ne se compresse pas, il se copie en paquet .pkg.")); continue; }
+            if (to.kind == "ps5") { toast(tr("Choisissez un disque précis, le NAS, le nuage ou une autre PS5.")); continue; }
+            if (tr_action_ == 1) {  // Déplacer : copie vérifiée, puis désinstallé ici (confirmé une fois, plus bas)
+                if (to.kind == "internal" || to.kind == "usb") { toast(tr("Pour changer de disque sur cette PS5 : Paramètres de la console › Stockage (elle déplace ses jeux elle-même).")); continue; }
+                moving.push_back({native->title_id, native->title});
+                continue;
+            }
+            Json b = Json::object();
+            b.set("installed", native->title_id);  // son app.pkg : sur l'interne ou un stockage étendu, le moteur le trouve
+            b.set("place", to.id);
+            model_.command("POST", "/api/v2/packages/send", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+            ++natives;
+            continue;
+        }
         std::string body;
         if ((to.kind == "ftp" || to.kind == "peer") && tr_action_ != 2)  // vers le NAS ou une autre PS5 : une sauvegarde vérifiée, rangée comme les autres
             body = "{\"type\":\"backup\",\"item\":" + json_str(key) + ",\"parts\":" + (tr_saves_ ? std::string("[]") : std::string("[\"game\",\"update\",\"dlc\",\"app\",\"state\",\"config\"]")) + ",\"place\":" + json_str(to.id) + "}";
@@ -1154,8 +1428,32 @@ void Ui::tr_launch() {
         model_.command("POST", "/api/v2/tasks", body, [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
     }
     tr_sel_.clear();
-    tr_screen_ = 2;
+    tr_screen_ = 2; tr_tab_ = -1;
     tr_task_ = 0;
+    if (!moving.empty()) {
+        const bool peer = to.kind == "peer";
+        const std::string what = moving.size() == 1 ? moving[0].second : trf("%d jeux installés", static_cast<int>(moving.size()));
+        const std::string place = to.id;
+        open_hold_confirm(trf("Déplacer %s vers %s ?", what.c_str(), to.name.c_str()),
+                          std::string(peer ? tr("Copie vérifiée, installation là-bas, puis désinstallé ici.") : tr("Copie vérifiée du .pkg, puis désinstallé ici pour être installé ailleurs.")) + "\n" +
+                              tr("Vos parties sont sauvegardées d'abord et restent sur la console. Si une étape échoue, rien n'est désinstallé."),
+                          [this, moving, place, peer] {
+            for (const auto& m : moving) {
+                Json b = Json::object();
+                b.set("installed", m.first);
+                b.set("place", place);
+                b.set("move", true);
+                b.set("install", peer);
+                b.set("confirm", "DESINSTALLER");
+                model_.command("POST", "/api/v2/packages/send", b.dump(), [this](const std::string& e, const std::string&) {
+                    post_toast(e.empty() ? std::string(tr("Déplacement lancé : suivez-le dans Tâches")) : e);
+                });
+            }
+        }, tr("Maintenez Carré 5 secondes pour confirmer"));
+        return;
+    }
+    if (natives) { toast(tr_action_ == 1 ? tr("Paquets .pkg : déplacés vers un disque ; vers le NAS, le nuage ou une autre PS5, copiés (l'original reste).")
+                                          : tr("Paquets .pkg : copie vérifiée, l'original reste.")); return; }
     if (to.kind == "ftp" && tr_action_ == 1) { toast(tr("Vers le NAS : copie vérifiée, l'original reste sur la console.")); return; }
     if (to.kind == "peer") { toast(tr("Vers l'autre PS5 : copie vérifiée dans son « PBC Backup », l'original reste ici.")); return; }
     toast(keys.size() > 1 ? tr("Transferts ajoutés à la file") : tr("Transfert ajouté à la file"));
@@ -1167,6 +1465,30 @@ void Ui::input_transfers(std::uint32_t k) {
     if (tr_screen_ == 4) { input_tr_sync(k); return; }
     if (tr_screen_ == 5) { input_tr_files(k); return; }
     if (tr_screen_ == 0) {
+        const bool expert = tr_expert();
+        if (!expert) { tr_action_ = std::min(tr_action_, 1); if (tr_zone_ == 3 && tr_opt_ == 1) tr_opt_ = 2; }
+        if (k & key::options) {  // ≡ Actions : mode simple / expert (gardé dans les réglages)
+            std::vector<std::pair<std::string, std::function<void()>>> acts;
+            if (!expert) acts.push_back({tr("Choisir d'où ça part…"), [this] {
+                const auto ds = tr_devices();
+                std::vector<std::pair<std::string, std::function<void()>>> from;
+                for (int i = 0; i < static_cast<int>(ds.size()); ++i) {
+                    const auto& d = ds[static_cast<std::size_t>(i)];
+                    if (d.kind == "add" || d.kind == "share") continue;
+                    from.push_back({d.name, [this, i] { tr_from_ = i; tr_from_set_ = true; tr_zone_ = 1; }});
+                }
+                open_actions(tr("D'où ça part ?"), std::move(from));
+            }});
+            if (!expert && tr_from_set_) acts.push_back({tr("Repartir de cette PS5"), [this] { tr_from_set_ = false; }});
+            acts.push_back({expert ? tr("Passer en mode simple") : tr("Passer en mode expert"), [this, expert] {
+                tr_expert_set_ = expert ? 0 : 1;
+                model_.command("POST", "/api/v2/settings", std::string("{\"transfers_expert\":") + (expert ? "false" : "true") + "}");
+                toast(expert ? tr("Mode simple : Copier ou Déplacer") : tr("Mode expert : compresser, synchroniser, sauvegarde complète, fichiers"));
+            }});
+            open_actions(tr("Transferts"), std::move(acts));
+            popup_note_ = tr("Le mode expert ajoute Compresser, Synchroniser, la sauvegarde complète et les fichiers. Le choix est gardé.");
+            return;
+        }
         if (k & key::triangle) { std::swap(tr_from_, tr_to_); return; }
         if ((k & key::square) && tr_zone_ <= 1) { open_add_service(); return; }  // Carré : ajouter un service
         if (tr_zone_ <= 1) {
@@ -1205,14 +1527,14 @@ void Ui::input_transfers(std::uint32_t k) {
                 return;
             }
             if (k & key::down) { tr_zone_ += 1; if (tr_zone_ == 1 && tr_to_ == tr_from_) tr_to_ = tr_from_ == 0 ? 1 : 0; }
-            if ((k & (key::up | key::circle)) && z == 1) tr_zone_ = 0;
+            if ((k & (key::up | key::circle)) && z == 1 && (expert || tr_from_set_)) tr_zone_ = 0;  // mode simple : pas de rangée Depuis
             return;
         }
         if (tr_zone_ == 2) {
             if (k & key::left) tr_action_ = std::max(0, tr_action_ - 1);
-            if (k & key::right) tr_action_ = std::min(action_count - 1, tr_action_ + 1);
+            if (k & key::right) tr_action_ = std::min(expert ? action_count - 1 : 1, tr_action_ + 1);
             if (k & (key::up | key::circle)) tr_zone_ = 1;
-            if (k & key::down) { tr_zone_ = 3; tr_opt_ = std::clamp(tr_action_, 0, 3); }  // même colonne (bug vu le 19/11 : le curseur sautait à gauche)
+            if (k & key::down) { tr_zone_ = 3; tr_opt_ = expert ? std::clamp(tr_action_, 0, 3) : tr_action_ + 2; }  // même colonne (bug vu le 19/11 : le curseur sautait à gauche)
             if (k & key::cross) {
                 if (tr_from_ == tr_to_ && tr_action_ != 2) { toast(tr("Même disque : seulement pour Compresser (l'image est écrite à côté du jeu).")); return; }
                 if (tr_from_ == tr_to_) toast(tr("Compresser sur le même disque : l'image est écrite à côté du jeu, vérifiée, et le jeu d'origine reste en place."));
@@ -1227,19 +1549,26 @@ void Ui::input_transfers(std::uint32_t k) {
                 if (f.kind == "peer") { toast(tr("Depuis l'autre PS5 : ouvrez Backup Center sur elle et envoyez vers celle-ci.")); return; }
                 if (t.kind == "peer" && tr_action_ == 2) { toast(tr("Compresser vers l'autre PS5 : bientôt. Copiez, puis compressez là-bas.")); return; }
                 if (f.kind == "ftp") {  // depuis le NAS : ses sauvegardes, remises sur la PS5
-                    if (t.kind == "ftp") { toast(tr("D'un NAS à l'autre : pas encore. Passez par un disque USB.")); return; }
+                    if (t.kind == "ftp") {  // B9 : d'un NAS à l'autre par Fichiers (copie vérifiée par la PS5, rien ne passe ailleurs)
+                        open_share_files(f.id);
+                        fl_from_downloads_ = false;
+                        toast(tr("D'un NAS à l'autre : choisissez les dossiers (ex. PBC Backup), puis le NAS de destination. Copie vérifiée."));
+                        return;
+                    }
                     if (tr_action_ != 0) { toast(tr("Depuis le NAS, on copie (restaure) : l'original reste sur le NAS.")); tr_action_ = 0; }
                     tr_screen_ = 1; tr_zone_ = 1; tr_row_ = tr_top_ = 0; tr_sel_.clear();
                     load_tr_backups(f.id);
                     return;
                 }
-                tr_screen_ = 1; tr_zone_ = 1; tr_row_ = tr_top_ = 0; tr_cat_ = tr_pill_ = 0; tr_sel_.clear();
+                tr_screen_ = 1; tr_zone_ = 1; tr_row_ = tr_top_ = 0;
+                if (tr_preset_) tr_preset_ = false;  // venu de la fiche : sa catégorie et le jeu coché restent
+                else { tr_cat_ = tr_pill_ = 0; tr_sel_.clear(); }
             }
             return;
         }
-        if (k & key::left) tr_opt_ = std::max(0, tr_opt_ - 1);
-        if (k & key::right) tr_opt_ = std::min(3, tr_opt_ + 1);
-        if (k & key::up) { tr_zone_ = 2; tr_action_ = std::clamp(tr_opt_, 0, action_count - 1); }  // remonte sur l'action du dessus
+        if (k & key::left) tr_opt_ = expert ? std::max(0, tr_opt_ - 1) : (tr_opt_ == 3 ? 2 : 0);  // mode simple : 0, 2, 3
+        if (k & key::right) tr_opt_ = expert ? std::min(3, tr_opt_ + 1) : (tr_opt_ == 0 ? 2 : 3);
+        if (k & key::up) { tr_zone_ = 2; tr_action_ = expert ? std::clamp(tr_opt_, 0, action_count - 1) : tr_opt_ - 2; }  // remonte sur l'action du dessus
         if (k & key::circle) tr_zone_ = 2;
         if ((k & key::cross) && tr_opt_ == 2) { open_packages(); return; }  // Paquets .pkg
         if ((k & key::cross) && tr_opt_ == 1) {  // Fichiers
@@ -1248,7 +1577,7 @@ void Ui::input_transfers(std::uint32_t k) {
             return;
         }
         if (k & key::cross) {
-            tr_screen_ = tr_opt_ == 0 ? 3 : 2; tr_zone_ = 1; tr_full_ = 0; tr_task_ = 0;  // 0 sauvegarde complète, 3 en cours
+            tr_screen_ = tr_opt_ == 0 ? 3 : 2; tr_tab_ = -1; tr_zone_ = 1; tr_full_ = 0; tr_task_ = 0;  // 0 sauvegarde complète, 3 en cours
             if (tr_screen_ == 3 && tr_to_ < n && (devs[static_cast<std::size_t>(tr_to_)].kind == "ps5" || devs[static_cast<std::size_t>(tr_to_)].kind == "internal" || devs[static_cast<std::size_t>(tr_to_)].kind == "switch"))
                 for (int i = 0; i < n; ++i) if (devs[static_cast<std::size_t>(i)].kind == "usb" || devs[static_cast<std::size_t>(i)].kind == "ftp") { tr_to_ = i; break; }
         }
@@ -1258,6 +1587,13 @@ void Ui::input_transfers(std::uint32_t k) {
     if (tr_screen_ == 1) {
         const auto items = tr_items();
         const int count = static_cast<int>(items.size());
+        // Charte : □ = vue suivante de l'écran, ici la catégorie suivante (Jeux PS5 › Jeux PS4 › Applications › ROM ›
+        // Fichiers d'installation), d'où qu'on soit (le propriétaire, 28/11). Cocher : ✕.
+        if (k & key::square) {
+            const int nc = tr_action_ == 2 ? 1 : cat_count;
+            tr_cat_ = (tr_cat_ + 1) % nc; tr_pill_ = tr_cat_; tr_row_ = tr_top_ = 0;
+            return;
+        }
         if (tr_zone_ == 0) {
             const int last = tr_action_ == 2 ? 1 : cat_count;  // dernière pastille : « Tout cocher »
             if (k & key::left) tr_pill_ = std::max(0, tr_pill_ - 1);
@@ -1275,9 +1611,33 @@ void Ui::input_transfers(std::uint32_t k) {
             if (k & key::up) { if (tr_row_ == 0) tr_zone_ = 0; else --tr_row_; }
             if (k & key::down) { if (tr_row_ + 1 < count) ++tr_row_; else tr_zone_ = 3; }
             if (k & key::right) { tr_zone_ = 2; tr_opt_ = 0; }
-            if ((k & (key::cross | key::square)) && tr_row_ < count) {
+            if ((k & key::cross) && tr_row_ < count) {
                 const std::string& key = items[static_cast<std::size_t>(tr_row_)]->key;
                 if (!tr_sel_.erase(key)) tr_sel_.insert(key);
+            }
+            // ≡ : actions de l'élément ; un jeu ou une appli installés ici se désinstallent d'ici, comme dans la Bibliothèque.
+            if (k & key::options) {
+                std::vector<std::pair<std::string, std::function<void()>>> acts;
+                std::string head = tr("Quoi transférer");
+                if (tr_row_ < count) {
+                    const Item& it = *items[static_cast<std::size_t>(tr_row_)];
+                    const std::string key2 = it.key, tid = it.title_id, title2 = it.title;
+                    head = title2;
+                    acts.push_back({tr("Cocher / décocher"), [this, key2] { if (!tr_sel_.erase(key2)) tr_sel_.insert(key2); }});
+                    if ((it.kind == "game_ps5" || it.kind == "game_ps4" || it.kind == "app") && key2.rfind("save:", 0) != 0 &&
+                        tid.size() == 9 && !pbc::is_ours(tid) && (tid.rfind("PPSA", 0) == 0 || tid.rfind("CUSA", 0) == 0)) {
+                        const std::string detail = std::string(tr(it.image_type.c_str())) + (it.location.empty() ? std::string() : "  ·  " + it.location);
+                        acts.push_back({tr("Désinstaller de cette PS5…"), [this, tid, title2, detail] { uninstall_flow("", "", tid, title2, detail); }});
+                    }
+                }
+                // Le propriétaire (28/11) : en mode simple aussi, pouvoir parcourir le disque et choisir n'importe quels fichiers.
+                acts.push_back({tr("Parcourir les fichiers du disque…"), [this] {
+                    tr_screen_ = 5; fl_step_ = 0; fl_zone_ = 0; fl_row_ = fl_top_ = 0; fl_sel_.clear();
+                    if (fl_place_[0] >= 0) fl_pcur_ = fl_place_[0];
+                }});
+                acts.push_back({tr("Fermer"), [] {}});
+                open_actions(head, std::move(acts));
+                return;
             }
             if (k & key::circle) { tr_screen_ = 0; tr_zone_ = 2; }
             return;
@@ -1300,57 +1660,32 @@ void Ui::input_transfers(std::uint32_t k) {
         return;
     }
     if (tr_screen_ == 2) {
-        std::vector<const Task*> list;
-        for (const auto& t : snap_->tasks) if (active(t.state)) list.push_back(&t);
-        for (const auto& t : snap_->tasks) if (!active(t.state) && list.size() < 7) list.push_back(&t);
+        const int tab = tr_mgr_tab();
+        const auto list = tr_mgr_list(tab);
+        if (k & key::square) { tr_tab_ = (tab + 1) % 4; tr_task_ = 0; return; }
+        if (k & key::left) { tr_tab_ = (tab + 3) % 4; tr_task_ = 0; return; }
+        if (k & key::right) { tr_tab_ = (tab + 1) % 4; tr_task_ = 0; return; }
         if (k & key::up) tr_task_ = std::max(0, tr_task_ - 1);
         if (k & key::down) tr_task_ = std::min(std::max(0, static_cast<int>(list.size()) - 1), tr_task_ + 1);
         if (k & key::circle) { tr_screen_ = 0; tr_zone_ = 3; return; }
-        // Règle des touches : △ = pause / reprendre ; Options = menu (Arrêter la tâche… avec confirmation, Retirer, Vider).
         const Task* cur = tr_task_ < static_cast<int>(list.size()) ? list[static_cast<std::size_t>(tr_task_)] : nullptr;
-        if (k & key::options) {
-            int finished = 0;
-            for (const auto& t : snap_->tasks) if (!active(t.state)) ++finished;
-            std::vector<std::pair<std::string, std::function<void()>>> acts;
-            if (cur && (cur->type == "files_copy" || cur->type == "files_move") && (cur->state == "cancelled" || cur->state == "failed")) {
-                const Task t = *cur;
-                acts.push_back({tr("Que faire de cette copie ?…"), [this, t] { files_task_menu(t); }});
-            }
-            if (cur && cur->state == "running" && cur->phase == "verify") { const Task t = *cur; acts.push_back({tr("Vérification…"), [this, t] { verify_menu(t); }}); }
-            if (cur && active(cur->state)) {
-                const std::string id = cur->id, name = cur->title;
-                acts.push_back({tr("Arrêter la tâche…"), [this, id, name] {
-                    open_actions(trf("Arrêter « %s » ?", name.c_str()), {
-                        {tr("Oui, arrêter la tâche"), [this, id] { model_.command("POST", "/api/v2/tasks/" + id + "/cancel", "{}"); post_toast(tr("Tâche arrêtée")); }},
-                        {tr("Non, continuer"), [] {}},
-                    });
-                    popup_note_ = tr("Ce qui est déjà copié reste vérifié ; la tâche pourra être relancée.");
-                }});
-            }
-            if (cur && !active(cur->state)) { const std::string id = cur->id; acts.push_back({tr("Retirer de la liste"), [this, id] { model_.command("POST", "/api/v2/tasks/" + id + "/remove", "{}"); }}); }
-            if (finished) acts.push_back({trf("Vider les terminés (%d)", finished), [this, finished] {
-                open_actions(tr("Vider les transferts terminés ?"), {
-                    {trf("Oui, retirer les %d terminés de la liste", finished), [this] {
-                        for (const char* st : {"done", "failed", "cancelled"})
-                            model_.command("POST", "/api/v2/tasks/clear", std::string("{\"state\":\"") + st + "\"}", [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
-                        post_toast(tr("Transferts terminés retirés de la liste"));
-                        tr_task_ = 0;
-                    }},
-                    {tr("Annuler"), [] {}},
-                });
-                popup_note_ = tr("Seulement la liste : rien n'est retiré des disques. Les transferts en cours ne sont pas touchés.");
-            }});
-            if (!acts.empty()) open_actions(cur ? cur->title : std::string(tr("Transferts")), std::move(acts));
-            return;
+        if (k & key::options) { tr_mgr_menu(cur); return; }
+        if (cur && (k & key::cross)) {  // ✕ : pause / reprendre ; refaire un échec ; détails d'un terminé
+            if (cur->state == "done") { task_details(*cur); return; }
+            const char* a = cur->state == "paused" || cur->state == "failed" ? "resume" : cur->state == "running" || cur->state == "queued" ? "pause" : nullptr;
+            if (cur->state == "cancelled") a = "resume";
+            if (a) model_.command("POST", "/api/v2/tasks/" + cur->id + "/" + a, "{}", [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
         }
-        if (cur && (k & key::triangle)) {
-            const char* a = cur->state == "paused" ? "resume" : cur->state == "running" || cur->state == "queued" ? "pause" : nullptr;
-            if (a) model_.command("POST", "/api/v2/tasks/" + cur->id + "/" + a, "{}");
+        if (cur && (k & key::triangle) && cur->state == "queued") {
+            model_.command("POST", "/api/v2/tasks/" + cur->id + "/first", "{}", [this](const std::string& e, const std::string&) {
+                post_toast(e.empty() ? tr("Passe juste après celui en cours") : e);
+            });
         }
-        if (cur && (k & key::square)) toast(tr("Pause : △ ; arrêter ou retirer : Options"));
         return;
     }
-    // Sauvegarde complète
+    // Sauvegarde complète. Charte : □ = filtre suivant (Sauvegarder › Restaurer › Vers une autre PS5) d'où qu'on soit,
+    // △ = l'action principale, ≡ = menu de l'élément (Détails…), ✕ = cocher (liste faite de cases).
+    if (k & key::square) { tr_full_mode_ = (tr_full_mode_ + 1) % 3; if (tr_zone_ == 2 && tr_full_mode_ == 1) tr_zone_ = 1; return; }
     if (tr_zone_ == 0) {
         if (k & key::left) tr_full_mode_ = std::max(0, tr_full_mode_ - 1);
         if (k & key::right) tr_full_mode_ = std::min(2, tr_full_mode_ + 1);
@@ -1358,20 +1693,34 @@ void Ui::input_transfers(std::uint32_t k) {
         if (k & key::circle) { tr_screen_ = 0; tr_zone_ = 3; }
         return;
     }
+    if (tr_full_mode_ == 1) { input_tr_full_restore(k); return; }
     if (tr_zone_ == 1) {
         if (k & key::left && tr_full_ % 2) --tr_full_;
         if (k & key::right && !(tr_full_ % 2)) ++tr_full_;
         if (k & key::up) { if (tr_full_ < 2) tr_zone_ = 0; else tr_full_ -= 2; }
         if (k & key::down) { if (tr_full_ + 2 < full_count) tr_full_ += 2; else { tr_zone_ = 2; tr_opt_ = 1; } }
-        if (k & (key::cross | key::square)) { if (!tr_full_off_.erase(tr_full_)) tr_full_off_.insert(tr_full_); }
+        if (k & key::cross) { if (!tr_full_off_.erase(tr_full_)) tr_full_off_.insert(tr_full_); }
+        if (k & key::options) {
+            const int i = tr_full_;
+            open_actions(tr(full_cats[i].name), {
+                {std::string(full_cats[i].id) != "settings" && std::string(full_cats[i].id) != "games" && std::string(full_cats[i].id) != "system" ? tr("Choisir les éléments…") : tr("Détails"),
+                 [this, i] { fr_details(full_cats[i].id, false); }},  // B21 : le mode sélection
+                {tr("Cocher / décocher"), [this, i] { if (!tr_full_off_.erase(i)) tr_full_off_.insert(i); }},
+                {tr("Fiches de récupération des applis"), [this] { recovery_cards(); }},
+            });
+            return;
+        }
         if (k & key::circle) { tr_screen_ = 0; tr_zone_ = 3; }
-        return;
+        if (!(k & key::triangle)) return;
+        tr_opt_ = 1;  // △ : « Tout sauvegarder », comme le bouton du bas
+    } else {
+        if (k & key::left) tr_opt_ = 0;
+        if (k & key::right) tr_opt_ = 1;
+        if (k & key::up) tr_zone_ = 1;
+        if (k & key::circle) { tr_zone_ = 1; return; }
+        if (k & key::triangle) tr_opt_ = 1;
+        else if (!(k & key::cross)) return;
     }
-    if (k & key::left) tr_opt_ = 0;
-    if (k & key::right) tr_opt_ = 1;
-    if (k & key::up) tr_zone_ = 1;
-    if (k & key::circle) { tr_zone_ = 1; return; }
-    if (!(k & key::cross)) return;
     if (tr_opt_ == 0) {  // destination : la suivante (disques, NAS) ; la source « Cette PS5 » est exclue
         for (int step = 1; step <= n; ++step) {
             const int c = (tr_to_ + step) % std::max(1, n);
@@ -1380,16 +1729,27 @@ void Ui::input_transfers(std::uint32_t k) {
         }
         return;
     }
-    if (tr_full_mode_ != 0) { toast(tr_full_mode_ == 1 ? tr("Restaurer : choisissez la sauvegarde complète dans l'onglet Sauvegardes (bientôt).") : tr("Vers une autre PS5 : jumelez-la (Appareils › PlayStation 5), puis choisissez un de ses disques comme destination.")); return; }
+    if (tr_full_mode_ != 0) { toast(tr("Vers une autre PS5 : jumelez-la (Appareils › PlayStation 5), puis choisissez un de ses disques comme destination.")); return; }
     if (tr_to_ == 0 || tr_to_ >= n) { toast(tr("Choisissez une destination (disque USB, NAS ou autre PS5).")); return; }
     std::string list = "[";
     for (int i = 0; i < full_count; ++i)
         if (!tr_full_off_.count(i)) list += (list.size() > 1 ? "," : "") + json_str(full_cats[i].id);
     list += "]";
-    model_.command("POST", "/api/v2/tasks", "{\"type\":\"full_backup\",\"categories\":" + list + ",\"place\":" + json_str(devs[static_cast<std::size_t>(tr_to_)].id) + "}",
-                   [this](const std::string& e, const std::string&) { post_toast(e.empty() ? tr("Sauvegarde complète lancée") : e); });
-    tr_screen_ = 2;
-    tr_task_ = 0;
+    Json ex = Json::array();
+    for (const auto& [p, sz] : tr_full_excl_) ex.push(p);
+    const std::string body = "{\"type\":\"full_backup\",\"categories\":" + list + ",\"place\":" + json_str(devs[static_cast<std::size_t>(tr_to_)].id) + ",\"exclude\":" + ex.dump() + "}";
+    auto go = [this, body] {
+        model_.command("POST", "/api/v2/tasks", body, [this](const std::string& e, const std::string& r) {
+            Json j;
+            (void)Json::parse(r, j);
+            post_toast(!e.empty() ? e : j["vault"].as_bool() ? std::string(tr("Sauvegarde complète lancée, avec le coffre")) : std::string(tr("Sauvegarde complète lancée")));
+        });
+        tr_screen_ = 2; tr_tab_ = -1;
+        tr_task_ = 0;
+    };
+    if (tr_full_info_["vault"].as_bool() || !tr_full_info_.has("vault")) { go(); return; }
+    open_actions(tr("Les connexions ne seront pas gardées"), {{tr("Créer le coffre…"), [this] { if (vault_) vault_->open(); }}, {tr("Sauvegarder sans les connexions"), go}, {tr("Annuler"), [] {}}});
+    popup_note_ = tr("Aucun coffre ici : vos NAS, Switch, nuages et PS5 jumelées devront être reconnectés à la main après une réinitialisation. Un coffre les garde, chiffrés, dans cette sauvegarde.");
 }
 
 // ---- Transferts › Synchroniser ---------------------------------------------------------------------------
@@ -1680,7 +2040,7 @@ void Ui::open_install_from(const Json& src, const std::string& path, const std::
     for (const auto& p : fl_places_.items()) {
         const std::string kind = p["kind"].as_string(), pid = p["id"].as_string();
         if ((kind != "here" && kind != "peer") || p["readonly"].as_bool() || pid == sid) continue;
-        const std::string label = kind == "peer" ? p["label"].as_string() : trf("cette PS5 · %s", p["label"].as_string().c_str());
+        const std::string label = kind == "peer" ? place_text(p["label"].as_string()) : trf("cette PS5 · %s", place_text(p["label"].as_string()).c_str());
         const std::uint64_t free = static_cast<std::uint64_t>(p["free"].as_int());
         const std::string room = free ? trf("%s libres", size_text(free).c_str()) : std::string();
         acts.push_back({trf("L'installer sur %s", label.c_str()) + (room.empty() ? "" : " · " + room), [this, sid, pid, label, free, platform, img_path, img_size, pkg_path, pkg_size, dir, shown] {
@@ -1767,7 +2127,7 @@ std::string install_job_line(const Task& t) {
     std::string label = key == "copy" ? trf("Copie depuis %s", rep["source"].as_string().c_str()) : key == "verify" ? std::string(tr("Vérification"))
                       : key == "convert" ? std::string(tr("Conversion en .pkg")) : key == "cleanup" ? std::string(tr("Rangement"))
                       : as == "console" ? std::string(tr("Installation par la console")) : as == "image" ? std::string(tr("Montage (ShadowMount)")) : std::string(tr("Installation (Kraken)"));
-    if (t.state == "done") return rep["note"].as_string().empty() ? std::string(tr("Installé")) + " · " + rep["target"].as_string() : std::string(tr(rep["note"].as_string().c_str()));
+    if (t.state == "done") return rep["note"].as_string().empty() ? std::string(tr("Installé")) + " · " + place_text(rep["target"].as_string()) : std::string(tr(rep["note"].as_string().c_str()));
     std::string line = trf("Étape %d sur %d", cur + 1, n) + " · " + label;
     if (t.total) line += " · " + trf("%d %%", static_cast<int>(std::min<std::uint64_t>(100, t.done * 100 / t.total)));
     if (t.speed > 0) line += " · " + size_text(static_cast<std::uint64_t>(t.speed)) + "/s";
@@ -1903,7 +2263,7 @@ void Ui::input_tr_files(std::uint32_t k) {
             model_.command("POST", "/api/v2/files/copy", b.dump(), [this, move](const std::string& err, const std::string&) {
                 post_toast(err.empty() ? std::string(move ? tr("Déplacement lancé : suivez-le dans Transferts en cours") : tr("Copie lancée : suivez-la dans Transferts en cours")) : err);
             });
-            fl_sel_.clear(); fl_step_ = 0; tr_screen_ = 2; tr_zone_ = 1; tr_task_ = 0;
+            fl_sel_.clear(); fl_step_ = 0; tr_screen_ = 2; tr_tab_ = -1; tr_zone_ = 1; tr_task_ = 0;
         };
         open_actions(trf("%d élément(s) → %s", static_cast<int>(fl_sel_.size()), fl_path_[1].c_str()), {
             {tr("Copier ici"), [launch] { launch(false); }},
@@ -2069,9 +2429,9 @@ void Ui::peer_uninstall_list(const std::string& inst, const std::string& name) {
             const Json& list = j.is_array() ? j : j["items"];
             for (const auto& it : list.items()) {
                 const std::string kind = it["kind"].as_string(), key = it["key"].as_string(), tid = it["title_id"].as_string(), title = it["title"].as_string();
-                if ((kind != "game_ps5" && kind != "game_ps4" && kind != "app") || key.rfind("save:", 0) == 0 || tid.size() != 9 || tid == "PPSA99950") continue;
+                if ((kind != "game_ps5" && kind != "game_ps4" && kind != "app") || key.rfind("save:", 0) == 0 || tid.size() != 9 || pbc::is_ours(tid)) continue;
                 if (tid.rfind("PPSA", 0) != 0 && tid.rfind("CUSA", 0) != 0) continue;
-                const std::string detail = it["image_type"].as_string();
+                const std::string detail = tr(it["image_type"].as_string().c_str());
                 rows.push_back({title + (detail.empty() ? std::string() : "  ·  " + detail), [this, inst, name, tid, title, detail] { uninstall_flow(inst, name, tid, title, detail); }});
             }
             if (rows.empty()) { toast(tr("Aucun jeu à désinstaller là-bas")); return; }
@@ -2204,6 +2564,1052 @@ void Ui::open_gamelibs() {
             acts.push_back({tr("Fermer"), [] {}});
             open_actions(tr("Bibliothèques de jeux"), std::move(acts));
             popup_note_ = tr("Des dossiers où sont rangés des jeux pas forcément installés (NAS, nuage, disque USB, l'autre PS5) : lus en fond, montrés dans l'Accueil et la Bibliothèque (« À installer »). Rien n'y est jamais modifié.");
+        });
+    });
+}
+
+// ---- Sauvegarde complète › Restaurer : l'archive, son bilan, le plan (lecture seule), puis la restauration -----------
+
+namespace {
+std::string fr_date(std::int64_t t) {
+    if (t <= 0) return "?";
+    const std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tmv{};
+    ::localtime_r(&tt, &tmv);
+    char b[32];
+    std::strftime(b, sizeof b, "%d/%m/%Y %H:%M", &tmv);
+    return b;
+}
+const char* fr_step_name(const std::string& id) {
+    if (id == "settings") return N_("Réglages et démarrage");
+    if (id == "accounts") return N_("Comptes");
+    if (id == "saves") return N_("Sauvegardes de jeux");
+    if (id == "homebrew") return N_("Applications homebrew et leurs données");
+    if (id == "games") return N_("Jeux");
+    if (id == "images") return N_("Images des jeux");
+    if (id == "captures") return N_("Captures et vidéos");
+    return N_("Système (expert)");
+}
+}  // namespace
+
+// Où la remettre : cette PS5, ou une PS5 jumelée (c'est elle qui lit l'archive et restaure).
+void Ui::fr_open_archive() {
+    std::vector<std::pair<std::string, std::function<void()>>> rows;
+    if (link_peers_.is_array())
+        for (const auto& p : link_peers_.items()) {
+            if (!p["paired"].as_bool()) continue;
+            bool cap = false;
+            for (const auto& c : p["caps"].items()) if (c.as_string() == "full_restore") cap = true;
+            const std::string inst = p["instance"].as_string(), name = p["name"].as_string().empty() ? inst : p["name"].as_string();
+            if (!p["online"].as_bool())
+                rows.push_back({trf("Sur %s", name.c_str()) + " · " + tr("injoignable"), [this, name] { toast(trf("%s ne répond pas : allumez-la, puis réessayez", name.c_str())); }});
+            else if (!cap)
+                rows.push_back({trf("Sur %s", name.c_str()) + " · " + tr("à mettre à jour d'abord"), [this, name] { toast(trf("Mettez %s à jour pour qu'elle puisse restaurer", name.c_str())); }});
+            else rows.push_back({trf("Sur %s", name.c_str()) + " · " + tr("c'est elle qui restaure"), [this, inst, name] { fr_load(inst, name); }});
+        }
+    if (rows.empty()) { fr_load("", ""); return; }
+    rows.insert(rows.begin(), {tr("Sur cette PS5"), [this] { fr_load("", ""); }});
+    open_actions(tr("Où la remettre ?"), std::move(rows));
+}
+
+void Ui::fr_load(const std::string& on, const std::string& name) {
+    const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+    const std::string q = "?place=" + url_encode(a["place"].as_string()) + "&bundle=" + url_encode(a["bundle"].as_string());
+    fr_on_ = on;
+    fr_on_name_ = name;
+    fr_peer_ = Json();
+    fr_peer_live_ = false;
+    fr_report_ = Json();
+    fr_plan_ = Json();
+    fr_off_.clear();
+    fr_map_.clear();
+    fr_map_init_ = false;
+    fr_force_.clear();
+    fr_row_ = 0;
+    fr_stage_ = 1;
+    model_.command("GET", "/api/v2/fullbackup/report" + q, "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) { j = Json::object(); j.set("error", e.empty() ? std::string("?") : e); }
+        std::lock_guard<std::mutex> l(async_mu_);
+        pending_fr_report_ = std::move(j);
+        has_pending_fr_report_ = true;
+    });
+    model_.command("GET", "/api/v2/fullbackup/restore-plan" + q + (on.empty() ? std::string() : "&on=" + url_encode(on)), "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) { j = Json::object(); j.set("error", e.empty() ? std::string("?") : e); }
+        std::lock_guard<std::mutex> l(async_mu_);
+        pending_fr_plan_ = std::move(j);
+        has_pending_fr_plan_ = true;
+    });
+}
+
+void Ui::fr_show(const std::string& place, const std::string& bundle) {
+    Json a = Json::object();
+    a.set("place", place);
+    a.set("bundle", bundle);
+    Json list = Json::array();
+    list.push(a);
+    fr_archives_ = Json::object();
+    fr_archives_.set("archives", list);
+    fr_loaded_ = now_;  // la liste complète se relira en revenant à l'étape 1
+    fr_sel_ = 0;
+    tab_ = transfers;
+    tr_screen_ = 3;
+    tr_full_mode_ = 1;
+    tr_zone_ = 1;
+    fr_load("", "");  // le bilan de cette archive, sur cette PS5
+}
+
+void Ui::fr_details(const std::string& cat, bool restore) {
+    std::string path = "/api/v2/fullbackup/details?cat=" + url_encode(cat);
+    if (restore) {
+        const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+        path += "&place=" + url_encode(a["place"].as_string()) + "&bundle=" + url_encode(a["bundle"].as_string());
+        if (!fr_on_.empty()) path += "&on=" + url_encode(fr_on_);  // le détail vu par l'autre PS5
+    }
+    std::string name = cat;
+    for (const auto& c : full_cats) if (cat == c.id) name = tr(c.name);
+    model_.command("GET", path, "", [this, name, restore, cat](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) { post_toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+        if (j["computing"].as_bool() && !j["entries"].size()) { post_toast(tr("Calcul des détails… réessayez dans un instant.")); return; }
+        post_ui([this, j, name, restore, cat] {
+            const auto devs = tr_devices();
+            std::vector<std::pair<std::string, std::function<void()>>> rows;
+            std::vector<ChkRow> chk;
+            int newer = 0;
+            for (const auto& x : j["entries"].items()) newer += static_cast<int>(x["newer_here"].as_int());
+            if (restore && newer) {  // « Remplacer quand même » : l'état d'ici est d'abord mis de côté, comme le reste
+                const bool on = fr_force_.count(cat) > 0;
+                rows.push_back({on ? trf("Garder les %d plus récent(s) ici", newer) : trf("Remplacer quand même les %d plus récent(s) ici", newer), [this, cat, on] {
+                    if (on) fr_force_.erase(cat); else fr_force_.insert(cat);
+                    toast(on ? tr("Les plus récents ici seront gardés") : tr("Ils seront remplacés ; leur état actuel est d'abord mis de côté sur la console"));
+                }});
+            }
+            for (const auto& x : j["entries"].items()) {
+                std::string line = x["label"].as_string();
+                const std::string st = x["state"].as_string();
+                if (restore) {
+                    if (st == "manual") line += " · " + std::string(tr("à la main"));
+                    else {
+                        line += " · " + trf("%d déjà là (même taille, même date) · %d à remettre", static_cast<int>(x["same"].as_int()), static_cast<int>(x["restore"].as_int()));
+                        if (x["newer_here"].as_int()) line += " · " + trf("%d plus récent(s) ici, gardé(s)", static_cast<int>(x["newer_here"].as_int()));
+                    }
+                    const std::string why = x["to_check"].as_string();
+                    if (!why.empty()) line += " · " + std::string(tr("à voir")) + " : " + (why == "no_image" ? tr("pas d'image dans l'archive") : why == "empty" ? tr("image vide") : tr("non vérifiée"));
+                } else {
+                    line += " · " + size_text(static_cast<std::uint64_t>(x["bytes"].as_int()));
+                    if (st == "elsewhere") {
+                        std::string where = x["place"].as_string();
+                        for (const auto& d : devs) if (d.id == where) where = d.name;
+                        line += " · " + trf("déjà sur %s, pas recopiée", where.c_str());
+                    } else if (st == "copy") line += " · " + std::string(tr("copiée (seulement sur l'interne)"));
+                }
+                if (!restore && (cat == "homebrew" || cat == "images" || cat == "saves" || cat == "captures" || cat == "accounts")) {  // B21 : mode sélection
+                    const std::string id = x["id"].as_string();
+                    const std::string p = cat == "homebrew" ? (id.rfind("user/", 0) == 0 ? "/" : "/data/") + id : cat + ":" + id;
+                    chk.push_back({x["label"].as_string().empty() ? id : x["label"].as_string(), p, static_cast<std::uint64_t>(x["bytes"].as_int())});
+                    continue;
+                }
+                rows.push_back({line, [] {}});
+            }
+            if (!chk.empty()) { chk_title_ = name; chk_rows_ = std::move(chk); chk_row_ = 0; chk_open_ = true; return; }  // l'écran à cocher
+            if (rows.empty()) rows.push_back({tr("Rien dans cette catégorie."), [] {}});
+            open_actions(name, std::move(rows));
+        });
+    });
+}
+
+void Ui::draw_checklist(Surface& s) {
+    const int w = 1240, h = 820, x = (1920 - w) / 2, y = (1080 - h) / 2;
+    s.rect(0, 0, 1920, 1080, rgb(2, 8, 20, 170));
+    window_frame(s, x, y, w, h);
+    const int n = static_cast<int>(chk_rows_.size());
+    int kept = 0;
+    std::uint64_t total = 0;
+    for (const auto& r : chk_rows_) if (!tr_full_excl_.count(r.key)) { ++kept; total += r.size; }
+    s.text(font_, x + 40, y + 28, chk_title_, large, color::text, w - 80);
+    s.text(font_, x + 40, y + 84, trf("%d coché(s) sur %d · %s", kept, n, size_text(total).c_str()), body, color::accent, w - 80);
+    s.text(font_, x + 40, y + 124, tr("Décochez ce que vous ne voulez pas dans cette sauvegarde ; tout est coché au départ."), small, color::muted, w - 80);
+    const int rh = 56, per = 10, first = std::clamp(chk_row_ - per + 1, 0, std::max(0, n - per));
+    int yy = y + 172;
+    for (int i = first; i < n && i < first + per; ++i) {
+        const auto& r = chk_rows_[static_cast<std::size_t>(i)];
+        const bool on = !tr_full_excl_.count(r.key), focus = i == chk_row_;
+        if (focus) s.rect(x + 24, yy, w - 48, rh - 6, color::panel2, 16);
+        if (focus) s.outline(x + 22, yy - 2, w - 44, rh - 2, color::accent, 18, 3);
+        s.rect(x + 44, yy + 11, 28, 28, on ? color::accent2 : rgb(34, 52, 77), 7);  // la case
+        if (on) {
+            for (int d = 0; d < 7; ++d) s.rect(x + 49 + d, yy + 25 + d / 2 - 2, 3, 3, color::text, 1);
+            for (int d = 0; d < 11; ++d) s.rect(x + 54 + d, yy + 29 - d, 3, 3, color::text, 1);
+        }
+        const std::string sz = size_text(r.size);
+        s.text(font_, x + 92, yy + 11, r.label, body, on ? color::text : color::muted, w - 300);
+        s.text(font_, x + w - 48 - Surface::measure(sz, body), yy + 11, sz, body, on ? color::text : color::muted);
+        yy += rh;
+    }
+    if (n > per) { const std::string pos = std::to_string(chk_row_ + 1) + " / " + std::to_string(n); s.text(font_, x + w - 40 - Surface::measure(pos, small), y + 34, pos, small, color::muted); }
+    draw_footer(s, {{0, tr("Cocher / décocher")}, {2, tr("Tout cocher / tout décocher")}, {1, tr("Fermer")}});
+}
+
+void Ui::input_checklist(std::uint32_t k) {
+    const int n = static_cast<int>(chk_rows_.size());
+    if (k & key::up) chk_row_ = std::max(0, chk_row_ - 1);
+    if (k & key::down) chk_row_ = std::min(std::max(0, n - 1), chk_row_ + 1);
+    if ((k & key::left) && n) chk_row_ = std::max(0, chk_row_ - 10);
+    if ((k & key::right) && n) chk_row_ = std::min(n - 1, chk_row_ + 10);
+    if ((k & key::cross) && chk_row_ < n) {
+        const auto& r = chk_rows_[static_cast<std::size_t>(chk_row_)];
+        if (!tr_full_excl_.erase(r.key)) tr_full_excl_[r.key] = r.size;
+    }
+    if (k & key::square) {  // tout : si tout est coché, tout décocher ; sinon tout cocher
+        bool all = true;
+        for (const auto& r : chk_rows_) all = all && !tr_full_excl_.count(r.key);
+        for (const auto& r : chk_rows_) { if (all) tr_full_excl_[r.key] = r.size; else tr_full_excl_.erase(r.key); }
+    }
+    if (k & key::circle) chk_open_ = false;
+}
+
+void Ui::fr_system(const Json& step) {
+    const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+    const std::string place = a["place"].as_string(), bundle = a["bundle"].as_string();
+    const int add = static_cast<int>(step["licenses_add"].as_int()), skipped = static_cast<int>(step["licenses_skipped"].as_int());
+    std::vector<std::pair<std::string, std::function<void()>>> rows;
+    std::string lic = add ? trf("Licences des jeux · %d à ajouter", add) : std::string(tr("Licences des jeux · toutes déjà là"));
+    if (skipped) lic += " · " + trf("%d licence(s) PSN d'une autre PS5, non remise(s)", skipped);
+    rows.push_back({lic, [this, add, place, bundle] {
+        if (!add) return;
+        open_hold_confirm(trf("Ajouter %d licence(s) ?", add), tr("Seules celles qui manquent sont copiées et vérifiées ; aucune licence déjà là n'est remplacée. Si un jeu ne se lance pas ensuite, redémarrez la PS5."),
+                          [this, place, bundle] {
+                              Json b = Json::object();
+                              b.set("place", place);
+                              b.set("bundle", bundle);
+                              if (!fr_on_.empty()) b.set("on", fr_on_);
+                              model_.command("POST", "/api/v2/fullbackup/licenses", b.dump(), [this](const std::string& e, const std::string& body) {
+                                  Json r;
+                                  if (!e.empty() || !Json::parse(body, r)) { post_toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+                                  std::string t = trf("%d licence(s) ajoutée(s)", static_cast<int>(r["added"].as_int()));
+                                  if (r["failed"].as_int()) t += " · " + trf("%d en échec", static_cast<int>(r["failed"].as_int()));
+                                  post_toast(t);
+                                  post_ui([this] { fr_load(fr_on_, fr_on_name_); });
+                              });
+                          });
+    }});
+    const std::string fa = step["firmware_archive"].as_string(), fh = step["firmware_here"].as_string();
+    const std::string why = !fr_plan_["same_console"].as_bool() ? std::string(tr("propres à l'autre PS5 : jamais remis ici"))
+                            : fa.empty() ? std::string(tr("version du système inconnue (archive trop ancienne)"))
+                            : fa == fh ? trf("même système (%s)", fa.c_str()) : trf("système différent : archive %s, ici %s", fa.c_str(), fh.c_str());
+    const auto later = [this] { toast(tr("Pas encore par l'assistant : il faut d'abord prouver sur une console que le système garde ce qui est remis.")); };
+    rows.push_back({std::string(tr("Bases des applis · à la main")) + " · " + why, later});
+    rows.push_back({std::string(tr("Registre système · à la main")) + " · " + why, later});
+    open_actions(tr("Système (expert)"), std::move(rows));
+}
+
+// B7 : remettre seulement les captures et vidéos de l'archive (galerie vide après une remise en service). Même tâche que
+// Restaurer, une seule catégorie ; ce qui est déjà là est gardé.
+void Ui::fr_captures_only(const std::string& place, const std::string& bundle, int n) {
+    const std::string on = fr_on_.empty() ? std::string() : ",\"on\":" + json_str(fr_on_);
+    const std::string body = "{\"type\":\"full_restore\",\"place\":" + json_str(place) + ",\"bundle\":" + json_str(bundle) + ",\"categories\":[\"captures\"],\"profiles\":{},\"force_newer\":[]" + on + "}";
+    open_hold_confirm(trf("Remettre %d capture(s) et vidéo(s) dans la galerie ?", n),
+                      tr("Seules les captures et vidéos de cette sauvegarde reviennent ; rien d'autre n'est touché. Ce qui est déjà dans la galerie est gardé."),
+                      [this, body] {
+                          model_.command("POST", "/api/v2/tasks", body, [this](const std::string& e, const std::string&) { post_toast(e.empty() ? tr("Remise des captures lancée : suivez-la dans Tâches") : e); });
+                      });
+}
+
+void Ui::fr_todo() {
+    const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+    const std::string place = a["place"].as_string(), bundle = a["bundle"].as_string();
+    std::string q = "/api/v2/fullbackup/todo?place=" + url_encode(place) + "&bundle=" + url_encode(bundle);
+    if (!fr_on_.empty()) q += "&on=" + url_encode(fr_on_);
+    toast(tr("Vérification sur la console…"));
+    model_.command("GET", q, "", [this, place, bundle](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) { post_toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+        post_ui([this, j, place, bundle] {
+            std::vector<std::pair<std::string, std::function<void()>>> rows;
+            int done = 0, total = 0, n = 0;
+            for (const auto& s : j["steps"].items()) {
+                const std::string id = s["id"].as_string(), st = s["state"].as_string();
+                ++n;
+                if (st != "info") { ++total; if (st == "done") ++done; }
+                std::string name, detail;
+                std::function<void()> act = [this] { fr_todo(); };  // « Vérifier » : relire l'état
+                if (id == "boot") {
+                    name = tr("Chaîne de démarrage");
+                    std::string names;
+                    for (const auto& x : s["usb_names"].items()) names += (names.empty() ? "" : ", ") + x.as_string();
+                    if (st == "done") detail = tr("en place sur cette console");
+                    else if (!s["data_here"].as_bool()) detail = tr("pas encore remise : restaurez « Réglages et démarrage »");
+                    else detail = trf("sur la clé USB : %s · à copier", names.c_str());
+                    if (s["usb_files"].as_int() && !s["usb_here"].as_bool()) {
+                        const Json usbs = s["usbs"];
+                        act = [this, usbs, place, bundle] {
+                            std::vector<std::pair<std::string, std::function<void()>>> u;
+                            for (const auto& x : usbs.items()) {
+                                const std::string id2 = x["id"].as_string(), label = x["label"].as_string();
+                                u.push_back({label + (x["has_chain"].as_bool() ? " · " + std::string(tr("déjà en place")) : std::string()), [this, id2, label, place, bundle] {
+                                    open_hold_confirm(trf("Copier la chaîne de démarrage sur %s ?", label.c_str()),
+                                                      tr("Les fichiers de la clé de l'archive y sont copiés et vérifiés. Ce qui y est déjà est renommé (mis de côté), jamais effacé."),
+                                                      [this, id2, label, place, bundle] {
+                                                          Json b = Json::object();
+                                                          b.set("place", place);
+                                                          b.set("bundle", bundle);
+                                                          b.set("usb", id2);
+                                                          if (!fr_on_.empty()) b.set("on", fr_on_);
+                                                          model_.command("POST", "/api/v2/fullbackup/todo/usb", b.dump(), [this, label](const std::string& e2, const std::string& body2) {
+                                                              Json r;
+                                                              if (!e2.empty() || !Json::parse(body2, r)) { post_toast(e2.empty() ? std::string(tr("Réponse illisible")) : e2); return; }
+                                                              std::string t = trf("%d fichier(s) copié(s) sur %s", static_cast<int>(r["copied"].as_int()), label.c_str());
+                                                              if (r["failed"].as_int()) t += " · " + trf("%d en échec", static_cast<int>(r["failed"].as_int()));
+                                                              if (r["set_aside"].size()) t += " · " + std::string(tr("l'ancien contenu est mis de côté"));
+                                                              post_toast(t);
+                                                          });
+                                                      });
+                                }});
+                            }
+                            if (u.empty()) { toast(tr("Branchez une clé USB sur la console qui restaure, puis réessayez")); return; }
+                            open_actions(tr("Sur quelle clé USB ?"), std::move(u));
+                        };
+                    }
+                } else if (id == "activation") {
+                    name = tr("Activation hors ligne");
+                    detail = s["todo"].as_int() ? trf("%d identifiant(s) à réactiver : étape « Comptes »", static_cast<int>(s["todo"].as_int())) : std::string(tr("rien à refaire"));
+                } else if (id == "video") {
+                    name = tr("Sortie vidéo et mode repos");
+                    detail = tr("pas dans la sauvegarde : à régler dans Paramètres de la PS5 (Écran et vidéo, Économie d'énergie)");
+                    act = [this] { toast(tr("Paramètres de la PS5 › Écran et vidéo, puis Système › Économie d'énergie")); };
+                } else if (id == "name") {  // B5 : la liste de reprise
+                    name = tr("Nom de la console");
+                    const std::string want = s["expected"].as_string(), here = s["here"].as_string();
+                    detail = st == "done" ? trf("« %s », comme dans la sauvegarde", want.c_str())
+                           : st == "todo" ? trf("ici « %s », la sauvegarde dit « %s » : Paramètres › Système › Logiciel système › Informations sur la console", here.c_str(), want.c_str())
+                                          : std::string(tr("pas de nom dans cette sauvegarde"));
+                } else if (id == "apps") {
+                    name = tr("Applis et leurs données");
+                    std::string names;
+                    for (const auto& x : s["missing"].items()) names += (names.empty() ? "" : ", ") + x.as_string();
+                    detail = st == "done" ? std::string(tr("fiches de récupération complètes")) : st == "todo" ? trf("à revoir : %s (≡ Fiches de récupération)", names.c_str())
+                                                                                                 : std::string(tr("fiches pas encore lues : Vérifier"));
+                } else if (id == "saves") {
+                    name = tr("Parties");
+                    detail = st == "done" ? tr("déjà sur cette console") : st == "todo" ? tr("à remettre : étape « Sauvegardes de jeux »") : tr("rien à remettre de cette sauvegarde");
+                } else if (id == "captures") {  // B7 : la galerie se remet seule, sans le reste
+                    name = tr("Captures et vidéos");
+                    const int nr = static_cast<int>(s["restore"].as_int());
+                    detail = st == "done" ? std::string(tr("déjà dans la galerie")) : st == "todo" ? trf("%d fichier(s) à remettre · ✕ pour les remettre seules", nr)
+                                                                                         : std::string(tr("pas de captures dans cette sauvegarde"));
+                    if (st == "todo") act = [this, place, bundle, nr] { fr_captures_only(place, bundle, nr); };
+                } else if (id == "connections") {
+                    name = tr("Connexions (NAS, Switch, nuages)");
+                    detail = st == "done" ? trf("%d connexion(s) revenue(s) avec le coffre", static_cast<int>(s["count"].as_int()))
+                           : !s["vault"].as_bool() ? std::string(tr("coffre absent : remettez les réglages de Backup Center de cette sauvegarde"))
+                                                   : std::string(tr("aucune connexion enregistrée ici"));
+                } else if (id == "devices") {
+                    name = tr("Appareils de jeu à distance");
+                    detail = tr("Switch et Mac : refaites l'association dans PS5 Center › Switch › Configurer pour jouer à distance");
+                } else if (id == "sony") {
+                    name = tr("Sauvegarde Sony sur clé USB");
+                    detail = st == "done" ? tr("faite il y a moins de 3 mois") : tr("conseil : Commencer › Sauvegarde Sony sur clé USB");
+                } else if (id == "nanodns") {
+                    name = "NanoDNS";
+                    detail = s["resolves"].as_bool() ? tr("répond : un vrai nom a été résolu") : s["in_archive"].as_bool() ? tr("ne répond pas : relancez-le avec la chaîne de démarrage, puis Vérifier")
+                                                                                                                        : tr("pas utilisé dans cette sauvegarde");
+                } else {
+                    name = tr("Lecture à distance");
+                    detail = s["listening"].as_bool() ? tr("activée ; réassociez chaque appareil depuis lui (code à 8 chiffres)")
+                                                      : tr("pas activée : Paramètres › Système › Lecture à distance, puis Vérifier");
+                }
+                const char* tag = st == "done" ? tr("vérifié") : st == "todo" ? tr("à faire") : tr("consignes");
+                rows.push_back({std::to_string(n) + " · " + name + " · " + tag + " — " + detail, act});
+            }
+            const std::string who = fr_on_.empty() ? std::string(tr("cette PS5")) : fr_on_name_;
+            open_actions(trf("À faire vous-même · %s (%d / %d)", who.c_str(), done, total), std::move(rows));
+        });
+    });
+}
+
+// B8 : les trophées de l'archive (profil d'origine choisi) vers un profil de cette console (choisi). Rien n'est écrit
+// avant « Remettre » maintenu ; jamais par-dessus une progression plus avancée ; « Revenir à avant » ensuite.
+void Ui::fr_trophies(const std::string& from, const std::string& to) {
+    const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+    const std::string place = a["place"].as_string(), bundle = a["bundle"].as_string();
+    std::string q = "/api/v2/fullbackup/trophies?place=" + url_encode(place) + "&bundle=" + url_encode(bundle);
+    if (!from.empty()) q += "&from=" + url_encode(from);
+    if (!to.empty()) q += "&to=" + url_encode(to);
+    toast(tr("Lecture des trophées de l'archive…"));
+    model_.command("GET", q, "", [this, place, bundle](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) { post_toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+        post_ui([this, j, place, bundle] {
+            fr_tro_ = j;
+            const std::string from = j["from"].as_string(), to = j["to"].as_string();
+            auto name_of = [](const Json& list, const std::string& uid) {
+                for (const auto& p : list.items()) if (p["uid"].as_string() == uid) return p["name"].as_string();
+                return std::string("—");
+            };
+            std::vector<std::pair<std::string, std::function<void()>>> rows;
+            rows.push_back({trf("Profil d'origine (archive) : %s", name_of(j["from_profiles"], from).c_str()), [this, j, to] {
+                std::vector<std::pair<std::string, std::function<void()>>> u;
+                for (const auto& p : j["from_profiles"].items()) {
+                    const std::string uid = p["uid"].as_string();
+                    u.push_back({p["name"].as_string() + " · " + trf("%d liste(s)", static_cast<int>(p["sets"].as_int())), [this, uid, to] { fr_tro_sel_.clear(); fr_trophies(uid, to); }});
+                }
+                open_actions(tr("Profil d'origine"), std::move(u));
+            }});
+            rows.push_back({trf("Vers le profil (cette PS5) : %s", name_of(j["to_profiles"], to).c_str()), [this, j, from] {
+                std::vector<std::pair<std::string, std::function<void()>>> u;
+                for (const auto& p : j["to_profiles"].items()) {
+                    const std::string uid = p["uid"].as_string();
+                    u.push_back({p["name"].as_string(), [this, uid, from] { fr_tro_sel_.clear(); fr_trophies(from, uid); }});
+                }
+                open_actions(tr("Vers quel profil ?"), std::move(u));
+            }});
+            if (!j["console_ready"].as_bool())
+                rows.push_back({tr("La console n'a pas encore créé ses dossiers de trophées : lancez une fois un jeu qui a des trophées, puis revenez ici"), [this, from, to] { fr_trophies(from, to); }});
+            if (!j["same_console"].as_bool())
+                rows.push_back({j["same_account"].as_bool() ? tr("Autre PS5, même compte : ses trophées peuvent venir ici") : tr("Autre PS5 et autre compte : rien ne sera remis sur ce profil"), [] {}});
+            if (!j["has_conf"].as_bool())
+                rows.push_back({tr("Sauvegarde d'avant le 26/11 : sans les définitions, la console devra les retrouver en lançant chaque jeu"), [] {}});
+            int can = 0;
+            for (const auto& s : j["sets"].items()) {
+                const std::string id = s["id"].as_string(), st = s["state"].as_string();
+                const bool pick = st == "missing" || st == "ahead";
+                can += pick ? 1 : 0;
+                const char* what = st == "missing" ? tr("absente ici : à remettre") : st == "ahead" ? tr("plus avancée dans l'archive") : st == "same" ? tr("identique")
+                                 : st == "keep" ? tr("plus avancée ici : jamais touchée") : tr("abîmée dans l'archive : écartée");
+                std::string line = (fr_tro_sel_.count(id) ? "✓ " : pick ? "○ " : "  ") + id + " · " + what;
+                if (s["earned_archive"].as_int() >= 0) line += " · " + trf("%d trophée(s) dans l'archive", static_cast<int>(s["earned_archive"].as_int()));
+                if (s["earned_here"].as_int() >= 0) line += " · " + trf("%d ici", static_cast<int>(s["earned_here"].as_int()));
+                rows.push_back({line, [this, id, pick, from, to] {
+                    if (!pick) { toast(tr("Rien à remettre pour cette liste")); return; }
+                    if (!fr_tro_sel_.insert(id).second) fr_tro_sel_.erase(id);
+                    fr_trophies(from, to);
+                }});
+            }
+            if (!j["sets"].size()) rows.push_back({tr("Aucun trophée de ce profil dans l'archive"), [] {}});
+            if (!fr_tro_sel_.empty() && j["console_ready"].as_bool() && !to.empty())
+                rows.push_back({trf("Remettre la sélection (%d)…", static_cast<int>(fr_tro_sel_.size())), [this, place, bundle, from, to] {
+                    open_hold_confirm(trf("Remettre %d liste(s) de trophées ?", static_cast<int>(fr_tro_sel_.size())),
+                                      tr("L'état actuel est copié avant. Chaque fichier est relu ; au moindre écart, tout revient comme avant. Redémarrez ensuite la PS5 et regardez le jeu."),
+                                      [this, place, bundle, from, to] {
+                                          Json b = Json::object(), sets = Json::array();
+                                          for (const auto& id : fr_tro_sel_) sets.push(id);
+                                          b.set("place", place); b.set("bundle", bundle); b.set("from", from); b.set("to", to); b.set("sets", sets);
+                                          model_.command("POST", "/api/v2/fullbackup/trophies/restore", b.dump(), [this, from, to](const std::string& e2, const std::string& body2) {
+                                              Json r;
+                                              if (!e2.empty() || !Json::parse(body2, r)) { post_toast(e2.empty() ? std::string(tr("Réponse illisible")) : e2); return; }
+                                              int ok = 0, bad = 0;
+                                              for (const auto& x : r["sets"].items()) { ok += x["result"].as_string() == "restored"; bad += x["result"].as_string() == "failed"; }
+                                              post_ui([this, r, ok, bad, from, to] {
+                                                  fr_tro_journal_ = r["journal"].as_string();
+                                                  fr_tro_sel_.clear();
+                                                  toast(bad ? std::string(tr("Une relecture a échoué : tout est revenu comme avant")) : trf("%d liste(s) remise(s) : redémarrez la PS5 puis regardez le jeu", ok));
+                                                  fr_trophies(from, to);
+                                              });
+                                          });
+                                      });
+                }});
+            if (!fr_tro_journal_.empty())
+                rows.push_back({tr("Revenir à avant (dernière remise)"), [this, from, to] {
+                    open_hold_confirm(tr("Revenir à avant la dernière remise de trophées ?"), tr("Les fichiers ajoutés sont retirés, les fichiers remplacés remis à l'identique."), [this, from, to] {
+                        Json b = Json::object();
+                        b.set("journal", fr_tro_journal_);
+                        model_.command("POST", "/api/v2/fullbackup/trophies/undo", b.dump(), [this, from, to](const std::string& e2, const std::string&) {
+                            post_ui([this, e2, from, to] {
+                                if (!e2.empty()) { toast(e2); return; }
+                                fr_tro_journal_.clear();
+                                toast(tr("Revenu à avant : redémarrez la PS5"));
+                                fr_trophies(from, to);
+                            });
+                        });
+                    });
+                }});
+            open_actions(trf("Trophées · %d liste(s) à remettre", can), std::move(rows));
+        });
+    });
+}
+
+void Ui::fr_map_ask(std::size_t i) {
+    const Json& prof = fr_plan_["profiles"];
+    if (i >= prof.size()) return;
+    const Json& p = prof[i];
+    const std::string uid = p["uid"].as_string();
+    std::vector<std::pair<std::string, std::function<void()>>> rows;
+    for (const auto& l : fr_plan_["local_profiles"].items()) {
+        const std::string dst = l["uid"].as_string();
+        rows.push_back({l["name"].as_string() + (fr_map_[uid] == dst ? "  ✓" : ""), [this, i, uid, dst] { fr_map_[uid] = dst; fr_map_ask(i + 1); }});
+    }
+    rows.push_back({std::string(tr("Ne pas remettre ses parties")) + (fr_map_[uid].empty() ? "  ✓" : ""), [this, i, uid] { fr_map_[uid] = ""; fr_map_ask(i + 1); }});
+    open_actions(trf("Parties de « %s » vers…", p["name"].as_string().c_str()) + (p["ambiguous"].as_bool() ? " · " + std::string(tr("plusieurs profils de ce nom ici : choisissez")) : std::string()), std::move(rows));
+}
+
+void Ui::fr_copy_lost() {
+    const Json& lost = fr_report_["lost_games"];
+    const std::string place = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)]["place"].as_string();
+    if (!lost.size() || place.empty()) { toast(tr("Aucun jeu seulement sur l'interne : rien à copier.")); return; }
+    const int n = static_cast<int>(lost.size());
+    open_hold_confirm(trf("Copier %d jeu(x) restés seulement sur l'interne ?", n),
+                      tr("Une copie vérifiée de chaque jeu, à côté de la sauvegarde complète. L'original reste sur la console."),
+                      [this, place] {
+                          for (const auto& g : fr_report_["lost_games"].items()) {
+                              if (g["key"].as_string().empty()) continue;  // pas reconnu comme jeu : rien à copier par élément
+                              Json b = Json::object();
+                              b.set("type", "backup");
+                              b.set("item", g["key"]);
+                              Json parts = Json::array();
+                              parts.push("app");
+                              b.set("parts", parts);
+                              b.set("place", place);
+                              model_.command("POST", "/api/v2/tasks", b.dump(), [this](const std::string& e, const std::string&) { if (!e.empty()) post_toast(e); });
+                          }
+                          toast(tr("Copies lancées : suivez-les dans Tâches"));
+                      });
+}
+
+// B22 : l'écran à cocher (Sauvegarder / Restaurer), ouvert depuis Sauvegardes › Sauvegarde complète ; Transferts est
+// gardé tel qu'on l'a laissé et revient à la sortie. pick : « Choisir les éléments… » (le mode sélection, B21).
+void Ui::mg_open_full(int mode, bool pick) {
+    if (!mg_full_open_) { mg_full_prev_screen_ = tr_screen_ == 3 ? 0 : tr_screen_; mg_full_prev_zone_ = tr_zone_; }
+    mg_full_open_ = true;
+    tr_screen_ = 3;
+    tr_full_mode_ = mode;
+    tr_zone_ = 1;
+    tr_full_ = 0;
+    fr_stage_ = 0;
+    if (!pick) return;
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    for (int i = 0; i < full_count; ++i) {
+        const std::string id = full_cats[i].id;
+        if (id == "settings" || id == "games" || id == "system") continue;
+        acts.push_back({tr(full_cats[i].name), [this, i] { tr_full_ = i; fr_details(full_cats[i].id, false); }});
+    }
+    open_actions(tr("Choisir les éléments…"), std::move(acts));
+}
+
+// B22 : les archives des sauvegardes complètes (toutes les PS5, le nom de chacune), relues ; la même liste dans
+// Transferts › Sauvegarde complète › Restaurer et dans Sauvegardes › Sauvegarde complète.
+void Ui::fr_archives_load(bool verifying) {
+    if (fr_loading_ || (fr_loaded_ && now_ - fr_loaded_ <= (verifying ? 2000u : 60000u))) return;
+    fr_loading_ = true;
+    fr_loaded_ = now_;
+    model_.command("GET", "/api/v2/fullbackup/archives", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        if (!e.empty() || !Json::parse(body, j)) j = Json::object();
+        std::lock_guard<std::mutex> l(async_mu_);
+        pending_fr_archives_ = std::move(j);
+        has_pending_fr_archives_ = true;
+    });
+}
+
+void Ui::draw_fr_rows(Surface& s, int lx, int lw, int y0, int vis, int sel, bool focus_on) {
+    const auto devs = tr_devices();
+    auto place_name = [&](const std::string& id) {
+        for (const auto& d : devs) if (d.id == id) return d.name;
+        return id;
+    };
+    const Json& list = fr_archives_["archives"];
+    const int n = static_cast<int>(list.size()), rh = 84;
+    const int top = std::max(0, sel - vis + 1);
+    for (int i = top; i < n && i < top + vis; ++i) {
+        const Json& a = list[static_cast<std::size_t>(i)];
+        const int y = y0 + (i - top) * (rh + 12);
+        const bool focus = focus_on && sel == i;
+        s.rect(lx, y, lw, rh, focus ? color::panel2 : color::panel, 18);
+        s.outline(lx, y, lw, rh, focus ? color::accent : color::line, 18, focus ? 3 : 1);
+        const std::string who = a["console"]["name"].as_string().empty() ? std::string("PS5") : a["console"]["name"].as_string();
+        s.text(font_, lx + 28, y + 12, who + " · " + fr_date(a["created_unix"].as_int()), large, color::text, lw - 360);
+        std::string sub = place_name(a["place"].as_string()) + " · " + size_text(static_cast<std::uint64_t>(a["bytes"].as_int()));
+        const Json& ck = a["check"];
+        const std::string cs = ck["state"].as_string();
+        bool warn = false;
+        if (cs == "running") {
+            const double tb = ck["bytes_total"].as_number();
+            sub += " · " + trf("Vérification en cours : %s", (std::to_string(tb > 0 ? static_cast<int>(100.0 * ck["bytes_done"].as_number() / tb) : 0) + " %").c_str());
+        } else if (cs == "done") {
+            const int badn = static_cast<int>(ck["missing"].as_int() + ck["bad"].as_int());
+            warn = badn > 0;
+            sub += " · " + (badn ? trf("Relue : %s fichier(s) manquant(s) ou abîmé(s)", std::to_string(badn).c_str()) : std::string(tr("Relue : tout est intact")));
+        } else if (cs == "stopped") sub += " · " + std::string(tr("Vérification arrêtée"));
+        else if (cs == "failed") { warn = true; sub += " · " + trf("Vérification impossible : %s", ck["error"].as_string().c_str()); }
+        s.text(font_, lx + 28, y + 50, sub, small, warn ? color::warn : color::muted, lw - 360);
+        const std::string st = a["state"].as_string();
+        const char* tag = st == "partial" ? tr("partielle") : st == "legacy" ? tr("ancienne version : lue en partie") : tr("complète");
+        s.text(font_, lx + lw - 28 - Surface::measure(tag, body), y + 28, tag, body, st == "partial" || st == "legacy" ? color::warn : color::ok);
+    }
+}
+
+void Ui::draw_tr_full_restore(Surface& s) {
+    bool verifying = false;  // une vérification en cours : la liste se relit toutes les 2 s
+    for (const auto& a : fr_archives_["archives"].items()) if (a["check"]["state"].as_string() == "running") verifying = true;
+    if (fr_stage_ == 0) fr_archives_load(verifying);
+    const int n = static_cast<int>(fr_archives_["archives"].size());
+    const int lx = margin, lw = 1920 - 2 * margin, y0 = 340;
+    if (fr_stage_ == 0) {
+        s.text(font_, lx, y0 - 6, tr("Quelle sauvegarde complète ? Trouvées sur l'interne, vos disques, vos NAS et vos nuages."), body, color::muted, lw);
+        if (!n) {
+            s.rect(lx, y0 + 44, lw, 150, color::panel, 20);
+            if (fr_loading_ || !fr_archives_.is_object()) { spinner(s, lx + 60, y0 + 119, 22); s.text(font_, lx + 110, y0 + 104, tr("Recherche des sauvegardes complètes…"), body, color::muted); }
+            else s.text(font_, lx + 32, y0 + 100, tr("Aucune sauvegarde complète pour l'instant : faites-en une avec « Sauvegarder »."), body, color::muted, lw - 64);
+        }
+        fr_sel_ = std::min(fr_sel_, std::max(0, n - 1));
+        draw_fr_rows(s, lx, lw, y0 + 44, 4, fr_sel_, tr_zone_ == 1);
+        draw_footer(s, {{0, tr("Voir le plan")}, {2, tr("Vers une autre PS5")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+        return;
+    }
+    // Étape 2 : le bilan de l'archive et le plan de restauration (rien n'est touché).
+    const Json& rep = fr_report_;
+    const Json& plan = fr_plan_;
+    const int tw = (lw - 18) / 2, th = 116;
+    const Json lost = rep["lost_games"];
+    std::string manual;
+    for (const auto& m : rep["manual"].items()) {
+        const std::string id = m.as_string();
+        const char* t = id == "boot" ? tr("la chaîne de démarrage") : id == "accounts" ? tr("les comptes") : tr("les réglages de démarrage");
+        manual += (manual.empty() ? "" : ", ") + std::string(t);
+    }
+    std::string part;  // archive partielle : jamais « Tout revient »
+    for (const auto& x : rep["skipped"].items()) part += (part.empty() ? "" : ", ") + std::string(tr(rep["categories"][x.as_string()]["label"].as_string().c_str()));
+    if (!part.empty()) part = trf("Seulement ce qui a été choisi. Pas dans cette archive : %s.", part.c_str());
+    s.rect(lx, y0 - 10, tw, th, rgb(14, 40, 34), 18);
+    s.text(font_, lx + 22, y0 - 2, tr("Si votre SSD est intact"), body, color::ok);
+    {
+        const auto ls = wrap(!rep.is_object() ? std::string(tr("Lecture du bilan…")) : !part.empty() ? part : std::string(tr("Tout revient. Les jeux sont déjà sur leurs disques : il suffit de les réinscrire.")), small, tw - 44);
+        for (std::size_t i = 0; i < ls.size() && i < 3; ++i) s.text(font_, lx + 22, y0 + 30 + static_cast<int>(i) * 25, ls[i], small, color::text, tw - 44);
+    }
+    s.rect(lx + tw + 18, y0 - 10, tw, th, rgb(46, 36, 16), 18);
+    s.text(font_, lx + tw + 40, y0 - 2, tr("Si votre SSD est perdu"), body, color::warn);
+    const std::string lost_t = !part.empty() ? part : lost.size() ? trf("Tout revient sauf %d jeu(x) resté(s) seulement sur l'interne.", static_cast<int>(lost.size())) : std::string(tr("Tout revient."));
+    {
+        auto ls = wrap(lost_t, small, tw - 44);
+        std::string hand = trf("À refaire à la main : %s.", manual.c_str());
+        if (rep["left_out"].size()) hand += " " + trf("%d identifiant(s) à ressaisir (jamais copiés)", static_cast<int>(rep["left_out"].size()));
+        if (rep.has("vault")) hand += std::string(" ") + (rep["vault"].as_bool() ? tr("Coffre joint : connexions à reprendre avec son mot de passe.") : tr("Pas de coffre : connexions à refaire."));
+        if (rep["changed"].size()) hand += " " + trf("%d fichier(s) changé(s) pendant la copie, pas dans l'archive", static_cast<int>(rep["changed"].size()));
+        if (rep["unreadable"].size()) hand += " " + trf("%d fichier(s) illisible(s) sur la console, pas dans l'archive", static_cast<int>(rep["unreadable"].size()));
+        for (const auto& l : wrap(hand, small, tw - 44)) ls.push_back(l);
+        for (std::size_t i = 0; i < ls.size() && i < 3; ++i) s.text(font_, lx + tw + 40, y0 + 30 + static_cast<int>(i) * 25, ls[i], small, color::text, tw - 44);
+    }
+    if (!fr_map_init_ && plan["profiles"].size()) {
+        fr_map_init_ = true;
+        for (const auto& p : plan["profiles"].items()) {
+            fr_map_[p["uid"].as_string()] = p["suggest"].as_string();  // même numéro ici, sinon un seul profil du même nom ; plusieurs : à choisir
+        }
+    }
+    const Json& steps = plan["steps"];
+    const int ns = static_cast<int>(steps.size());
+    // Les étapes sur deux colonnes (jusqu'aux 8 catégories), dans l'ordre de restauration.
+    const int sy = y0 + th + 4, srh = 74, cw2 = (lw - 18) / 2;
+    if (!plan.is_object() || !plan["error"].as_string().empty() || !ns) {
+        if (!plan["error"].as_string().empty()) s.text(font_, lx, sy + 20, plan["error"].as_string(), body, color::bad, lw);
+        else { spinner(s, lx + 30, sy + 40, 18); s.text(font_, lx + 70, sy + 26, tr("Comparaison avec la console, sans rien toucher…"), body, color::muted); }
+    }
+    fr_row_ = std::min(fr_row_, std::max(0, ns - 1));
+    for (int i = 0; i < ns && i < 8; ++i) {
+        const Json& st = steps[static_cast<std::size_t>(i)];
+        const std::string id = st["id"].as_string();
+        const bool manual_step = st["state"].as_string() == "manual";
+        const bool on = !manual_step && !fr_off_.count(id), focus = tr_zone_ == 1 && fr_row_ == i;
+        const int x = lx + (i % 2) * (cw2 + 18), y = sy + (i / 2) * (srh + 6);
+        s.rect(x, y, cw2, srh, focus ? color::panel2 : color::panel, 14);
+        s.outline(x, y, cw2, srh, focus ? color::accent : color::line, 14, focus ? 3 : 1);
+        s.rect(x + 18, y + 21, 32, 32, on ? color::accent2 : rgb(34, 52, 77), 8);
+        if (on) {
+            for (int d = 0; d < 9; ++d) s.rect(x + 24 + d, y + 37 + d / 2 - 2, 4, 4, color::text, 2);
+            for (int d = 0; d < 13; ++d) s.rect(x + 30 + d, y + 39 - d, 4, 4, color::text, 2);
+        }
+        std::string sub, tag;
+        std::uint32_t tone = color::muted;
+        if (manual_step) {
+            int todo = 0;
+            for (const auto& x : plan["activations"].items()) if (!x["same"].as_bool()) ++todo;
+            sub = id == "system" ? (st["licenses_add"].as_int() ? trf("%d licence(s) à ajouter · bases et registre : à la main", static_cast<int>(st["licenses_add"].as_int())) : std::string(tr("licences déjà là · bases et registre : à la main"))) : id == "accounts" && todo ? trf("%d identifiant(s) à réactiver : Croix", todo) : tr("à faire vous-même : Croix pour être guidé");
+            tag = tr("à la main");
+        }
+        else {
+            sub = trf("%d déjà là (même taille, même date) · %d à remettre", static_cast<int>(st["same"].as_int()), static_cast<int>(st["restore"].as_int()));
+            if (st["newer_here"].as_int()) sub += " · " + (fr_force_.count(id) ? trf("%d plus récent(s) ici, remplacé(s)", static_cast<int>(st["newer_here"].as_int()))
+                                                                               : trf("%d plus récent(s) ici, gardé(s)", static_cast<int>(st["newer_here"].as_int())));
+            if (id == "games" && st.has("games_found"))  // retrouvés sur leurs disques (réinscrits), introuvables (à réinstaller)
+                sub = trf("%d déjà là · %d retrouvé(s) sur leurs disques · %d introuvable(s)", static_cast<int>(st["games_here"].as_int()),
+                          static_cast<int>(st["games_found"].as_int()), static_cast<int>(st["games_missing"].as_int()));
+            if (id == "games" && st["games_reinstall"].as_int()) sub += " · " + trf("%d à réinstaller (Store, disque)", static_cast<int>(st["games_reinstall"].as_int()));
+            if (id == "saves" && st["to_check"].as_int()) sub += " · " + trf("%d partie(s) à voir", static_cast<int>(st["to_check"].as_int()));
+            if (st.has("backup_center")) {  // réglages de Backup Center : plans ajoutés, appareils à reconnecter (jamais de mot de passe)
+                const Json& bc = st["backup_center"];
+                if (bc["plans"].as_int()) sub += " · " + trf("Backup Center : %d plan(s) à ajouter", static_cast<int>(bc["plans"].as_int()));
+                std::string names;
+                for (const auto& n : bc["reconnect"].items()) names += (names.empty() ? "" : ", ") + n.as_string();
+                if (!names.empty()) sub += " · " + trf("à reconnecter : %s", names.c_str());
+            }
+            if (st["by_hand"].as_int()) sub += " · " + trf("%d sur clé USB : à remettre à la main", static_cast<int>(st["by_hand"].as_int()));
+            if (st["restore"].as_int()) { tag = size_text(static_cast<std::uint64_t>(st["bytes"].as_int())); tone = color::accent; }
+            else { tag = tr("déjà là"); tone = color::ok; }
+        }
+        const int tagw = Surface::measure(tag, body);
+        s.text(font_, x + 66, y + 8, std::to_string(i + 1) + " · " + tr(fr_step_name(id)), body, manual_step ? color::muted : color::text, cw2 - 66 - tagw - 40);
+        s.text(font_, x + 66, y + 42, sub, small, color::muted, cw2 - 66 - 20);
+        s.text(font_, x + cw2 - 20 - tagw, y + 8, tag, body, tone);
+    }
+    // Barre du bas : la sécurité, puis « Restaurer ».
+    const int by = 788, bh = 110;
+    s.rect(margin, by, lw, bh, rgb(11, 26, 46), 20);
+    if (!fr_on_.empty() && (fr_peer_live_ || fr_peer_["tasks"].size()) && !fr_peer_loading_ && now_ - fr_peer_at_ > 2000u) {
+        fr_peer_loading_ = true;  // suivi de ses tâches, seulement après un lancement d'ici
+        fr_peer_at_ = now_;
+        model_.command("GET", "/api/v2/fullbackup/peer-restore", "", [this](const std::string& e, const std::string& body) {
+            Json j;
+            if (!e.empty() || !Json::parse(body, j)) { j = Json::object(); j.set("error", e.empty() ? std::string("?") : e); }
+            std::lock_guard<std::mutex> l(async_mu_);
+            pending_fr_peer_ = std::move(j);
+            has_pending_fr_peer_ = true;
+        });
+    }
+    const std::string head = !fr_on_.empty() ? trf("Sur %s : c'est elle qui lit l'archive et restaure ; son état actuel est mis de côté chez elle.", fr_on_name_.c_str())
+                             : plan["same_console"].as_bool() || !plan.is_object() ? std::string(tr("Sur cette PS5. Avant d'écrire, l'état actuel est mis de côté sur la console."))
+                                                                                   : std::string(tr("Venant d'une autre PS5 : les parties vont sur les profils associés ; les jeux se réinstallent."));
+    s.text(font_, margin + 28, by + 22, head, body, color::text, lw - 500);
+    if (!fr_on_.empty() && fr_peer_["tasks"].size()) {  // sa restauration, suivie d'ici
+        int done = 0, total = 0, failed = 0;
+        std::string cur;
+        for (const auto& t : fr_peer_["tasks"].items()) {
+            ++total;
+            const std::string st = t["state"].as_string();
+            if (st == "done") ++done;
+            else if (st == "failed" || st == "cancelled") ++failed;
+            else if (st == "running" && cur.empty()) {
+                const double tb = t["progress"]["bytes_total"].as_number();
+                cur = t["title"].as_string() + (tb > 0 ? " · " + std::to_string(static_cast<int>(100.0 * t["progress"]["bytes_done"].as_number() / tb)) + " %" : std::string());
+            }
+        }
+        std::string line = trf("%s restaure : %d / %d terminée(s)", fr_on_name_.c_str(), done, total);
+        if (failed) line += " · " + trf("%d en échec ou annulée(s)", failed);
+        if (!cur.empty()) line += " · " + cur;
+        s.text(font_, margin + 28, by + 62, line, small, failed ? color::warn : color::accent, lw - 500);
+    } else if (!fr_on_.empty() && !fr_peer_["error"].as_string().empty()) {
+        s.text(font_, margin + 28, by + 62, trf("%s ne répond pas : %s", fr_on_name_.c_str(), fr_peer_["error"].as_string().c_str()), small, color::warn, lw - 500);
+    } else if (plan["profiles"].size()) {
+        std::string pm;
+        for (const auto& p : plan["profiles"].items()) {
+            std::string to = tr("aucun");
+            for (const auto& l : plan["local_profiles"].items()) if (l["uid"].as_string() == fr_map_[p["uid"].as_string()]) to = l["name"].as_string();
+            pm += (pm.empty() ? "" : ", ") + p["name"].as_string() + " → " + to;
+        }
+        s.text(font_, margin + 28, by + 62, trf("Profils : %s", pm.c_str()), small, color::muted, lw - 500);
+    } else s.text(font_, margin + 28, by + 62, tr("Jamais pendant une partie. Un fichier plus récent ici est gardé."), small, color::muted, lw - 500);
+    const char* go = tr("Restaurer");
+    const int gw = Surface::measure(go, body) + 80, gx = margin + lw - 28 - gw;
+    s.rect(gx, by + 29, gw, 52, color::accent2, 26);
+    if (tr_zone_ == 2) s.outline(gx - 4, by + 25, gw + 8, 60, color::accent, 30, 3);
+    s.text(font_, gx + 40, by + 41, go, body, color::text);
+    const bool lost_any = fr_report_["lost_games"].size() > 0;
+    (void)lost_any;
+    if (tr_zone_ == 1) draw_footer(s, {{0, tr("Cocher / décocher")}, {3, tr("Restaurer")}, {2, tr("Vers une autre PS5")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+    else if (tr_zone_ == 0) draw_footer(s, {{0, tr("Choisir")}, {2, tr("Vers une autre PS5")}, {1, tr("Retour")}});
+    else draw_footer(s, {{0, tr("Restaurer")}, {2, tr("Vers une autre PS5")}, {-1, tr("Options : actions")}, {1, tr("Retour")}});
+}
+
+// ≡ sur le plan de restauration : toutes les actions, « Détails » en premier (charte §2).
+void Ui::fr_menu(const std::string& step) {
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    if (!step.empty()) acts.push_back({tr("Détails"), [this, step] { fr_details(step, true); }});
+    if (fr_plan_["profiles"].size()) acts.push_back({tr("Associer les profils"), [this] { fr_map_ask(0); }});
+    if (fr_plan_.is_object() && fr_plan_["error"].as_string().empty()) acts.push_back({tr("Trophées (remise guidée)"), [this] { fr_tro_sel_.clear(); fr_trophies(); }});  // B8
+    if (fr_report_["cards"].size()) acts.push_back({tr("Fiches de récupération (dans cette archive)"), [this] {  // B6 : fichier par fichier
+        std::string note;
+        int auto_ok = 0;
+        for (const auto& c : fr_report_["cards"].items()) {
+            if (c["auto"].as_bool() && !c["missing"].as_int()) { ++auto_ok; continue; }  // B18 : complète, seulement comptée
+            note += (note.empty() ? "" : "\n") + c["name"].as_string() + "  ·  " + trf("%d sur %d", static_cast<int>(c["ok"].as_int()), static_cast<int>(c["ok"].as_int() + c["missing"].as_int()));
+            for (const auto& f : c["files"].items()) {
+                const std::string st = f["state"].as_string();
+                const char* what = st == "in" ? tr("dans l'archive") : st == "vault" ? tr("par le coffre") : st == "no_vault" ? tr("coffre absent : à refaire") : tr("absent de l'archive");
+                note += "\n    " + std::string(tr(f["label"].as_string().c_str())) + "  ·  " + what;
+            }
+        }
+        if (auto_ok) note += (note.empty() ? "" : "\n") + trf("%d autre(s) appli(s) : tout est dans l'archive", auto_ok);
+        open_actions(tr("Fiches de récupération"), {{tr("Fermer"), [] {}}});
+        popup_note_ = note;
+    }});
+    if (fr_peer_["active"].as_int())
+        acts.push_back({tr("Arrêter chez elle"), [this] {  // ce qui est déjà remis reste remis
+            open_hold_confirm(trf("Arrêter la restauration sur %s ?", fr_on_name_.c_str()), tr("Ce qui est déjà remis reste remis ; le reste n'est pas touché."), [this] {
+                model_.command("POST", "/api/v2/fullbackup/peer-restore", "{\"cancel\":true}", [this](const std::string& e, const std::string&) { post_toast(e.empty() ? tr("Arrêtée chez elle") : e); });
+                fr_peer_at_ = 0;
+            });
+        }});
+    else if (fr_on_.empty() && fr_report_["lost_games"].size()) acts.push_back({tr("Copier ces jeux…"), [this] { fr_copy_lost(); }});
+    if (fr_plan_.is_object() && fr_plan_["error"].as_string().empty()) acts.push_back({tr("À faire vous-même"), [this] { fr_todo(); }});
+    if (acts.empty()) return;
+    open_actions(tr("Restaurer"), std::move(acts));
+}
+
+void Ui::input_tr_full_restore(std::uint32_t k) {
+    const int n = static_cast<int>(fr_archives_["archives"].size());
+    if (fr_stage_ == 0) {
+        if (k & key::up) { if (fr_sel_ > 0) --fr_sel_; else tr_zone_ = 0; }
+        if (k & key::down && fr_sel_ + 1 < n) ++fr_sel_;
+        if (k & key::cross && n) fr_open_archive();
+        if ((k & key::options) && n && fr_sel_ < n) {  // ≡ : Détails (le plan et le bilan), relire chaque fichier ou arrêter
+            const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+            const bool running = a["check"]["state"].as_string() == "running";
+            const std::string place = a["place"].as_string(), bundle = a["bundle"].as_string();
+            open_actions(fr_date(a["created_unix"].as_int()), {
+                {tr("Détails"), [this] { fr_open_archive(); }},
+                {tr("Ouvrir le coffre joint…"), [this, place, bundle] { if (vault_) vault_->restore_bundle(place, bundle); }},
+                {running ? tr("Arrêter la vérification") : tr("Vérifier l'archive"), [this, running, place, bundle] {
+                    Json b = Json::object();
+                    b.set("place", place);
+                    b.set("bundle", bundle);
+                    if (running) b.set("cancel", true);
+                    model_.command("POST", "/api/v2/fullbackup/verify", b.dump(), [this, running](const std::string& e, const std::string&) {
+                        post_toast(!e.empty() ? e : running ? tr("Vérification arrêtée") : tr("Vérification lancée : chaque fichier est relu"));
+                    });
+                    fr_loaded_ = 0;
+                }},
+            });
+            return;
+        }
+        if (k & key::circle) tr_zone_ = 0;
+        return;
+    }
+    const Json& steps = fr_plan_["steps"];
+    const int ns = std::min(8, static_cast<int>(steps.size()));
+    if (tr_zone_ == 1) {
+        if (k & key::left && fr_row_ % 2) --fr_row_;
+        if (k & key::right && !(fr_row_ % 2) && fr_row_ + 1 < ns) ++fr_row_;
+        if (k & key::up) { if (fr_row_ >= 2) fr_row_ -= 2; }
+        if (k & key::down) { if (fr_row_ + 2 < ns) fr_row_ += 2; else tr_zone_ = 2; }
+        if ((k & key::cross) && fr_row_ < ns) {
+            const Json& st = steps[static_cast<std::size_t>(fr_row_)];
+            int todo = 0;
+            for (const auto& x : fr_plan_["activations"].items()) if (!x["same"].as_bool()) ++todo;
+            if (st["state"].as_string() == "manual" && st["id"].as_string() == "accounts" && todo) {
+                const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+                const std::string place = a["place"].as_string(), bundle = a["bundle"].as_string();
+                std::vector<std::pair<std::string, std::function<void()>>> rows;
+                for (const auto& x : fr_plan_["activations"].items()) {
+                    if (x["same"].as_bool()) continue;
+                    const std::string name = x["name"].as_string();
+                    rows.push_back({trf("Réactiver l'identifiant de « %s »", name.c_str()) + (x["ambiguous"].as_bool() ? " · " + std::string(tr("plusieurs profils de ce nom : renommez-en un")) : x["user_id"].as_string().empty() ? " · " + std::string(tr("aucun profil de ce nom ici")) : std::string()),
+                                    [this, name, place, bundle] {
+                                        open_hold_confirm(trf("Réactiver l'identifiant de « %s » ?", name.c_str()),
+                                                          tr("L'identifiant que ce profil avait dans la sauvegarde est réécrit (comme OffAct). L'état d'avant est gardé sur la console. Les parties faites depuis sous l'identifiant actuel deviendront étrangères. Redémarrez la PS5 ensuite."),
+                                                          [this, name, place, bundle] {
+                                                              Json b = Json::object();
+                                                              b.set("place", place);
+                                                              b.set("bundle", bundle);
+                                                              b.set("name", name);
+                                                              b.set("confirm", true);
+                                                              if (!fr_on_.empty()) b.set("on", fr_on_);  // le profil de ce nom chez elle
+                                                              model_.command("POST", "/api/v2/fullbackup/activate", b.dump(), [this](const std::string& e, const std::string&) {
+                                                                  post_toast(e.empty() ? tr("Identifiant réactivé : redémarrez la PS5 pour finaliser") : e);
+                                                              });
+                                                          });
+                                    }});
+                }
+                open_actions(tr("Identifiants de compte"), std::move(rows));
+            } else if (st["state"].as_string() == "manual" && st["id"].as_string() == "system") fr_system(st);
+            else if (st["state"].as_string() == "manual") fr_todo();
+            else if (!fr_off_.erase(st["id"].as_string())) fr_off_.insert(st["id"].as_string());
+        }
+        if (k & key::options) { fr_menu(fr_row_ < ns ? steps[static_cast<std::size_t>(fr_row_)]["id"].as_string() : std::string()); return; }
+        if (k & key::circle) { fr_stage_ = 0; tr_zone_ = 1; fr_loaded_ = 0; }
+        if (!(k & key::triangle)) return;  // △ : Restaurer, comme le bouton du bas
+    } else {
+        if (k & key::up) tr_zone_ = 1;
+        if (k & key::circle) { tr_zone_ = 1; return; }
+        if (k & key::options) { fr_menu(std::string()); return; }
+        if (!(k & (key::cross | key::triangle))) return;
+    }
+    if (fr_sel_ >= n) return;
+    std::string cats = "[";
+    int count = 0;
+    for (const auto& st : steps.items())
+        if (st["state"].as_string() != "manual" && !fr_off_.count(st["id"].as_string()) && st["restore"].as_int()) { cats += (count++ ? "," : "") + json_str(st["id"].as_string()); }
+    cats += "]";
+    if (!count) { toast(tr("Rien à remettre : tout est déjà là.")); return; }
+    const Json& a = fr_archives_["archives"][static_cast<std::size_t>(fr_sel_)];
+    Json pm = Json::object();
+    for (const auto& [src, dst] : fr_map_) pm.set(src, dst);
+    Json fn = Json::array();
+    for (const auto& c : fr_force_) fn.push(c);
+    const std::string on = fr_on_.empty() ? std::string() : ",\"on\":" + json_str(fr_on_);
+    const std::string body = "{\"type\":\"full_restore\",\"place\":" + json_str(a["place"].as_string()) + ",\"bundle\":" + json_str(a["bundle"].as_string()) + ",\"categories\":" + cats + ",\"profiles\":" + pm.dump() + ",\"force_newer\":" + fn.dump() + on + "}";
+    if (!fr_on_.empty()) {  // chez elle : suivie ici, sur cet écran
+        open_hold_confirm(trf("Restaurer la sauvegarde complète du %s sur %s ?", fr_date(a["created_unix"].as_int()).c_str(), fr_on_name_.c_str()),
+                          tr("C'est elle qui lit l'archive et restaure. Son état actuel est d'abord mis de côté chez elle. Un fichier plus récent chez elle est gardé."),
+                          [this, body] {
+                              model_.command("POST", "/api/v2/tasks", body, [this](const std::string& e, const std::string&) {
+                                  post_toast(e.empty() ? trf("Restauration lancée sur %s : suivie ici", fr_on_name_.c_str()) : e);
+                              });
+                              fr_peer_live_ = true;
+                              fr_peer_at_ = now_;  // première lecture dans 2 s
+                          });
+        return;
+    }
+    open_hold_confirm(trf("Restaurer la sauvegarde complète du %s ?", fr_date(a["created_unix"].as_int()).c_str()),
+                      tr("L'état actuel de ce qui sera remplacé est d'abord mis de côté sur la console. Un fichier plus récent ici est gardé."),
+                      [this, body] {
+                          model_.command("POST", "/api/v2/tasks", body, [this](const std::string& e, const std::string&) { post_toast(e.empty() ? tr("Restauration lancée : suivez-la dans Tâches") : e); });
+                          tr_screen_ = 2; tr_tab_ = -1;
+                          tr_task_ = 0;
+                      });
+}
+
+// ---- Reprise guidée, lot 0 : la sauvegarde système de Sony sur une clé USB --------------------------------------------
+// Lecture seule : on guide jusqu'à l'écran de Sony, on relève ce qui est déjà sur la clé, on reconnaît la nouvelle archive
+// à son nom au retour, et l'utilisateur confirme qu'il a vu « Sauvegarde terminée ». Rien n'est écrit sur la clé.
+void Ui::sony_flow() {
+    model_.command("GET", "/api/v2/sony-backup", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        const bool ok = e.empty() && Json::parse(body, j) && j.is_object();
+        post_ui([this, ok, j, e] {
+            if (!ok) { toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+            sony_menu(j);
+        });
+    });
+}
+
+void Ui::sony_guide() {
+    open_actions(tr("Lancer la sauvegarde de la console"), {{tr("Compris"), [] {}}});
+    popup_note_ = std::string(tr("Paramètres › Système › Logiciel système › Sauvegarde et restauration › Sauvegarder votre PS5.")) + "\n" +
+                  tr("La console redémarre deux fois : c'est normal. À la fin, elle affiche « Sauvegarde terminée ».") + "\n" +
+                  tr("Revenez ensuite ici : Paramètres › Commencer › Sauvegarde Sony sur clé USB.") + "\n" +
+                  tr("Pas dedans : les trophées et les jeux du stockage étendu.");
+}
+
+void Ui::sony_menu(const Json& j) {
+    if (j.has("error")) { toast(j["error"].as_string()); return; }
+    if (j["disks"].items().empty()) { toast(tr("Branchez une clé USB en FAT32 ou exFAT (pas le stockage étendu), puis rouvrez cette étape.")); return; }
+    const bool has_before = j.has("before_at");
+    std::string note;
+    int shown = 0;
+    std::vector<std::pair<std::string, std::function<void()>>> acts;
+    acts.push_back({tr("Préparer : noter ce qui est déjà sur la clé"), [this] {
+        model_.command("POST", "/api/v2/sony-backup/before", "{}", [this](const std::string& err, const std::string&) {
+            if (!err.empty()) { post_toast(err); return; }
+            post_ui([this] { sony_guide(); });
+        });
+    }});
+    acts.push_back({tr("Le chemin dans les Paramètres de la console"), [this] { sony_guide(); }});
+    bool offered = false, offered_copy = false;
+    for (const auto& b : j["backups"].items()) {
+        const std::string date = b["date"].as_string().empty() ? b["dir"].as_string() : b["date"].as_string();
+        const std::string size = size_text(static_cast<std::uint64_t>(b["bytes"].as_int()));
+        const bool confirmed = b["confirmed_at"].as_int() > 0, fresh = b["new"].as_bool();
+        if (shown < 4) {
+            note += (note.empty() ? "" : "\n") + b["label"].as_string() + "  ·  " + date + "  ·  " + size +
+                    (confirmed ? std::string("  ·  ") + tr("confirmée terminée") : fresh ? std::string("  ·  ") + tr("nouvelle") : std::string());
+            for (const auto& c : b["copies"].items()) {
+                const std::string st = c["state"].as_string(), lb = c["label"].as_string();
+                note += "\n    " + (st == "done" ? trf("copie vérifiée sur %s", lb.c_str()) : st == "failed" || st == "cancelled" ? trf("copie sur %s : échouée", lb.c_str()) : trf("copie en cours vers %s", lb.c_str()));
+            }
+            ++shown;
+        }
+        // Lot 2 + B17 : une archive confirmée se copie N'IMPORTE OÙ (interne, autre clé, NAS, nuage, l'autre PS5), en copie
+        // vérifiée ; rien n'est retiré de la clé.
+        if (confirmed && !offered_copy) {
+            offered_copy = true;
+            const std::string place = b["place"].as_string(), dir = b["dir"].as_string();
+            acts.push_back({tr("Copier vers… (copie vérifiée)"), [this, place, dir] {
+                std::vector<std::pair<std::string, std::function<void()>>> u;
+                for (const auto& pl : snap_->places) {
+                    if (pl.type == "switch" || pl.readonly || pl.id == place) continue;
+                    const std::string dst = pl.id, lb = pl.label;
+                    u.push_back({lb + (pl.type == "internal" ? "  ·  " + std::string(tr("perdue si la console est effacée : gardez aussi une copie ailleurs")) : std::string()), [this, place, dir, dst, lb] {
+                        Json c = Json::object();
+                        c.set("place", place);
+                        c.set("dir", dir);
+                        c.set("dst", dst);
+                        model_.command("POST", "/api/v2/sony-backup/copy", c.dump(), [this, lb](const std::string& err, const std::string&) {
+                            post_toast(err.empty() ? trf("Copie de la sauvegarde Sony vers %s lancée : suivez-la dans Tâches", lb.c_str()) : err);
+                        });
+                    }});
+                }
+                open_actions(tr("Copier la sauvegarde Sony vers…"), std::move(u));
+            }});
+        }
+        // Confirmer : une nouvelle (absente du relevé « avant ») ; sans relevé, la plus récente seulement.
+        if (!confirmed && (fresh || (!has_before && !offered))) {
+            offered = true;
+            const std::string place = b["place"].as_string(), dir = b["dir"].as_string();
+            acts.push_back({trf("Je confirme : « Sauvegarde terminée » (%s, %s)", date.c_str(), size.c_str()), [this, place, dir] {
+                Json c = Json::object();
+                c.set("place", place);
+                c.set("dir", dir);
+                model_.command("POST", "/api/v2/sony-backup/confirm", c.dump(), [this](const std::string& err, const std::string&) {
+                    post_toast(err.empty() ? std::string(tr("Sauvegarde Sony confirmée. Gardez la clé à part, ailleurs que la console.")) : err);
+                    post_ui([this] { start_at_ = 0; });  // l'étape de Commencer est relue
+                });
+            }});
+        }
+    }
+    // B17 : une copie (interne, NAS, nuage, autre PS5) remise sur une clé, là où la console la cherche pour restaurer.
+    for (const auto& c : j["copies"].items()) {
+        const std::string dst = c["dst"].as_string(), dir = c["dir"].as_string(), lb = c["label"].as_string();
+        const std::string date = c["date"].as_string().empty() ? dir : c["date"].as_string();
+        const Json disks = j["disks"];
+        acts.push_back({trf("Remettre sur une clé USB : %s (copie sur %s)", date.c_str(), lb.c_str()), [this, dst, dir, disks] {
+            std::vector<std::pair<std::string, std::function<void()>>> u;
+            for (const auto& d : disks.items()) {
+                const std::string usb = d["place"].as_string(), ul = d["label"].as_string();
+                u.push_back({ul + (d.has("free") ? "  ·  " + trf("%s libres", size_text(static_cast<std::uint64_t>(d["free"].as_int())).c_str()) : std::string()), [this, dst, dir, usb, ul] {
+                    Json c = Json::object();
+                    c.set("dst", dst);
+                    c.set("dir", dir);
+                    c.set("usb", usb);
+                    model_.command("POST", "/api/v2/sony-backup/put-back", c.dump(), [this, ul](const std::string& err, const std::string&) {
+                        post_toast(err.empty() ? trf("La sauvegarde Sony revient sur %s : suivez-la dans Tâches", ul.c_str()) : err);
+                    });
+                }});
+            }
+            open_actions(tr("Sur quelle clé USB ?"), std::move(u));
+        }});
+    }
+    if (note.empty()) note = tr("Aucune sauvegarde Sony sur la clé pour l'instant.");
+    for (const auto& d : j["disks"].items())
+        if (d.has("total")) note += "\n" + trf("%s : %s libres sur %s", d["label"].as_string().c_str(), size_text(static_cast<std::uint64_t>(d["free"].as_int())).c_str(), size_text(static_cast<std::uint64_t>(d["total"].as_int())).c_str());
+    note += "\n" + std::string(tr("Confirmez seulement après avoir vu « Sauvegarde terminée » à l'écran de la console. L'archive est chiffrée : on vérifie sa présence et sa taille, pas son contenu."));
+    open_actions(tr("Sauvegarde Sony sur clé USB"), std::move(acts));
+    popup_note_ = note;
+}
+
+// Fiches de récupération (plan « sans oubli ») : Jelly5, Mortalfin, RetroArch, Crux2 — ce qu'il faut garder, ce qui est
+// là, et par où ça revient. Lecture seule ; les secrets ne sont jamais lus ni montrés.
+namespace {
+[[maybe_unused]] const char* const card_texts[] = {N_("Appli"), N_("Données de l'appli (/user/download)"), N_("l'appli s'ouvre comme avant"), N_("Compte et serveurs"), N_("lisible seulement appli ouverte ; remis en entier"), N_("la bibliothèque du bon serveur s'affiche"),
+    N_("Serveur"), N_("Utilisateur"), N_("Identifiant d'utilisateur"), N_("Identifiant de l'appareil"), N_("Session (jeton)"), N_("sans coffre : se reconnecter"),
+    N_("le compte est accepté sans se reconnecter"), N_("Réglages"), N_("Réglages par cœur"), N_("Listes de jeux"), N_("Cœurs"),
+    N_("les listes de jeux s'affichent et un jeu démarre"), N_("remis à leur place exacte"), N_("un jeu PS2 démarre avec son BIOS")};
+}
+void Ui::recovery_cards() {
+    model_.command("GET", "/api/v2/recovery-cards", "", [this](const std::string& e, const std::string& body) {
+        Json j;
+        const bool ok = e.empty() && Json::parse(body, j) && j.is_object();
+        post_ui([this, ok, j, e] {
+            if (!ok) { toast(e.empty() ? std::string(tr("Réponse illisible")) : e); return; }
+            if (j.has("error")) { toast(j["error"].as_string()); return; }
+            std::string note;
+            const bool vault = j["vault"].as_bool();
+            int auto_ok = 0;
+            for (const auto& c : j["cards"].items()) {
+                if (c["auto"].as_bool() && !c["missing"].as_int()) { ++auto_ok; continue; }  // B18 : tout est là, seulement comptée
+                bool any = c["installed"].as_bool();
+                for (const auto& f : c["files"].items()) any = any || f["present"].as_bool();
+                note += (note.empty() ? "" : "\n") + c["name"].as_string() + (any ? std::string() : std::string("  ·  ") + tr("pas sur cette console"));
+                for (const auto& f : c["files"].items()) {
+                    const bool v = f["via"].as_string() == "vault";
+                    const std::string st = !f["present"].as_bool() ? std::string(tr("absent sur cette console"))
+                                         : v || !f.has("bytes") ? std::string(tr("présent")) : trf("présent · %s", size_text(static_cast<std::uint64_t>(f["bytes"].as_int())).c_str());
+                    const char* how = v ? (vault ? tr("par le coffre") : tr("coffre absent : à refaire")) : tr("par la sauvegarde complète");
+                    note += "\n    " + std::string(tr(f["label"].as_string().c_str())) + "  ·  " + st + "  ·  " + how;
+                }
+                if (any) note += "\n    " + trf("Après la remise : %s", tr(c["check"].as_string().c_str()));
+            }
+            if (auto_ok) note += (note.empty() ? "" : "\n") + trf("%d autre(s) appli(s) : tout est présent", auto_ok);
+            open_actions(tr("Fiches de récupération des applis"), {{tr("Fermer"), [] {}}});
+            popup_note_ = note;
         });
     });
 }

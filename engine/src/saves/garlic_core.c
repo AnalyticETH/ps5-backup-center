@@ -1114,7 +1114,9 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
 
     if (icon_tmp[0]) {
         char icon_dir[MAX_PATH_LEN], icon_dst[MAX_PATH_LEN + 80];
-        snprintf(icon_dir, sizeof(icon_dir), "/user/home/%s/savedata_prospero_meta/user/%s", uid_hex, sfo.title_id);
+        /* PBC : l'icône d'une partie PS4 va dans savedata_meta (là où la console range celles des parties PS4) ;
+         * Garlic la mettait toujours dans savedata_prospero_meta. */
+        snprintf(icon_dir, sizeof(icon_dir), "/user/home/%s/%s/user/%s", uid_hex, g_enc_ps4 ? "savedata_meta" : "savedata_prospero_meta", sfo.title_id);
         snprintf(icon_dst, sizeof(icon_dst), "%s/%s_icon0.png", icon_dir, sfo.dir_name);
         recursive_mkdir(icon_dir);
         copy_file(icon_tmp, icon_dst);

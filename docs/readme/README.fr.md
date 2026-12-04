@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- Notre ShadowMount intégré (ShadowMountPlus 1.7, compilé par nous) : quand le ShadowMountPlus installé ne tourne pas, nos images et dossiers de jeux sont montés et inscrits quand même — sans crochet dans le système ni port ; le sien reste prioritaire dès qu'il tourne (Paramètres › Montage des jeux), et ses réglages ne sont jamais modifiés.
-- « Installer… » d'un jeu qui est ailleurs (NAS, nuage, autre PS5), depuis Fichiers : on choisit la PS5 cible et son disque ; copie vérifiée, puis montage ou installation par la console. Le NAS et le nuage sont des sources, jamais des cibles.
-- Web : « Installer depuis ce PC… » (Fichiers) — un fichier de jeu du PC (.pkg ou image) envoyé vers la PS5 et le disque choisis, par morceaux, avec reprise après une coupure, puis monté ou installé par la console.
-- Paramètres › Outils de la console : les payloads de Payload Manager et ceux qui tournent — les démarrer ou les arrêter d'ici (kstuff et notre moteur protégés, ShadowMountPlus arrêté proprement), et ouvrir Payload Manager ; plus besoin de redémarrer la console pour relancer un outil.
-- Bibliothèques de jeux : un dossier du NAS, d'un nuage, d'un disque USB ou de l'autre PS5 déclaré depuis Fichiers ; ses jeux non installés apparaissent dans l'Accueil et la Bibliothèque (« À installer »), prêts à installer sur la PS5 et le disque choisis. Lu en fond, rien n'y est modifié. Chaque .pkg est reconnu par son en-tête : jeu, mise à jour ou DLC (jamais pris pour le jeu : rangés sous lui, installables par la console une fois le jeu installé), PS4 ou PS5, fake PKG ou paquet officiel ; Kraken n'est proposé que pour un jeu PS5 en fake PKG, sinon la raison est dite.
-- « Installer… » d'ailleurs : choisir le format (l'image, le .pkg du jeu lancé par Kraken ou installé par la console, ou l'image convertie en .pkg puis installée), avec le temps estimé ; puis une seule tâche à étapes numérotées (copie, vérification, conversion, installation), chacune avec sa barre, sa vitesse et le temps restant. On peut l'arrêter à n'importe quelle étape.
-- Dans Téléchargements, « + Ajouter un lien » accepte aussi un lien magnet ou un fichier .torrent : on choisit le disque où le ranger (celui de Paramètres › Réseau est proposé d'abord), puis on suit l'avancement (sources, débit, temps restant) et on met en pause, reprend ou retire (télé et web).
-- Téléchargements › Mes liens : tous les liens donnés depuis la console (BitTorrent, .zip de la console, MEGA, OneDrive), avec leur code QR, leur adresse et de quoi les arrêter. Les liens MEGA et OneDrive y sont gardés.
-- Plans : une partie ou un jeu déjà à la destination (même contenu, copie faite par n'importe quelle PS5) n'est plus recopié ; le bilan dit « déjà à jour ». Rien n'est relu pour le savoir.
-- Téléchargements › « ORBIT ET BLACKBOX » : ce qu'Orbit et BlackBox ont téléchargé sur la console (état, disque, taille, fichier introuvable) et leurs fichiers de passage (archive gardée, téléchargement en cours, reste), lus chez eux sans rien changer.
-- « Installer… » dans les outils d'un jeu, Paquets .pkg et Téléchargements › Orbit et BlackBox : le monter là où il est (rangé dans le dossier de jeux de son disque, sans copie, monté par ShadowMount), ou l'installer sur un autre disque ou une autre PS5 (copie vérifiée, original gardé ou retiré).
-- « Installer… › Le monter là où il est » d'un paquet .pkg Kraken : le jeu est déclaré à la console et se lance depuis son paquet, sans rien décompresser — par Kraken Mount s'il est installé, sinon par notre version intégrée (le travail de Kraken Mount dans notre moteur, avec ampr-emu-ng, pgo_stub et dlc_emu compilés par nous ; il faut kstuff). Un jeu déjà pris par ShadowMount ou installé par la console n'est pas touché. Première version, à essayer.
-
-Validation de production Dropbox en attente. La synchro automatique entre PS5 et l’installation vers une autre console sont des premières versions dont les essais console restent à compléter.
+- Sauvegardes : une carte Sauvegarde complète (dernière archive, Sauvegarder, Restaurer, plan, archives par console) ; la Corbeille passe dans ≡ Actions.
+- Sauvegarde complète : cocher les jeux prend tous les jeux (interne, disques externes, installés par la console, paquets .pkg), avec le vrai total.
+- Transferts › Sauvegarde complète › Restaurer : choisir une sauvegarde complète (disques, NAS), voir son bilan — « si votre SSD est intact » et « si votre SSD est perdu » —, puis un plan qui compare chaque catégorie à la console sans rien toucher.
+- Restauration dans un ordre sûr (réglages, parties, applis, jeux, captures) : un fichier plus récent sur la console est gardé, ce qui est remplacé est d'abord mis de côté, jamais pendant une partie. Comptes et système : guidés plus tard.
+- Sauvegarde complète › Restaurer : les parties sont remises une à une par l'import vérifié (jeu fermé, copie de sécurité, contrôle final), sur le profil choisi ; venant d'une autre PS5, chaque profil de la sauvegarde est associé à un profil d'ici (Options à la télé, menus sur le web), avec re-signature.
+- Restaurer : « Vérifier l'archive » relit chaque fichier d'une sauvegarde complète (empreintes du manifeste) et nomme les fichiers manquants ou abîmés, avant d'en restaurer quoi que ce soit.
+- Sauvegarde complète : les réglages de Backup Center (plans, émulateurs, préférences de synchro, appareils sans leurs mots de passe) sont dans l'archive ; à la restauration, les plans absents reviennent et les appareils à reconnecter sont nommés.
+- Sauvegarde complète › bilan › À faire vous-même : la liste de reprise, dans l'ordre (nom de la console, démarrage, identifiants, applis, parties, connexions, Lecture à distance, appareils, sauvegarde Sony), chaque étape vérifiée sur la console.
+- Plans : « Après chaque partie » sauvegarde la partie du jeu qu'on vient de fermer, 1 min après, vers la destination du plan.
+- Sauvegarde Sony : copiée vers l'interne, une autre clé, un NAS, un nuage ou l'autre PS5, puis remise sur une clé USB pour restaurer.
+- Commencer › Sauvegarde Sony sur clé USB : guide jusqu'à l'écran de Sony, nouvelle sauvegarde reconnue au retour, confirmation, puis copie vérifiée vers le NAS ou un nuage.
+- Sauvegarde complète › bilan › Trophées : remise guidée, profil d'origine et profil cible au choix, copie d'avant et retour arrière ; d'une autre PS5 seulement avec le même compte.
+- Transferts : mode simple par défaut (Copier ou Déplacer) ; ≡ Actions › Mode expert pour Compresser, Synchroniser, la sauvegarde complète et les fichiers.
+- Transferts en cours devient un gestionnaire : En cours, En attente, Terminés, Échecs ; pause, reprise, « Passer en premier », tout mettre en pause.
+- Transferts › Paquets .pkg : les jeux installés par la console apparaissent, se copient, se déplacent (une confirmation) et se désinstallent ; aussi depuis la fiche du jeu (Triangle › Envoyer vers… / Désinstaller).
+- Transferts : d'un NAS à l'autre, par Fichiers (copie vérifiée).
+- Corbeille : « Tout remettre » restaure en une fois tout ce qui y est parti un même jour.
+- Vers un NAS, les petits fichiers partent à trois connexions en parallèle : une sauvegarde complète va plus vite.
+- PS5 à distance : la PS5 ouvre seule son port sur la box (UPnP, NAT-PMP) et dit ce qui bloque.
+- Nouveaux appareils : NAS en SFTP (mot de passe ou clé, la clé du NAS est vérifiée à chaque connexion) et en NFS (partage trouvé tout seul), sur la télé et le web.
+- Envoyer une partie ou un jeu à un ami, toujours après « Accepter » sur sa télé : sa partie est sauvegardée d'abord, et l'accès donné ne sert qu'à cet envoi.
+- Parties PS4 : elles se remettent sur la console comme les parties PS5 (image et clé de la partie), depuis une copie ou depuis une sauvegarde complète, avec la même copie de sécurité et la même vérification.
+- À la première installation, quatre écrans : Bienvenue, L'essentiel, L'appli sœur, Téléphone. Jamais après une mise à jour.
+- Paramètres : 11 rubriques, les noms et l'ordre de PS5 Center ; chaque réglage garde sa place, □ (ou les pastilles sur le web) passe d'une section à l'autre d'une rubrique.
+- Notifications : chacune se marque vue ou s'efface ; les plus récentes en haut ; « Tout marquer comme vu ».
+- PS5 Center, l'appli sœur pour gérer toutes vos consoles : elle partage le moteur de Backup Center, a sa propre page web (port 52372) et s'installe depuis Backup Center.
 
 <p align="center">
   <img src="../assets/screenshots/tv-home-current.png" alt="PS5 Backup Center — Écran d’accueil" width="88%">
@@ -27,10 +39,10 @@ Validation de production Dropbox en attente. La synchro automatique entre PS5 et
 
 **Téléchargez, installez et transférez vos jeux.** Récupérez vos jeux depuis une PS5 jumelée sur votre réseau local. Sauvegardez, comparez, synchronisez et restaurez vos parties entre vos PS5, vos disques USB, votre NAS et vos espaces cloud, depuis la télé ou le navigateur. Gérez vos applications et DLC PS5, ainsi que vos sauvegardes Switch et d’émulateurs compatibles.
 
-[Nouveautés 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Nouveautés 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 <p align="center">
-  <a href="../../CHANGELOG.md"><img alt="Version" src="https://img.shields.io/badge/documented%20version-3.2.0-7cc4ff?style=flat-square&labelColor=0a1729"></a>
+  <a href="../../CHANGELOG.md"><img alt="Version" src="https://img.shields.io/badge/documented%20version-3.3.0-7cc4ff?style=flat-square&labelColor=0a1729"></a>
   <a href="../../LICENSE"><img alt="Licence : GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-3d8bff?style=flat-square&labelColor=0a1729"></a>
   <img alt="Plateforme : PS5" src="https://img.shields.io/badge/plateforme-PS5%20(homebrew)-e8f1fb?style=flat-square&labelColor=0a1729">
   <img alt="Langues" src="https://img.shields.io/badge/langues-19-f0b867?style=flat-square&labelColor=0a1729">

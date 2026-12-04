@@ -44,9 +44,11 @@ inline std::string engine_label(const std::string& l) {
     static const std::string save = "Sauvegarde · ", image = "Jeu (image ";
     if (l.rfind(save, 0) == 0) return std::string(tr("Sauvegarde")) + " · " + l.substr(save.size());
     if (l.rfind(image, 0) == 0 && l.size() > image.size() && l.back() == ')') return trf("Jeu (image %s)", l.substr(image.size(), l.size() - image.size() - 1).c_str());
-    for (const char* k : {N_("Jeu"), N_("Configuration"), N_("Interne"), N_("Sauvegarde (comptes Switch)")}) if (l == k) return tr(k);
+    for (const char* k : {N_("Jeu"), N_("Jeu installé"), N_("Application"), N_("Configuration"), N_("Interne"), N_("Sauvegarde (comptes Switch)")}) if (l == k) return tr(k);
     return l;
 }
+// Types d'image venus du moteur (Item::image_type), traduits à l'affichage par tr() ; les sigles (NSP, ISO…) restent.
+inline constexpr const char* image_type_keys[] = {N_("dossier"), N_("sauvegarde"), N_("sauvegarde complète")};
 inline const char* part_name(const std::string& p) {
     if (p == "game") return tr("Jeu"); if (p == "update") return tr("Mise à jour"); if (p == "dlc") return tr("DLC"); if (p == "save") return tr("Sauvegarde");
     if (p == "state") return tr("États"); if (p == "config") return tr("Configuration"); if (p == "app") return tr("Application");

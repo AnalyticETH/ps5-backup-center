@@ -110,8 +110,17 @@ public:
     }
 
     bool read_small(const std::string& path, std::string& out, std::uint64_t limit) override {
+        // Chez elle, une lecture rend au plus 8 Mio : on enchaîne les morceaux jusqu'à un morceau court.
+        constexpr std::uint64_t piece = 8u << 20;
         std::string err;
-        return link_.get_chunk(inst_, place_, rel_of(path), 0, limit, out, err);
+        out.clear();
+        for (;;) {
+            std::string part;
+            if (!link_.get_chunk(inst_, place_, rel_of(path), out.size(), std::min<std::uint64_t>(piece, limit + 1 - out.size()), part, err)) return false;
+            out += part;
+            if (out.size() > limit) return false;
+            if (part.size() < piece) return true;
+        }
     }
     bool write_small(const std::string& path, std::string_view data) override {
         std::string err;

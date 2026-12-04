@@ -2,6 +2,7 @@
 // interne ↔ USB). Adapté de PS5 Game Compressor v1.0.4 (juma-sayeh, GPL-3.0), voir images.hpp.
 // Fichier séparé de engine.cpp pour garder les modifications du moteur localisées.
 #include <algorithm>
+#include "core/ours.hpp"
 #include <functional>
 
 #include "core/fs.hpp"
@@ -92,7 +93,7 @@ Json Engine::images_json(bool measure) {
     }
     Json out = Json::object();
     out.set("images", a);
-    out.set("running", images::running_title());
+    out.set("running", images::running_title_soon());
     return out;
 }
 
@@ -292,7 +293,7 @@ Json Engine::foreground_app() {
     j.set("open", images::foreground_app(app_id, tid));
     if (tid.empty()) return j;
     j.set("title_id", tid);
-    j.set("ours", tid == "PPSA99950");
+    j.set("ours", pbc::is_ours(tid));
     std::string title, kind;
     { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (it.title_id == tid) { title = it.title; kind = to_string(it.kind); break; } }
     if (title.empty()) title = images::identify("/user/app/" + tid)["name"].as_string();
@@ -443,7 +444,7 @@ Json Engine::install_check(const std::string& place_id, const std::string& bundl
 // il a ses propres mises à jour. « folder » : appli en dossier (mise à jour possible par la synchro).
 Json Engine::apps_versions() {
     std::vector<Item> apps;
-    { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (it.kind == Kind::app && it.title_id != "PPSA99950" && !it.title_id.empty()) apps.push_back(it); }
+    { MuGuard l(mu_, __FILE__, __LINE__); for (const auto& it : items_) if (it.kind == Kind::app && !pbc::is_ours(it.title_id) && !it.title_id.empty()) apps.push_back(it); }
     Json out = Json::array();
     for (const auto& it : apps) {
         const std::string src = item_source(it);

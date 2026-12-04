@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include "core/power_watch.hpp"
 #include "core/fs.hpp"
 #include "core/util.hpp"
 #include "engine.hpp"
@@ -104,11 +105,18 @@ int main(int argc, char** argv) {
     const std::string privileges = pbc::raise_own_privileges();
     std::string root, state = "/data/pbc-backup-center", app_dir = "/data/homebrew/PPSA99950";
     std::uint16_t port = 52370;
+    bool app_dir_given = false;
+#if defined(PBCK_PS5)
+    std::uint16_t center_port = 52372;  // PS5 Center (voir plus bas)
+#else
+    std::uint16_t center_port = 0;
+#endif
     for (int i = 1; i + 1 < argc; ++i) {
         if (!std::strcmp(argv[i], "--root")) root = argv[++i];
         else if (!std::strcmp(argv[i], "--state")) state = argv[++i];
-        else if (!std::strcmp(argv[i], "--app-dir")) app_dir = argv[++i];
+        else if (!std::strcmp(argv[i], "--app-dir")) { app_dir = argv[++i]; app_dir_given = true; }
         else if (!std::strcmp(argv[i], "--port")) port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--center-port")) center_port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
 #if !defined(PBCK_PS5)
         // Mac seulement (captures de démonstration, qa/demo_console.py) : Google Drive et OneDrive pointent vers le faux
         // serveur des tests (tests/drives_test_server.py) ; jamais dans le moteur de la console.
@@ -132,6 +140,8 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     pbc::fs::set_host_root(root);
+    // PS5 Center seul sur la console (Backup Center absent) : le moteur lit les fichiers du paquet de PS5 Center.
+    if (!app_dir_given && !pbc::fs::is_dir(pbc::fs::host(app_dir)) && pbc::fs::is_dir(pbc::fs::host("/data/homebrew/PPSA99951"))) app_dir = "/data/homebrew/PPSA99951";
 
     pbc::fs::mkdirs(pbc::fs::host(state));
     const int lock_fd = ::open(pbc::fs::host(pbc::fs::join(state, "engine.lock")).c_str(), O_RDWR | O_CREAT, 0666);
@@ -150,19 +160,29 @@ int main(int argc, char** argv) {
         const bool asked = pbc::fs::read(marker, mk, 64) && std::time(nullptr) - std::atoll(mk.c_str()) < 120;
         if (asked) ::unlink(marker.c_str());
         std::string their;
-        const bool alive = !asked && engine_alive(port, their);
-        // Une version différente de la nôtre en place = une mise à jour (même lancée par un moteur d'avant le marqueur).
-        if (alive && their == pbc::engine_version) {
-            pbc::log("engine already running (pid=%d, same version) and answering: this copy exits", old);
+        bool alive = !asked && engine_alive(port, their);
+        // Au démarrage de la console, Payload Manager et une appli télé peuvent lancer deux copies à quelques secondes d'écart :
+        // la première tient le verrou mais ne répond pas encore. On lui laisse 20 s (ou on prend le verrou si elle s'arrête)
+        // au lieu de couper un moteur sain en plein démarrage.
+        bool freed = false;
+        for (const auto until = std::time(nullptr) + 20; !asked && !alive && !freed && std::time(nullptr) < until;) {
+            ::usleep(500000);
+            freed = try_lock(lock_fd);
+            if (!freed) alive = engine_alive(port, their);
+        }
+        // Le plus récent gagne : Backup Center et PS5 Center embarquent chacun le moteur ; un moteur qui répond n'est
+        // remplacé que par un PLUS RÉCENT (une vraie mise à jour, ou un retour en arrière, passe par le marqueur ci-dessus).
+        if (alive && pbc::compare_versions(pbc::engine_version, their) <= 0) {
+            pbc::log("engine already running (pid=%d, version %s, ours %s) and answering: this copy exits", old, their.c_str(), pbc::engine_version);
             ::_exit(0);
         }
-        take_over(port, token.substr(0, 32));
-        if (!wait_lock(lock_fd, 15000) && old > 1 && old != ::getpid()) {
+        if (!freed) take_over(port, token.substr(0, 32));
+        if (!freed && !wait_lock(lock_fd, 15000) && old > 1 && old != ::getpid()) {
             pbc::log("takeover pid=%d still alive after stop request: SIGTERM", old);
             ::kill(old, SIGTERM);
             if (!wait_lock(lock_fd, 5000)) { pbc::log("takeover pid=%d: SIGKILL", old); ::kill(old, SIGKILL); wait_lock(lock_fd, 3000); }
         }
-        if (!try_lock(lock_fd)) {
+        if (!freed && !try_lock(lock_fd)) {
             pbc::log("takeover failed: pid=%d still holds the lock (blocked in the kernel?) — not starting", old);
             ::_exit(3);
         }
@@ -184,6 +204,9 @@ int main(int argc, char** argv) {
     pbc::Engine engine(state, app_dir);
     engine.set_http_port(port);  // annoncé aux autres consoles (liaison)
     pbc::HttpServer http(engine, port);
+    // PS5 Center : son propre service (sa page, son adresse), même moteur. 52372 sur la console ; sur le Mac, seulement avec --center-port.
+    pbc::HttpServer center(engine, center_port);
+    center.set_face("center");
     // État lisible en FTP (<état>/engine-status.json) : on sait toujours d'où vient un moteur muet.
     auto status = [&](const char* st, const std::string& detail) {
         char b[512];
@@ -199,8 +222,9 @@ int main(int argc, char** argv) {
     }
     if (!bound) { pbc::log("port busy, giving up port=%u", port); status("port_busy", "port toujours pris apres 2 min : redemarrer la console"); return 2; }
     status("running", "");
+    if (center_port && !center.start()) pbc::log("PS5 Center : port %u pris, service non ouvert", static_cast<unsigned>(center_port));
     http.on_stop = [] { g_stop = 1; };
-    if (!engine.start()) { pbc::log("engine start failed"); http.stop(); return 1; }
+    if (!engine.start()) { pbc::log("engine start failed"); center.stop(); http.stop(); return 1; }
     if (engine.link()) engine.link()->set_serve_http([&http](int fd) { http.serve(fd); });  // liaison par Internet (créée au démarrage)
     {   // Environnement donné par celui qui nous a lancés (droits, pile des fils) : pour diagnostiquer un lancement.
         pthread_attr_t at;
@@ -210,12 +234,19 @@ int main(int argc, char** argv) {
     }
     pbc::log("engine start pid=%d ppid=%d version=%s instance=%s port=%u", static_cast<int>(::getpid()), static_cast<int>(::getppid()),
              pbc::engine_version, engine.instance().c_str(), http.port());
-    while (!g_stop) ::usleep(200 * 1000);
+    bool shutting = false;
+    for (unsigned n = 0; !g_stop; ++n) {
+        ::usleep(200 * 1000);
+        const auto pw = n % 2 ? pbc::power::Now::run : pbc::power::now();  // 0,4 s : deux drapeaux lus
+        if (n % 2 == 0) engine.set_quiet(pw != pbc::power::Now::run);
+        if (pw == pbc::power::Now::stop) { shutting = true; pbc::log("engine stop: la console s'arrête ou redémarre"); break; }
+    }
     // Arrêt borné : quoi qu'il arrive (connexion, tâche ou montage qui traîne), on sort en 20 s au plus.
     engine.set_stopping();
-    std::thread([] { ::sleep(20); pbc::log("engine stop timeout: forced exit"); ::_exit(0); }).detach();
+    std::thread([shutting] { ::sleep(shutting ? 4 : 20); pbc::log("engine stop timeout: forced exit"); ::_exit(0); }).detach();
     const auto t0 = std::chrono::steady_clock::now();
     auto ms = [&] { return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()); };
+    center.stop();
     http.stop();
     pbc::log("engine stop phase=http elapsed_ms=%ld", ms());
     engine.stop();

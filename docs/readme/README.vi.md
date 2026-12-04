@@ -4,22 +4,34 @@
 
 [English](../../README.md) · [Français](README.fr.md) · [Français (Canada)](README.fr-CA.md) · [Español](README.es.md) · [Español (Latinoamérica)](README.es-419.md) · [Português (Brasil)](README.pt-BR.md) · [Português (Portugal)](README.pt-PT.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Nederlands](README.nl.md) · [Polski](README.pl.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Tiếng Việt](README.vi.md) · [العربية](README.ar.md)
 
-## 3.2.0
+## 3.3.0
 
-- ShadowMount tích hợp của chúng tôi (ShadowMountPlus 1.7, do chúng tôi biên dịch): khi ShadowMountPlus đã cài không chạy, ảnh đĩa và thư mục trò chơi vẫn được gắn và đăng ký — không móc vào hệ thống, không mở cổng; bản đã cài được ưu tiên ngay khi chạy (Cài đặt › Gắn trò chơi). Cài đặt của nó không bao giờ bị thay đổi.
-- “Cài đặt…” cho trò chơi ở nơi khác (NAS, đám mây, PS5 khác), từ Tệp: chọn PS5 đích và ổ đĩa của nó; sao chép có kiểm tra, rồi gắn hoặc cài qua máy. NAS và đám mây là nguồn, không bao giờ là đích.
-- Web: “Cài từ PC này…” (Tệp) — tệp trò chơi trên PC (.pkg hoặc ảnh đĩa) được gửi từng phần đến PS5 và ổ đĩa đã chọn, tiếp tục sau khi mất kết nối, rồi gắn hoặc cài qua máy.
-- Cài đặt › Công cụ của máy: các payload của Payload Manager và những cái đang chạy — khởi chạy hoặc dừng từ đây (kstuff và engine của chúng tôi được bảo vệ, ShadowMountPlus dừng an toàn), và mở Payload Manager; không cần khởi động lại máy để chạy lại một công cụ nữa.
-- Thư viện trò chơi: một thư mục trên NAS, đám mây, ổ USB hoặc PS5 còn lại, chọn từ Tệp; các trò chơi chưa cài xuất hiện ở Trang chủ và Thư viện («Để cài đặt»), sẵn sàng cài lên PS5 và ổ đã chọn. Đọc ở chế độ nền, không thay đổi gì ở đó. Mỗi tệp .pkg được nhận biết qua phần đầu: trò chơi, bản cập nhật hay DLC (không bao giờ bị nhầm là trò chơi: xếp dưới trò chơi, cài qua máy console sau khi đã cài trò chơi), PS4 hay PS5, fake PKG hay gói chính thức; Kraken chỉ được đề xuất cho trò chơi PS5 dạng fake PKG, nếu không sẽ nêu lý do.
-- «Cài đặt…» từ nơi khác: chọn định dạng (ảnh đĩa, tệp .pkg của trò chơi chạy bằng Kraken hoặc cài qua máy console, hoặc ảnh đĩa chuyển sang .pkg rồi cài), kèm thời gian ước tính; sau đó là một tác vụ duy nhất với các bước đánh số (sao chép, kiểm tra, chuyển đổi, cài đặt), mỗi bước có thanh tiến trình, tốc độ và thời gian còn lại. Có thể dừng ở bất kỳ bước nào.
-- Trong Tải xuống, “+ Thêm liên kết” nhận cả liên kết magnet hoặc tệp .torrent: bạn chọn ổ để lưu (ổ trong Cài đặt › Mạng được đưa lên đầu), rồi theo dõi tiến độ (nguồn, tốc độ, thời gian còn lại) và tạm dừng, tiếp tục hoặc gỡ bỏ (TV và web).
-- Tải xuống › Liên kết của tôi: mọi liên kết máy đã cấp (BitTorrent, .zip của máy, MEGA, OneDrive), kèm mã QR, địa chỉ và cách dừng. Liên kết MEGA và OneDrive được lưu ở đó.
-- Kế hoạch: bản lưu hoặc trò chơi đã có ở nơi đến (cùng nội dung, do PS5 nào sao chép cũng vậy) không còn bị sao chép lại; bản tổng kết ghi “đã cập nhật”. Không đọc lại gì để biết điều đó.
-- Tải xuống › “ORBIT VÀ BLACKBOX”: những gì Orbit và BlackBox đã tải về máy (trạng thái, ổ đĩa, dung lượng, không tìm thấy tệp) và tệp tạm của chúng (tệp nén giữ lại, đang tải, phần còn lại), đọc từ phía chúng mà không thay đổi gì.
-- “Cài đặt…” trong công cụ của trò chơi, Gói .pkg và Tải xuống › Orbit và BlackBox: gắn ngay tại chỗ (đưa vào thư mục trò chơi của ổ đó, không sao chép, ShadowMount gắn), hoặc cài sang ổ khác hay PS5 khác (bản sao đã kiểm tra, giữ hoặc xóa bản gốc).
-- “Cài đặt… › Gắn tại chỗ” cho .pkg Kraken: trò chơi được khai báo với máy và chạy thẳng từ gói, không giải nén gì — bằng Kraken Mount nếu đã cài, nếu không thì bằng bản tích hợp của chúng tôi (công việc của Kraken Mount trong engine của chúng tôi, với ampr-emu-ng, pgo_stub và dlc_emu do chúng tôi biên dịch; cần kstuff). Trò chơi đã do ShadowMount quản lý hoặc đã được máy cài sẽ không bị đụng tới. Bản đầu tiên, để thử.
-
-Đang chờ Dropbox phê duyệt môi trường chính thức. Đồng bộ tự động giữa các PS5 và cài đặt sang máy khác là tính năng phiên bản đầu, vẫn cần thử nghiệm trên máy.
+- Sao lưu: thẻ Sao lưu toàn bộ (bản lưu trữ mới nhất, Sao lưu, Khôi phục, kế hoạch, bản lưu trữ theo máy); Thùng rác chuyển vào ≡ Thao tác.
+- Sao lưu toàn bộ: đánh dấu trò chơi là lấy mọi trò (bộ nhớ trong, ổ ngoài, máy đã cài, gói .pkg), với tổng dung lượng thật.
+- Chuyển dữ liệu › Sao lưu đầy đủ › Khôi phục: chọn một bản sao lưu đầy đủ (ổ đĩa, NAS), xem báo cáo — “nếu SSD của bạn còn nguyên” và “nếu SSD của bạn bị mất” — rồi một kế hoạch so sánh từng mục với máy mà không thay đổi gì.
+- Khôi phục theo thứ tự an toàn (cài đặt, lượt lưu, ứng dụng, trò chơi, ảnh chụp): tệp mới hơn trên máy được giữ, những gì bị thay thế được cất riêng trước, không bao giờ trong lúc chơi. Tài khoản và hệ thống: hướng dẫn sau.
+- Sao lưu đầy đủ › Khôi phục: lượt lưu được khôi phục từng cái qua bước nhập đã kiểm tra (đóng trò chơi, bản an toàn, kiểm tra cuối) vào hồ sơ đã chọn; nếu từ PS5 khác, mỗi hồ sơ trong bản sao lưu được ghép với một hồ sơ ở đây (Options trên TV, menu trên web), có ký lại.
+- Khôi phục: "Kiểm tra bản lưu trữ" đọc lại từng tệp của bản sao lưu toàn bộ (dấu vân tay trong manifest) và nêu các tệp bị thiếu hoặc hỏng, trước khi khôi phục bất cứ thứ gì.
+- Sao lưu toàn bộ: cài đặt Backup Center (kế hoạch, trình giả lập, tùy chọn đồng bộ, thiết bị không kèm mật khẩu) nằm trong bản lưu; khi khôi phục, các kế hoạch còn thiếu quay lại và các thiết bị cần kết nối lại được nêu tên.
+- Sao lưu toàn bộ › báo cáo › Tự làm: danh sách tiếp tục theo thứ tự (tên máy, khởi động, ID tài khoản, ứng dụng, dữ liệu lưu, kết nối, Chơi từ xa, thiết bị, bản sao Sony), mỗi bước được kiểm tra trên máy.
+- Kế hoạch: «Sau mỗi lượt chơi» sao lưu bản lưu của trò vừa đóng, 1 phút sau, vào nơi lưu của kế hoạch.
+- Bản sao Sony: chép vào bộ nhớ trong, USB khác, NAS, đám mây hoặc PS5 kia, rồi đặt lại vào USB để khôi phục.
+- Bắt đầu › Sao lưu Sony vào USB: hướng dẫn đến màn hình của Sony, nhận ra bản sao lưu mới khi quay lại, xác nhận, rồi sao chép có kiểm tra sang NAS hoặc đám mây.
+- Sao lưu toàn bộ › báo cáo › Cúp: khôi phục có hướng dẫn, chọn hồ sơ gốc và hồ sơ đích, sao chép trước và hoàn tác; từ PS5 khác chỉ khi cùng tài khoản.
+- Chuyển dữ liệu: mặc định là chế độ đơn giản (Sao chép hoặc Di chuyển); ≡ Hành động › Chế độ chuyên gia cho Nén, Đồng bộ, sao lưu toàn bộ và tệp.
+- Lượt chuyển đang chạy trở thành trình quản lý: Đang chạy, Đang chờ, Đã xong, Lỗi; tạm dừng, tiếp tục, “Đưa lên đầu”, tạm dừng tất cả.
+- Chuyển dữ liệu › Gói .pkg: game do máy cài nay hiển thị, có thể sao chép, di chuyển (một lần xác nhận) và gỡ cài đặt; cả từ thẻ game (Tam giác › Gửi tới… / Gỡ cài đặt).
+- Chuyển dữ liệu: từ NAS này sang NAS khác, qua Tệp (bản sao được kiểm tra).
+- Thùng rác: “Khôi phục tất cả” đưa trở lại cùng lúc mọi thứ đã bị chuyển vào trong cùng một ngày.
+- Tới NAS, tệp nhỏ đi qua ba kết nối song song: sao lưu toàn bộ nhanh hơn.
+- PS5 từ xa: PS5 tự mở cổng trên bộ định tuyến (UPnP, NAT-PMP) và cho biết điều gì đang chặn.
+- Thiết bị mới: NAS qua SFTP (mật khẩu hoặc khóa; khóa của NAS được kiểm tra mỗi lần kết nối) và qua NFS (tự tìm thư mục chia sẻ), trên TV và web.
+- Gửi dữ liệu lưu hoặc trò chơi cho bạn bè, luôn sau khi bạn ấy bấm “Chấp nhận” trên TV: dữ liệu lưu của bạn ấy được sao lưu trước, và quyền truy cập chỉ dùng cho lần gửi đó.
+- Bản lưu PS4: được đưa lại vào máy như bản lưu PS5 (ảnh và khóa của bản lưu), từ một bản sao hoặc bản sao lưu toàn bộ, với cùng bản sao an toàn và cùng bước kiểm tra.
+- Khi cài lần đầu, bốn màn hình: Chào mừng, Điều cốt yếu, Ứng dụng chị em, Điện thoại. Không bao giờ sau khi cập nhật.
+- Cài đặt: 11 mục với tên và thứ tự của PS5 Center; mỗi cài đặt giữ nguyên chỗ, □ (hoặc các nút viên thuốc trên web) chuyển giữa các phần của một mục.
+- Thông báo: mỗi cái có thể đánh dấu đã xem hoặc xóa; mới nhất ở trên; «Đánh dấu tất cả đã xem».
+- PS5 Center, ứng dụng anh em để quản lý mọi máy của bạn: dùng chung bộ máy với Backup Center, có trang web riêng (cổng 52372) và cài đặt từ Backup Center.
 
 <p align="center">
   <img src="../assets/screenshots/en-oled-home.png" alt="PS5 Backup Center — Màn hình chính" width="88%">
@@ -31,7 +43,7 @@
 
 **Tải xuống, cài đặt và chuyển trò chơi.** Nhận trò chơi từ một PS5 đã ghép đôi trên mạng nội bộ. Sao lưu, so sánh, đồng bộ và khôi phục dữ liệu lưu giữa PS5, ổ USB, NAS và dịch vụ đám mây từ TV hoặc trình duyệt. Quản lý ứng dụng, DLC PS5 và dữ liệu lưu của Switch và trình giả lập tương thích.
 
-[Tính năng mới 3.2.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.2.0)
+[Tính năng mới 3.3.0](https://github.com/consolecenterstudio/ps5-backup-center/releases/tag/v3.3.0)
 
 **Bộ sưu tập của bạn. Tiến trình của bạn. Bản sao lưu của bạn.**
 
