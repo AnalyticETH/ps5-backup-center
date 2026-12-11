@@ -22,7 +22,7 @@ fi
     -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/garlic_owner_lookup_test.c" -o "$build_dir/garlic_owner_lookup_test"
 "$build_dir/garlic_owner_lookup_test" "$build_dir/duplicate-username.dat"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g $sanitizers -pthread \
+"${CC:-clang}" -std=c11 -Wall -Wextra -Werror -g $sanitizers -pthread \
     -ffunction-sections -fdata-sections $link_gc \
     -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/garlic_mount_recovery_test.c" -lsqlite3 -o "$build_dir/garlic_mount_recovery_test"
