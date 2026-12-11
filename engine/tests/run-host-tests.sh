@@ -90,7 +90,7 @@ legacy_sqlite_link="$build_dir/sqlite3.o"
 if [ ! -f "$legacy_sqlite_link" ]; then legacy_sqlite_link="-lsqlite3"; fi
 "${CC:-cc}" -std=c11 -g $sanitizers -pthread \
     -ffunction-sections -fdata-sections $link_gc \
-    -I"$root/engine/tests/ps5_stubs" -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
+    -I"$root/engine/tests/ps5_stubs" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/garlic_legacy_owner_test.c" $legacy_sqlite_link -lm -o "$build_dir/garlic_legacy_owner_test"
 "$build_dir/garlic_legacy_owner_test" "$build_dir/core-owner-console"
 legacy_source_selection=""
