@@ -242,7 +242,11 @@ void Engine::native_sync_init() {
     hooks.notify = [](const std::string& title, const std::string& detail) { notify::send(title, detail); };
     native_sync_ = std::make_unique<native_sync::Controller>(dir_, link_id_, std::move(hooks));
     // A refused controller still protects queued archive history from retention.
-    std::string error; if (!native_sync_->start(error)) log("native sync startup blocked: %s", error.c_str());
+    std::string error;
+    if (!native_sync_->start(error)) {
+        log("native sync startup blocked: %s", error.c_str());
+        notify::send("Save sync needs attention", "Native sync state requires review. Backups continue; automatic retention is paused.");
+    }
 }
 
 bool Engine::native_sync_inspect(const Json&, Json& result, const std::atomic<bool>& stop, std::string& error) {
