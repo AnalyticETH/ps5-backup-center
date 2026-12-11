@@ -183,7 +183,7 @@ extern "C" int gc_import_encrypted(const char* image, const char*, int, const ch
     out->sfo_zeroed = fixture.mode == "second_preflight" && fixture.finishes != 0; return 0;
 }
 extern "C" int gc_import_finish(const char*, const gc_finish_options*, gc_finish_info* out, char*, size_t) {
-    ++fixture.finishes; *out = {}; out->db_ok = 1; write(receiving, "installed");
+    ++fixture.finishes; *out = {}; out->db_ok = 1; out->account_id = 0x1234567890abcdefULL; write(receiving, "installed");
     if (fixture.mode == "blocking_finish") block();
     return fixture.mode == "finish_failure" ? -1 : 0;
 }
