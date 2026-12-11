@@ -325,6 +325,9 @@ void depot_metadata_validation() {
     auto inventories = malformed["inventories"], inventory = inventories[c1], accounts = inventory["accounts"], account = accounts[0];
     account.set("account_status", "known_nonzero"); accounts = Json::array(); accounts.push(account); inventory.set("accounts", accounts); inventories.set(c1, inventory); malformed.set("inventories", inventories);
     check(!validate_depot(malformed, error), "account status cannot contradict an archived account identity");
+    malformed = valid;
+    Json history = Json::array(), record = Json::object(); record.set("version", 1); record.set("owner_token", "not-a-token"); history.push(record); malformed.set("history", history);
+    check(!validate_depot(malformed, error), "malformed transfer history cannot authorize reconciliation");
 
     MemoryStore store; Depot writer(store, "/semantic");
     check(writer.initialize(error) && writer.acquire(token1, c1, 0, error), "acquire semantic depot fixture");

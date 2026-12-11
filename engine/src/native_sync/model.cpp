@@ -119,6 +119,23 @@ bool archive_binding(const Json& archive, const Json& profiles, const std::strin
         archive["path"].as_string().empty() || !archive["path"].as_string().starts_with("/") || archive["path"].as_string().find("..") != std::string::npos) return false;
     return profile_member(profiles, profile, archive["console_id"].as_string(), archive["source_user_id"].as_string());
 }
+bool owner_token(const std::string& token) {
+    return token.size() == 32 && token.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+bool nonnegative_integer(const Json& value) {
+    return value.is_number() && value.as_int(-1) >= 0 && value.as_number(-1) == static_cast<double>(value.as_int(-1));
+}
+bool history_record(const Json& record) {
+    std::string profile, platform, title;
+    const auto action = record["action"].as_string(), state = record["state"].as_string();
+    return record.is_object() && exact_version(record["version"], 1) && owner_token(record["owner_token"].as_string()) &&
+           opaque_id(record["console_id"].as_string()) && nonnegative_integer(record["expected_generation"]) &&
+           (action == "publish" || action == "pull" || action == "confirm_baseline") &&
+           (state == "verified" || state == "reconciled_verified") && record["row"].is_object() &&
+           split_key(record["selected_key"].as_string(), profile, platform, title) &&
+           record["row"]["key"].as_string() == record["selected_key"].as_string() && record["row"]["profile_id"].as_string() == profile &&
+           record["row"]["platform"].as_string() == platform && record["row"]["title_id"].as_string() == title;
+}
 bool omits_slots(const Json& local, const Json& incoming) {
     for (const auto& slot : local["slots"].items()) {
         bool found = false;
@@ -201,8 +218,9 @@ bool validate_depot(const Json& depot, std::string& error) {
         !generation.is_number() || generation.as_int(-1) < 0 || generation.as_int(-1) >= 1000000000 || generation.as_number(-1) != static_cast<double>(generation.as_int(-1)) ||
         !depot["saves"].is_object() || !depot["baselines"].is_object() || !valid_inventory(depot["inventories"]) ||
         (generation.as_int() != 0 && !content_hash(depot["previous_hash"].as_string())) ||
-        (depot.has("history") && !depot["history"].is_array())) { error = "native depot metadata shape is invalid"; return false; }
+        (depot.has("history") && (!depot["history"].is_array() || depot["history"].size() > 1))) { error = "native depot metadata shape is invalid"; return false; }
     if (!validate_profiles(depot["profiles"], depot["inventories"], error)) return false;
+    for (const auto& record : depot["history"].items()) if (!history_record(record)) { error = "native depot transfer history is invalid"; return false; }
     for (const auto& [key, save] : depot["saves"].members()) {
         std::string profile, platform, title;
         if (!split_key(key, profile, platform, title) || !save.is_object() || save["profile_id"].as_string() != profile || !observation(save) ||
