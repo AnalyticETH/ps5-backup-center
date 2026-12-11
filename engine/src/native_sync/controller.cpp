@@ -97,12 +97,22 @@ bool Controller::reconcile(const Json& config, const Json& active, std::uint64_t
 
 bool Controller::start(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    error.clear();
+    if (!startup_error_.empty()) { error = startup_error_; return false; }
+    const auto refused = [&] {
+        startup_error_ = error.empty() ? "native sync startup failed" : error;
+        error = startup_error_; stop_ = true;
+        state_ = config_ = depot_ = plan_ = Json::object(); command_ = game_ = Json(); window_id_.clear();
+        return false;
+    };
     struct stat st{};
     const std::string path = fs::join(dir_, "state.json");
     if (::lstat(fs::host(path).c_str(), &st) == 0) {
-        if (!saves::restore_read_journal(path, state_, error) || state_["version"].as_number(-1) != 1 || !state_["config"].is_object()) return false;
+        if (!saves::restore_read_journal(path, state_, error)) return refused();
+        if (state_["version"].as_number(-1) != 1) { error = "unsupported native-sync state version"; return refused(); }
+        if (!state_["config"].is_object()) { error = "invalid native-sync state configuration"; return refused(); }
         config_ = state_["config"];
-    } else if (errno != ENOENT) { error = "native-sync state unreadable"; return false; }
+    } else if (errno != ENOENT) { error = "native-sync state unreadable"; return refused(); }
     runtime_.load(state_["runtime"]); game_ = Json(); game_seen_ = {}; ++game_epoch_; window_id_.clear(); reconcile_after_ = {};
     state_.set("state", "starting"); state_.set("sync_ready", false);
     state_.set("console_id", console_);
@@ -114,15 +124,18 @@ bool Controller::start(std::string& error) {
         state_.set("pending_command", Json());
     }
     state_.set("command_running", false);
-    if (!persist(error)) return false;
+    if (!persist(error)) return refused();
     stop_ = false; observer_ = std::thread([this] { observe_games(); }); worker_ = std::thread([this] { loop(); }); return true;
 }
 
 void Controller::stop() {
     stop_ = true; cv_.notify_all(); if (observer_.joinable()) observer_.join(); if (worker_.joinable()) worker_.join();
 }
-bool Controller::enabled() const { std::lock_guard<std::mutex> lock(mutex_); return config_["enabled"].as_bool(); }
-bool Controller::protects_archive(const std::string& remote) const { std::lock_guard<std::mutex> lock(mutex_); return !remote.empty() && config_["remote_id"].as_string() == remote; }
+bool Controller::enabled() const { std::lock_guard<std::mutex> lock(mutex_); return startup_error_.empty() && config_["enabled"].as_bool(); }
+bool Controller::protects_archive(const std::string& remote) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !startup_error_.empty() || (!remote.empty() && config_["remote_id"].as_string() == remote);
+}
 bool Controller::window_valid(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return window_locked(id);
@@ -133,6 +146,7 @@ bool Controller::settled_locked() const {
            runtime_.settled(scheduler_time());
 }
 bool Controller::window_locked(const std::string& id) const {
+    if (!startup_error_.empty()) return false;
     const auto at = monotonic();
     return !stop_ && config_["enabled"].as_bool() && game_["state"].as_string() == "idle" &&
            game_seen_ != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - game_seen_ < std::chrono::seconds(2) &&
@@ -191,6 +205,14 @@ void Controller::configure_destination(Json updated) {
 
 Json Controller::request(const std::string& method, const std::string& operation, const Json& body, std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!startup_error_.empty()) {
+        if (method != "GET" || operation != "status") { error = startup_error_; return Json(); }
+        Json status = Json::object(); status.set("state", "blocked"); status.set("console_id", console_);
+        status.set("blocker", "native_sync_startup_failed"); status.set("error", startup_error_);
+        status.set("enabled", false); status.set("sync_ready", false); status.set("window_open", false); status.set("retention_paused", true);
+        status.set("message", "Native sync state requires review. Backups continue; automatic retention is paused.");
+        return status;
+    }
     if (method == "GET") {
         if (operation == "status") {
             Json status = state_; status.set("config", Json()); status.set("runtime", runtime_.save());

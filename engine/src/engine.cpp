@@ -5388,7 +5388,7 @@ std::string console_key(const Json& c) {
 }  // namespace
 
 void Engine::apply_retention_at(const std::string& place_id, const std::string& item_key, int keep, const Json& parts, const std::string& marker) {
-    if (keep <= 0 || item_key.empty()) return;
+    if (keep <= 0 || item_key.empty() || (native_sync_ && native_sync_->protects_archive(place_id))) return;
     // B19 : une sauvegarde complète ne se retire que par son plan (marque « plan:<id> »), jamais une faite à la main.
     const bool full = item_key == "system:full-backup";
     if (full && marker.rfind("plan:", 0) != 0) return;
@@ -5439,7 +5439,7 @@ void Engine::apply_retention_at(const std::string& place_id, const std::string& 
 }
 
 void Engine::apply_retention(const std::string& folder, const std::string& item_key, int keep) {
-    if (keep <= 0) return;
+    if (keep <= 0 || (native_sync_ && native_sync_->protects_archive(""))) return;
     const Json idx = backup::read_index(folder);
     struct V { std::string bundle; std::int64_t t; bool protect; };
     std::vector<V> versions;

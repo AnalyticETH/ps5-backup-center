@@ -55,7 +55,7 @@ private:
     std::int64_t now() const;
     std::int64_t scheduler_time() const;
     std::chrono::steady_clock::time_point monotonic() const;
-    std::string dir_, console_;
+    std::string dir_, console_, startup_error_;
     ControllerHooks hooks_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
