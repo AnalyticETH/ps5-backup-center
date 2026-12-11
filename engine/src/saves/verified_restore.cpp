@@ -33,6 +33,17 @@ struct CheckCleanup {
 std::string account_hex(std::uint64_t id) {
     char value[17]; std::snprintf(value, sizeof value, "%016" PRIX64, id); return value;
 }
+bool native_title_matches(const std::string& title, bool ps4) {
+    if (!title.starts_with("CUSA") && !title.starts_with("PPSA")) return true;
+    return title.size() == 9 && title.find_first_not_of("0123456789", 4) == std::string::npos &&
+           title.starts_with(ps4 ? "CUSA" : "PPSA");
+}
+bool import_matches(const gc_import_info& pre, const RestoreSaveRequest& req, const std::string& slot,
+                    bool ps4, const std::string& account) {
+    return !pre.sfo_zeroed && pre.ps4 == static_cast<int>(ps4) && native_title_matches(req.title_id, ps4) &&
+           std::string(pre.title_id) == req.title_id && std::string(pre.dir_name) == slot && pre.user_account_known &&
+           sync_profiles::normalized_account(account_hex(pre.user_account_id)) == account && (pre.match || req.allow_resign);
+}
 bool idle() {
     char title[16] = {};
     const int state = gc_probe_running_title(title);
@@ -171,9 +182,8 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
         gc_import_info pre{}; char detail[512] = {};
         const bool ok = gc_import_encrypted(fs::host(image).c_str(), is_ps4 ? fs::host(key).c_str() : nullptr, is_ps4, req.user_id.c_str(), &pre, detail, sizeof detail) == 0;
         const bool unmounted = gc_unmount() == 0;
-        if (!ok || !unmounted || pre.sfo_zeroed || std::string(pre.title_id) != req.title_id || std::string(pre.dir_name) != name.substr(6) ||
-            !pre.user_account_known || sync_profiles::normalized_account(account_hex(pre.user_account_id)) != account || (!pre.match && !req.allow_resign))
-            return fail("preflight", "source ownership or title verification failed");
+        if (!ok || !unmounted || !import_matches(pre, req, name.substr(6), is_ps4, account))
+            return fail("preflight", "source platform, ownership or title verification failed");
     }
     Json reviewed_state;
     if (!restore_save_state(req.user_id, req.title_id, ps4, reviewed_state, error) ||
@@ -201,6 +211,9 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
         gc_import_info pre{}; gc_finish_info finish{}; char detail[512] = {};
         if (gc_import_encrypted(fs::host(image).c_str(), ps4 ? fs::host(key).c_str() : nullptr, ps4, req.user_id.c_str(), &pre, detail, sizeof detail) != 0) {
             gc_unmount(); return fail("prepare", detail);
+        }
+        if (!import_matches(pre, req, std::string(fs::basename(image)).substr(6), ps4, account)) {
+            gc_unmount(); return fail("prepare", "source platform, ownership or title changed before private preparation");
         }
         gc_finish_options options{}; const std::string host_stage = fs::host(staged);
         options.stage_root = host_stage.c_str(); options.strict_owner = 1; options.allow_confirmed_zero = confirmed_zero && req.allow_confirmed_zero;
@@ -266,9 +279,18 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
             gc_mount_info mounted{}; char detail[512] = {};
             const bool ok = gc_mount_save(fs::host(image).c_str(), &mounted, detail, sizeof detail) == 0;
             const bool unmounted = gc_unmount() == 0;
-            if (!ok || !unmounted || !mounted.sfo_ok || mounted.sfo_zeroed || !mounted.owner_fields_known || !mounted.owner_parameters_valid ||
+            if (!ok || !unmounted || std::string(mounted.title_id) != req.title_id ||
+                !mounted.sfo_ok || mounted.sfo_zeroed || !mounted.owner_fields_known || !mounted.owner_parameters_valid ||
                 mounted.user_id != static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16)) ||
                 sync_profiles::normalized_account(account_hex(mounted.account_id)) != account) return false;
+            // Earlier mount reports omit platform; inspect another disposable import copy.
+            const auto slot = std::string(fs::basename(image)).substr(6);
+            const auto key = fs::join(std::string(fs::dirname(image)), slot + ".bin");
+            gc_import_info pre{};
+            const bool imported = gc_import_encrypted(fs::host(image).c_str(), ps4 ? fs::host(key).c_str() : nullptr,
+                                                       ps4, req.user_id.c_str(), &pre, detail, sizeof detail) == 0;
+            const bool released = gc_unmount() == 0;
+            if (!imported || !released || !import_matches(pre, req, slot, ps4, account)) return false;
         }
         return content_matches(live, expected_fp);
     };

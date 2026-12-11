@@ -76,6 +76,7 @@ void run_case(const std::string& failure, bool ps4, unsigned number, bool live =
     request.images_dir = root + "/source"; request.user_id = user; request.title_id = fixture.title;
     request.state_dir = root + "/state"; request.transaction_id = "check"; request.check_only = !live;
     request.window_valid = [] { return fixture.window; };
+    request.allow_confirmed_zero = failure == "confirmed_zero" || failure == "zero_database_user" || failure == "identity_unreadable";
     if (failure == "stale_snapshot") request.expected_receiving_state = std::string(64, 'f');
     Json before_state;
     if (live) {
@@ -104,7 +105,7 @@ void run_case(const std::string& failure, bool ps4, unsigned number, bool live =
         if (failure == "missing_template") check(result.code == "destination_game_setup_required", "missing PS4 template is reported during check-only");
         if (failure == "extra_images" || failure == "extra_database") check(result.code == "extra_slots", "receiving-only images and database slots both block check-only");
         if (failure == "database_slot_alias") check(result.code == "database" && fixture.finishes == 2, "equal image and row counts cannot hide a duplicated slot and an omitted slot");
-        if (failure == "zero_not_allowed" || failure == "identity_unreadable") check(result.code == "no_account_id", "unknown identity or zero without explicit permission cannot prepare an import");
+        if (failure == "zero_not_allowed" || failure == "identity_unreadable") check(result.code == "ownership_unavailable", "unknown identity or zero without explicit permission cannot prepare an import");
         const bool first_format = failure == "format_mismatch" || failure == "title_family" || failure == "malformed_title";
         const bool second_format = failure == "second_format" || failure == "second_title" || failure == "second_slot";
         if (first_format) check(result.code == "preflight", "source format and exact native title family must agree before destination preparation");
@@ -131,7 +132,7 @@ extern "C" int gc_probe_running_title(char out[16]) {
 extern "C" int gc_unmount() { fixture.mounted.clear(); return 0; }
 extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) {
     check(fixture.live_operation, "check-only must not mount installed receiving files"); ++fixture.mounts; *out = {};
-    out->sfo_ok = out->owner_fields_known = 1;
+    out->sfo_ok = out->owner_fields_known = out->owner_parameters_valid = 1;
     out->account_id = fixture.account; out->user_id = static_cast<std::uint32_t>(std::strtoul(fixture.user.c_str(), nullptr, 16));
     const auto title = fixture.failure == "final_title" ? fixture.source_ps4 ? "CUSA00002" : "PPSA00002" : fixture.title.c_str();
     std::snprintf(out->title_id, sizeof out->title_id, "%s", title); return 0;
@@ -153,6 +154,7 @@ extern "C" int gc_import_encrypted(const char* image, const char*, int ps4, cons
 extern "C" int gc_import_finish(const char* user, const gc_finish_options* options, gc_finish_info* out, char*, size_t) {
     ++fixture.finishes; *out = {};
     check(options && options->stage_root && options->strict_owner && std::string(options->stage_root).find("/restore-prepared/check/install") != std::string::npos, "platform finish is confined to a strict private staging root");
+    check(options->allow_confirmed_zero == (fixture.account == 0), "only explicitly allowed confirmed-zero preparation sets the platform zero option");
     out->account_id = fixture.account; out->db_ok = 1;
     if (fixture.failure == "missing_template" || fixture.failure == "finish_owner") { out->owner_result = 1; return 0; }
     if (fixture.failure == "finish_account") out->account_id = fixture.account + 1;
@@ -201,7 +203,7 @@ int main(int argc, char** argv) {
     check(argc == 2, "preflight host fixture root missing"); pbc::fs::set_host_root(argv[1]);
     unsigned number = 1;
     run_case("", false, number++); run_case("", true, number++); run_case("missing_template", true, number++);
-    for (const std::string failure : {"finish_owner", "finish_account", "finish_database", "database_owner", "database_user", "database_missing", "database_duplicate", "database_slot_alias", "prepared_content", "extra_images", "extra_database", "schema_trigger", "schema_foreign_key", "stale_snapshot", "receiving_change", "receiving_metadata_change", "receiving_database_change", "window_closed", "game_running", "game_unknown", "stopped", "identity_unreadable"}) run_case(failure, false, number++);
+    for (const std::string failure : {"finish_owner", "finish_account", "finish_database", "database_owner", "database_user", "database_missing", "database_duplicate", "database_slot_alias", "prepared_content", "extra_images", "extra_database", "schema_trigger", "schema_foreign_key", "stale_snapshot", "receiving_change", "receiving_metadata_change", "receiving_database_change", "window_closed", "game_running", "game_unknown", "stopped", "confirmed_zero", "zero_not_allowed", "zero_database_user", "identity_unreadable"}) run_case(failure, false, number++);
     run_case("database_slot_alias", true, number++);
     for (const bool ps4 : {false, true}) {
         for (const std::string failure : {"format_mismatch", "title_family", "malformed_title", "second_format", "second_title", "second_slot", "other_supported_title"}) run_case(failure, ps4, number++);
