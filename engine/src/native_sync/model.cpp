@@ -15,6 +15,13 @@ bool endpoint_present(const Json& inventories, const std::string& console, const
     for (const auto& account : inventories[console]["accounts"].items()) if (account["user_id"].as_string() == user) ++found;
     return opaque_id(console) && sync_profiles::valid_user(user) && found == 1 && inventories[console]["complete"].as_bool();
 }
+bool endpoint_identity_known(const Json& inventories, const std::string& console, const std::string& user) {
+    for (const auto& account : inventories[console]["accounts"].items()) if (account["user_id"].as_string() == user) {
+        const auto status = account["account_status"].as_string();
+        return status == "known_nonzero" || status == "confirmed_zero";
+    }
+    return false;
+}
 std::string profile_for(const Json& profiles, const std::string& console, const std::string& user) {
     std::string found;
     for (const auto& profile : profiles.items()) if (profile["confirmed"].as_bool())
@@ -139,32 +146,49 @@ Json make_plan(const std::string& console, const Json& depot, const Json& local,
         const bool have_local = !local_save.is_null(), have_remote = !remote.is_null();
         const auto baseline = row["baseline"]["fingerprint"].as_string();
         const auto here = local_save["fingerprint"].as_string(), there = remote["fingerprint"].as_string();
+        const Json decision = decisions[key];
+        const bool reviewed_choice = decision["generation"].as_int(-1) == depot["generation"].as_int() &&
+            decision["local_fingerprint"].as_string() == here && decision["depot_fingerprint"].as_string() == there &&
+            (decision["source"].as_string() == "local" || decision["source"].as_string() == "depot");
         if (user.empty() || !endpoint_present(depot["inventories"], console, user)) blocker = "profile_mapping_uncertain";
         else if (save_key(profile, item["platform"].as_string(), item["title_id"].as_string()) != key || counts[key] > 1) blocker = "ambiguous_save_identity";
         else if (!complete_user(local, user) || (have_local && !observation(local_save)) || (have_remote && !observation(remote))) blocker = "inspection_uncertain";
         else if (have_local && have_remote && local_save["format"].as_string() != remote["format"].as_string()) blocker = "incompatible_format";
         else if (!baseline.empty() && (!content_hash(baseline) || row["baseline"]["fingerprint_version"].as_int() != fingerprint_version)) blocker = "baseline_incompatible";
         else if (!baseline.empty() && (!have_local || !have_remote)) blocker = "unexpected_disappearance";
-        else if (have_local && have_remote && here == there) action = here == baseline ? "none" : "confirm_baseline";
+        else if (have_local && have_remote && here == there) {
+            if (local_save["ownership_verified"].as_bool() && local_save["database_verified"].as_bool()) action = here == baseline ? "none" : "confirm_baseline";
+            else {
+                // Content equality cannot establish that the receiving profile can use the save.
+                row.set("repair_required", true);
+                if (!endpoint_identity_known(depot["inventories"], console, user)) blocker = "receiving_identity_unreadable";
+                else if (reviewed_choice && decision["source"].as_string() == "depot" && decision["repair"].as_bool()) action = "pull";
+                else blocker = "receiving_repair_review";
+            }
+        }
         else if (baseline.empty()) {
             if (have_local && have_remote) {
-                const auto decision = decisions[key]["source"].as_string();
-                if (decision == "local") action = "publish";
-                else if (decision == "depot") action = "pull";
+                if (reviewed_choice) action = decision["source"].as_string() == "local" ? "publish" : "pull";
                 else blocker = "initial_difference_review";
             } else if (have_local) action = "publish";
             else if (have_remote) action = "pull";
-        } else if (here != baseline && there != baseline) blocker = "both_changed";
+        } else if (here != baseline && there != baseline) {
+            if (reviewed_choice) action = decision["source"].as_string() == "local" ? "publish" : "pull";
+            else blocker = "both_changed";
+        }
         else if (here != baseline) action = "publish";
         else if (there != baseline) action = "pull";
         if (blocker.empty() && action == "pull") {
             const auto capability = preferences["validated"][profile][item["platform"].as_string()];
-            if (!capability["ownership"].as_bool() || !capability["database"].as_bool() || !capability["gameplay"].as_bool()) blocker = "platform_validation_required";
-            else if (have_local && omits_slots(local_save, remote) && !preferences["replacement_permissions"][key].as_bool() && !decisions[key]["reviewed_replacement"].as_bool()) blocker = "extra_slots_review";
+            if (preferences["recovery"]["incoming_paused"].as_bool() || preferences["recovery"]["reconciliation_required"].as_bool()) blocker = "incoming_recovery_paused";
+            else if (!capability["ownership"].as_bool() || !capability["database"].as_bool() || !capability["gameplay"].as_bool() ||
+                (capability.has("user_id") && capability["user_id"].as_string() != user)) blocker = "platform_validation_required";
+            else if (have_local && omits_slots(local_save, remote) && !preferences["replacement_permissions"][key].as_bool() && !(reviewed_choice && decision["reviewed_replacement"].as_bool())) blocker = "extra_slots_review";
             else if (local["game_state"].as_string() != "idle") blocker = "game_not_confirmed_idle";
             else if (!window) blocker = "sync_window_required";
         }
         if (blocker.empty() && action == "publish" && local["game_state"].as_string() != "idle") blocker = "game_not_confirmed_idle";
+        if (blocker.empty() && action == "publish" && (!local_save["ownership_verified"].as_bool() || !local_save["database_verified"].as_bool())) blocker = "source_ownership_or_database_unverified";
         if (!blocker.empty()) { row.set("pending_action", action); action = "blocked"; row.set("blocker", blocker); }
         row.set("action", action); rows.push(row);
     }

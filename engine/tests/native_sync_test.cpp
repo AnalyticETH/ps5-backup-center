@@ -106,6 +106,81 @@ void planning() {
     check(!validate_profiles(mappings, inventory, error), "ambiguous duplicate profile mappings rejected");
 }
 
+void bound_decisions() {
+    auto depot = metadata(); remote(depot, a);
+    Json decision = Json::object(), decisions = Json::object(); decision.set("source", "depot"); decisions.set(key, decision);
+    check(row(depot, local(b), true, decisions)["blocker"].as_string() == "initial_difference_review", "a bare source preference cannot authorize an initial transfer");
+    decision.set("generation", 0); decision.set("local_fingerprint", b); decision.set("depot_fingerprint", a);
+    for (const char* source : {"local", "depot"}) {
+        decision.set("source", source); decisions.set(key, decision);
+        check(row(depot, local(b), true, decisions)["action"].as_string() == (std::string(source) == "local" ? "publish" : "pull"), "initial source choice binds current generation and both fingerprints");
+        common(depot, c);
+        check(row(depot, local(b), true, decisions)["action"].as_string() == (std::string(source) == "local" ? "publish" : "pull"), "current reviewed source resolves dual changes");
+        depot.set("baselines", Json::object());
+        for (const char* field : {"generation", "local_fingerprint", "depot_fingerprint"}) {
+            auto stale = decision;
+            if (std::string(field) == "generation") stale.set(field, 1);
+            else stale.set(field, c);
+            auto previous = Json::object(); previous.set(key, stale);
+            check(row(depot, local(b), true, previous)["blocker"].as_string() == "initial_difference_review", "stale initial decisions cannot select a source");
+            common(depot, c);
+            check(row(depot, local(b), true, previous)["blocker"].as_string() == "both_changed", "stale dual-change decisions cannot select a source");
+            depot.set("baselines", Json::object());
+        }
+    }
+    common(depot, b);
+    auto observed = local(b), extra = save(b); extra.set("slots", parse(R"(["slot","extra"])"));
+    Json saves = Json::array(); saves.push(extra); observed.set("saves", saves);
+    decision.set("source", "depot"); decision.set("reviewed_replacement", true); decisions.set(key, decision);
+    check(row(depot, observed, true, decisions)["action"].as_string() == "pull", "reviewed replacement binds the same source decision");
+    depot.set("generation", 1);
+    check(row(depot, observed, true, decisions)["blocker"].as_string() == "extra_slots_review", "stale replacement consent cannot authorize slot removal during an otherwise eligible pull");
+    auto invalid = save(b); invalid.set("ownership_verified", false); saves = Json::array(); saves.push(invalid); observed = local(b); observed.set("saves", saves);
+    check(row(metadata(), observed)["blocker"].as_string() == "source_ownership_or_database_unverified", "unverified source cannot advance a baseline by publishing");
+}
+void ownership_repair_planning() {
+    for (const char* failed : {"ownership_verified", "database_verified"}) for (const bool established : {false, true}) {
+        auto depot = metadata(); remote(depot, a); if (established) common(depot, a);
+        auto observed = local(), invalid = save(a); invalid.set(failed, false);
+        Json saves = Json::array(); saves.push(invalid); observed.set("saves", saves);
+        const auto blocked = row(depot, observed);
+        check(blocked["action"].as_string() == "blocked" && blocked["blocker"].as_string() == "receiving_repair_review" && blocked["repair_required"].as_bool(),
+              "equal content with either bad owner or bad database cannot establish or retain a ready baseline");
+        Json decision = Json::object(), decisions = Json::object();
+        decision.set("generation", depot["generation"]); decision.set("source", "depot");
+        decision.set("local_fingerprint", a); decision.set("depot_fingerprint", a);
+        decisions.set(key, decision);
+        check(row(depot, observed, true, decisions)["blocker"].as_string() == "receiving_repair_review", "a previous source choice does not authorize ownership repair");
+        decision.set("repair", true); decisions.set(key, decision);
+        const auto repair = row(depot, observed, true, decisions);
+        check(repair["action"].as_string() == "pull" && repair["repair_required"].as_bool(), "explicit depot repair with validated capability uses the ordinary incoming path");
+        check(row(depot, observed, false, decisions)["blocker"].as_string() == "sync_window_required", "reviewed repair still requires an incoming window");
+        check(make_plan(c1, depot, observed, Json::object(), decisions, true)["rows"][0]["blocker"].as_string() == "platform_validation_required", "reviewed repair cannot bypass platform validation");
+        auto paused = preferences(); paused.set("recovery", parse(R"({"incoming_paused":true})"));
+        check(make_plan(c1, depot, observed, paused, decisions, true)["rows"][0]["blocker"].as_string() == "incoming_recovery_paused", "reviewed repair respects a console recovery pause");
+        auto busy = observed; busy.set("game_state", "running");
+        check(row(depot, busy, true, decisions)["blocker"].as_string() == "game_not_confirmed_idle", "reviewed repair waits for a confirmed idle console");
+        for (const char* stale : {"generation", "local_fingerprint", "depot_fingerprint"}) {
+            auto previous = decision;
+            if (std::string(stale) == "generation") previous.set(stale, depot["generation"].as_int() + 1);
+            else previous.set(stale, b);
+            auto stale_decisions = Json::object(); stale_decisions.set(key, previous);
+            check(row(depot, observed, true, stale_decisions)["blocker"].as_string() == "receiving_repair_review", "repair authority binds the current generation and both fingerprints");
+        }
+        auto local_choice = decision; local_choice.set("source", "local"); decisions.set(key, local_choice);
+        check(row(depot, observed, true, decisions)["blocker"].as_string() == "receiving_repair_review", "unverified local content cannot authorize its own repair");
+        decisions.set(key, decision);
+        auto inventories = depot["inventories"], own = inventories[c1], accounts = own["accounts"], account = accounts[0];
+        account.set("account_status", "unknown"); account.set("account_id", ""); accounts = Json::array(); accounts.push(account); own.set("accounts", accounts); inventories.set(c1, own);
+        auto unreadable = depot; unreadable.set("inventories", inventories);
+        check(row(unreadable, observed, true, decisions)["blocker"].as_string() == "receiving_identity_unreadable", "unknown identity cannot be treated as a confirmed zero repair target");
+        account.set("account_status", "known_nonzero"); account.set("account_id", "0x1234"); accounts = Json::array(); accounts.push(account); own.set("accounts", accounts); inventories.set(c1, own);
+        auto activated = depot; activated.set("inventories", inventories);
+        check(row(activated, observed, true, decisions)["action"].as_string() == "pull", "both known nonzero and confirmed zero identities permit explicitly validated repair");
+        check(row(depot, local())["action"].as_string() == (established ? "none" : "confirm_baseline"), "valid identical content retains normal initial and established equality behavior");
+    }
+}
+
 class MemoryStore : public pbc::store::Store {
 public:
     std::map<std::string, std::string> files;
@@ -161,10 +236,10 @@ void coordination() {
     check(!first.read(read, error), "corrupt generation cannot become an empty valid depot");
 }
 void transfer() {
-    for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "journal", "bad_source_user", "bad_source_console", "safety_corrupt", "window_closed", "game_launched"}) {
+    for (const bool repair : {false, true}) for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "ownership", "database", "journal", "bad_source_user", "bad_source_console", "safety_corrupt", "window_closed", "game_launched"}) {
         MemoryStore storage; Depot setup(storage, "/transfer"); std::string error;
         check(setup.initialize(error) && setup.acquire(token1, c1, 0, error), "transfer fixture owner");
-        auto value = metadata(); remote(value, b); common(value, a);
+        auto value = metadata(); remote(value, repair ? a : b); common(value, a);
         if (failure == "bad_source_user" || failure == "bad_source_console") {
             auto saves = value["saves"], incoming = saves[key], ref = incoming["archive"];
             ref.set(failure == "bad_source_user" ? "source_user_id" : "console_id", failure == "bad_source_user" ? "00000009" : "wrong-console-01");
@@ -172,7 +247,14 @@ void transfer() {
         }
         check(setup.commit(value, error) && setup.release(error), "transfer fixture generation");
         Json snapshot; check(setup.read(snapshot, error), "transfer metadata read");
-        Json observed = local(); const auto preview = make_plan(c1, snapshot, observed, preferences(), Json::object(), true);
+        Json observed = local(), decisions = Json::object();
+        if (repair) {
+            auto invalid = save(a); invalid.set("ownership_verified", false); invalid.set("database_verified", false);
+            Json saves = Json::array(); saves.push(invalid); observed.set("saves", saves);
+            Json decision = Json::object(); decision.set("generation", snapshot["generation"]); decision.set("source", "depot"); decision.set("repair", true);
+            decision.set("local_fingerprint", a); decision.set("depot_fingerprint", a); decisions.set(key, decision);
+        }
+        const auto preview = make_plan(c1, snapshot, observed, preferences(), decisions, true);
         std::vector<std::string> calls; bool restored = false, in_window = true, idle = true;
         TransferOps ops; ops.idle = [&] { return idle; }; ops.window = [&] { return in_window; };
         ops.inspect = [&](Json& out, std::string&) { calls.push_back("inspect"); out = observed; return !(failure == "inspection" && restored); };
@@ -185,20 +267,27 @@ void transfer() {
         ops.verify_archive = [&](const Json& ref, std::string&) { calls.push_back("verify_archive"); return !(failure == "safety_corrupt" && ref["console_id"].as_string() == c1); };
         ops.publish_archive = [](const Json& input, const std::string&, Json& out, std::string&) { out = input; return true; };
         ops.preflight = [&](const Json&, const Json&, std::string&) { calls.push_back("preflight"); return failure != "preflight"; };
-        ops.restore = [&](const Json&, const Json&, const Json&, const std::string&, std::string&) { calls.push_back("restore"); restored = true; observed = local(b); return failure != "restore"; };
+        ops.restore = [&](const Json&, const Json&, const Json&, const std::string&, std::string&) {
+            calls.push_back("restore"); restored = true; observed = local(repair ? a : b);
+            if (failure == "ownership" || failure == "database") {
+                auto invalid = save(repair ? a : b); invalid.set(failure == "ownership" ? "ownership_verified" : "database_verified", false);
+                Json saves = Json::array(); saves.push(invalid); observed.set("saves", saves);
+            }
+            return failure != "restore";
+        };
         ops.journal = [&](const Json&, std::string&) { calls.push_back("journal"); return failure != "journal"; };
         Depot transfer(storage, "/transfer"); Json result;
-        const bool ok = execute_row(transfer, c1, token2, preview, key, preferences(), Json::object(), ops, result, error);
+        const bool ok = execute_row(transfer, c1, token2, preview, key, preferences(), decisions, ops, result, error);
         check(ok == failure.empty(), "every transfer failure prevents success and baseline advancement");
         Json final; check(setup.read(final, error), "read final transfer state");
         if (ok) {
-            check(final["baselines"][c1][key]["fingerprint"].as_string() == b, "baseline advances after all verification");
+            check(final["baselines"][c1][key]["fingerprint"].as_string() == (repair ? a : b), "baseline advances after all verification");
             check(final["history"][0]["receiving_safety"]["fingerprint"].as_string() == a, "destination safety archive retained in history");
-            const auto safety_at = std::find(calls.begin(), calls.end(), "receiving-safety"), restore_at = std::find(calls.begin(), calls.end(), "restore");
-            check(safety_at < restore_at, "receiving backup precedes every live restore");
+            const auto safety_at = std::find(calls.begin(), calls.end(), "receiving-safety"), preflight_at = std::find(calls.begin(), calls.end(), "preflight"), restore_at = std::find(calls.begin(), calls.end(), "restore");
+            check(safety_at < preflight_at && preflight_at < restore_at, "receiving backup and preflight precede every live restore and repair");
         } else check(final["generation"].as_int() == snapshot["generation"].as_int(), "failed transfer does not commit generation");
-        if (failure != "" && failure != "restore" && failure != "inspection") check(!restored, "failed prerequisite performs no live restore");
+        if (failure != "" && failure != "restore" && failure != "inspection" && failure != "ownership" && failure != "database") check(!restored, "failed prerequisite performs no live restore");
     }
 }
 }  // namespace
-int main() { planning(); coordination(); transfer(); std::cout << "native SMB sync regression tests passed\n"; }
+int main() { planning(); ownership_repair_planning(); bound_decisions(); coordination(); transfer(); std::cout << "native SMB sync regression tests passed\n"; }
