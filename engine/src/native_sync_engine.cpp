@@ -214,15 +214,17 @@ void Engine::native_sync_init() {
                 plan.keep = 0; if (plans_->put(plan).empty()) { error = "cannot preserve unlimited archive retention"; return false; }
                 plans::Plan check; if (!plans_->get(plan.id, check) || check.keep != 0) { error = "archive retention readback failed"; return false; }
             }
-            for (const auto& target : remotes_->list()) {
-                Json body = Json::object(); body.set("peer", target.id); body.set("auto", "off");
-                set_parties_prefs(body, error); if (!error.empty()) return false;
-            }
-            const Json peers = link_ ? link_->peers() : Json::array();
-            for (const auto& peer : peers.items()) if (peer["paired"].as_bool()) {
-                Json body = Json::object(); body.set("peer", peer["instance"].as_string()); body.set("auto", "off");
-                set_parties_prefs(body, error); if (!error.empty()) return false;
-            }
+        }
+        // Selection alone reserves native ownership, so persisted legacy automation
+        // cannot revive if publishing starts later with the fast resume path.
+        for (const auto& target : remotes_->list()) {
+            Json body = Json::object(); body.set("peer", target.id); body.set("auto", "off");
+            set_parties_prefs(body, error); if (!error.empty()) return false;
+        }
+        const Json peers = link_ ? link_->peers() : Json::array();
+        for (const auto& peer : peers.items()) if (peer["paired"].as_bool()) {
+            Json body = Json::object(); body.set("peer", peer["instance"].as_string()); body.set("auto", "off");
+            set_parties_prefs(body, error); if (!error.empty()) return false;
         }
         return true;
     };
