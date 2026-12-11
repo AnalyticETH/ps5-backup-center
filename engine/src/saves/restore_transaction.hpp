@@ -23,7 +23,8 @@ struct RestoreGuards {
     std::function<bool()> recovery_eligible;
 };
 
-bool restore_copy_verified(const std::string& from, const std::string& to, std::string& error);
+bool restore_copy_verified(const std::string& from, const std::string& to, std::string& error,
+                           const std::string& expected_hash = {});
 std::string restore_file_hash(const std::string& path);
 bool restore_snapshot_tree(const std::string& from, const std::string& to, Json& files, std::string& error);
 bool restore_write_journal(const std::string& path, const Json& value, std::string& error);

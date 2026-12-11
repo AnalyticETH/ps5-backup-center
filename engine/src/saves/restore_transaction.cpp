@@ -63,6 +63,50 @@ bool regular_or_missing(const std::string& p, bool& exists) {
     exists = false;
     return errno == ENOENT;
 }
+bool same_file(const struct stat& a, const struct stat& b) {
+#if defined(__APPLE__)
+    const auto am = a.st_mtimespec, bm = b.st_mtimespec, ac = a.st_ctimespec, bc = b.st_ctimespec;
+#else
+    const auto am = a.st_mtim, bm = b.st_mtim, ac = a.st_ctim, bc = b.st_ctim;
+#endif
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+           a.st_mode == b.st_mode && a.st_uid == b.st_uid && a.st_gid == b.st_gid &&
+           am.tv_sec == bm.tv_sec && am.tv_nsec == bm.tv_nsec && ac.tv_sec == bc.tv_sec && ac.tv_nsec == bc.tv_nsec;
+}
+struct FileState {
+    bool exists = false;
+    struct stat metadata{};
+    std::string hash;
+};
+bool file_state(const std::string& path, FileState& state) {
+    state = {};
+    Parent parent(path);
+    if (parent.fd < 0) return errno == ENOENT;
+    const int fd = ::openat(parent.fd, parent.leaf.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT;
+    state.exists = true;
+    bool ok = ::fstat(fd, &state.metadata) == 0 && S_ISREG(state.metadata.st_mode);
+    Sha256 h;
+    char buffer[65536];
+    while (ok) {
+        const ssize_t n = ::read(fd, buffer, sizeof buffer);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) ok = false;
+        if (n <= 0) break;
+        h.add(buffer, static_cast<std::size_t>(n));
+    }
+    struct stat after{}, named{};
+    if (ok) ok = ::fstat(fd, &after) == 0 && same_file(state.metadata, after) &&
+                 ::fstatat(parent.fd, parent.leaf.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 && same_file(after, named);
+    if (::close(fd) != 0) ok = false;
+    if (ok) state.hash = h.hex();
+    return ok;
+}
+bool unchanged(const std::string& path, const FileState& expected) {
+    FileState current;
+    return file_state(path, current) && current.exists == expected.exists &&
+           (!current.exists || (same_file(current.metadata, expected.metadata) && current.hash == expected.hash));
+}
 bool durable_parent(const std::string& path) {
     Parent parent(path);
     return parent.fd >= 0 && ::fsync(parent.fd) == 0;
@@ -88,26 +132,12 @@ bool permissions(const std::string& file, const Json& entry) {
 }  // namespace
 
 std::string restore_file_hash(const std::string& path) {
-    Parent parent(path);
-    const int fd = parent.fd < 0 ? -1 : ::openat(parent.fd, parent.leaf.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return {};
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return {}; }
-    Sha256 h;
-    char buffer[65536];
-    bool ok = true;
-    for (;;) {
-        const ssize_t n = ::read(fd, buffer, sizeof buffer);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) ok = false;
-        if (n <= 0) break;
-        h.add(buffer, static_cast<std::size_t>(n));
-    }
-    if (::close(fd) != 0) ok = false;
-    return ok ? h.hex() : std::string();
+    FileState state;
+    return file_state(path, state) ? state.hash : std::string();
 }
 
-bool restore_copy_verified(const std::string& from, const std::string& to, std::string& error) {
+bool restore_copy_verified(const std::string& from, const std::string& to, std::string& error,
+                           const std::string& expected_hash) {
     if (from == to) { error = "invalid recovery copy path"; return false; }
     Parent source(from), destination(to, true);
     const int in = source.fd < 0 ? -1 : ::openat(source.fd, source.leaf.c_str(), O_RDONLY | O_NOFOLLOW);
@@ -138,7 +168,8 @@ bool restore_copy_verified(const std::string& from, const std::string& to, std::
     if (::close(in) != 0) ok = false;
     if (::close(out) != 0) ok = false;
     const std::string expected = h.hex();
-    if (ok) ok = durable_parent(to) && expected == restore_file_hash(to) && expected == restore_file_hash(from);
+    if (ok) ok = (expected_hash.empty() || expected == expected_hash) && durable_parent(to) &&
+                 expected == restore_file_hash(to) && expected == restore_file_hash(from);
     if (!ok) error = "recovery copy verification failed";
     return ok;
 }
@@ -306,15 +337,16 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         const std::string target = e["target"].as_string(), temporary = fs::join(std::string(fs::dirname(target)), ".pbc-" + std::string(fs::basename(dir_)) + "-" + std::string(fs::basename(target)));
         Parent install_parent(target, true, true);
         if (install_parent.fd < 0) { error = "cannot prepare receiving directory"; return false; }
-        if (!restore_copy_verified(e["prepared"].as_string(), temporary, error) || !permissions(temporary, e)) return false;
+        FileState receiving;
+        if (!file_state(target, receiving) || receiving.exists != e["existed"].as_bool() ||
+            (receiving.exists && receiving.hash != e["before_hash"].as_string())) { error = "receiving save changed before commit"; return false; }
+        if (!restore_copy_verified(e["prepared"].as_string(), temporary, error, e["after_hash"].as_string()) || !permissions(temporary, e)) return false;
         e.set("phase", "intent");
         Json updated = Json::array();
         for (std::size_t n = 0; n < entries.size(); ++n) updated.push(n == i ? e : entries[n]);
         entries = std::move(updated); journal_.set("files", entries);
         if (!persist(error) || !checkpoint(guards, "intent")) { if (error.empty()) error = "restore interrupted"; return false; }
-        bool exists = false;
-        if (!regular_or_missing(target, exists) || exists != e["existed"].as_bool() ||
-            (exists && restore_file_hash(target) != e["before_hash"].as_string())) { error = "receiving save changed before commit"; return false; }
+        if (!unchanged(target, receiving)) { error = "receiving save changed before commit"; return false; }
         if (!guarded(guards) || !restore_rename_preserved(temporary, target, error)) {
             error = "restore commit failed"; return false;
         }
@@ -340,40 +372,62 @@ bool RestoreTransaction::recover(const RestoreGuards& guards, std::string& error
     if (journal_["recovery_attempted"].as_bool() || journal_["state"].as_string() != "committing" || !guarded(guards)) {
         error = "restore recovery requires review or an idle sync window"; return false;
     }
-    if (guards.recovery_eligible && !guards.recovery_eligible()) { error = "database changed: automatic recovery blocked"; return false; }
+    const auto eligible = [&] {
+        if (!guarded(guards)) { error = "recovery window closed"; return false; }
+        if (guards.recovery_eligible && !guards.recovery_eligible()) { error = "receiving state changed: automatic recovery blocked"; return false; }
+        return true;
+    };
+    if (!eligible()) return false;
     // A state other than the recorded before/after image indicates intervening work.
     for (const auto& e : journal_["files"].items()) {
-        bool exists = false;
-        const std::string hash = restore_file_hash(e["target"].as_string());
-        if (!regular_or_missing(e["target"].as_string(), exists) ||
-            (exists && hash != e["after_hash"].as_string() && hash != e["before_hash"].as_string()) ||
-            (!exists && e["existed"].as_bool()) ||
+        FileState receiving;
+        if (!file_state(e["target"].as_string(), receiving) ||
+            (receiving.exists && receiving.hash != e["after_hash"].as_string() && receiving.hash != e["before_hash"].as_string()) ||
+            (!receiving.exists && e["existed"].as_bool()) ||
             (e["existed"].as_bool() && restore_file_hash(e["before"].as_string()) != e["before_hash"].as_string())) {
             error = "receiving save changed: automatic recovery blocked"; return false;
         }
     }
+    if (!eligible()) return false;
     journal_.set("recovery_attempted", true); journal_.set("state", "recovering");
     if (!persist(error)) return false;
-    for (const auto& e : journal_["files"].items()) {
-        if (!guarded(guards)) { error = "recovery window closed"; return false; }
+    for (std::size_t i = 0; i < journal_["files"].size(); ++i) {
+        const auto& e = journal_["files"][i];
+        if (!eligible()) return false;
         const std::string target = e["target"].as_string();
-        const std::string current = restore_file_hash(target);
-        if (current == e["before_hash"].as_string()) continue;
-        if (current != e["after_hash"].as_string()) { error = "receiving file changed during recovery"; return false; }
+        FileState receiving;
+        if (!file_state(target, receiving)) { error = "receiving file changed during recovery"; return false; }
+        if (receiving.exists == e["existed"].as_bool() && receiving.hash == e["before_hash"].as_string()) continue;
+        if (receiving.hash != e["after_hash"].as_string()) { error = "receiving file changed during recovery"; return false; }
+        std::string from, to;
         if (e["existed"].as_bool()) {
             const std::string temporary = fs::join(std::string(fs::dirname(target)), ".pbc-recover-" + std::string(fs::basename(dir_)) + "-" + std::string(fs::basename(target)));
-            if (!restore_copy_verified(e["before"].as_string(), temporary, error) || !permissions(temporary, e) ||
-                !guarded(guards) || !restore_rename_preserved(temporary, target, error)) return false;
+            if (!restore_copy_verified(e["before"].as_string(), temporary, error, e["before_hash"].as_string()) || !permissions(temporary, e)) return false;
+            from = temporary; to = target;
         } else {
             // Preserve the new image as well; recovery never deletes save data.
-            const std::string displaced = fs::join(dir_, "displaced/" + std::string(fs::basename(target)));
-            if (fs::exists(fs::host(displaced)) || !restore_copy_verified(target, displaced, error)) return false;
+            const std::string displaced = fs::join(dir_, "displaced/" + std::to_string(i));
+            if (fs::exists(fs::host(displaced))) { error = "displaced recovery copy already exists"; return false; }
+            if (!restore_copy_verified(target, displaced, error, e["after_hash"].as_string())) return false;
             // Rename only within the live filesystem; the verified archive may be on another mount.
             const std::string adjacent = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(dir_)) + "-" + std::string(fs::basename(target)));
-            if (fs::exists(fs::host(adjacent)) || !guarded(guards) || !restore_rename_preserved(target, adjacent, error)) return false;
+            bool exists = false;
+            if (!regular_or_missing(adjacent, exists) || exists) { error = "displaced recovery path already exists"; return false; }
+            from = target; to = adjacent;
         }
+        if (!checkpoint(guards, "recovery_copied")) { error = "recovery interrupted after copy"; return false; }
+        if (!eligible()) return false;
+        // Copying and eligibility checks can take minutes; recheck the live path last.
+        if (!unchanged(target, receiving)) { error = "receiving file changed during recovery"; return false; }
+        if (!e["existed"].as_bool()) {
+            bool exists = false;
+            if (!regular_or_missing(to, exists) || exists) { error = "displaced recovery path already exists"; return false; }
+        }
+        if (!guarded(guards)) { error = "recovery window closed"; return false; }
+        if (!restore_rename_preserved(from, to, error)) return false;
     }
-    if (!guarded(guards) || (guards.recover_database && !guards.recover_database())) { error = "database recovery failed"; return false; }
+    if (!eligible()) return false;
+    if (guards.recover_database && !guards.recover_database()) { error = "database recovery failed"; return false; }
     for (const auto& e : journal_["files"].items()) {
         bool exists = false;
         if (!regular_or_missing(e["target"].as_string(), exists) || exists != e["existed"].as_bool() ||
@@ -382,6 +436,7 @@ bool RestoreTransaction::recover(const RestoreGuards& guards, std::string& error
         }
     }
     if (!guards.verify || !guards.verify()) { error = "recovery verification failed"; return false; }
+    if (!eligible()) return false;
     journal_.set("state", "recovered"); return persist(error);
 }
 

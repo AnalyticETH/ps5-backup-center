@@ -6,6 +6,7 @@
 #include "core/fs.hpp"
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -86,7 +87,7 @@ void transactions() {
     check(!first.commit(guards, err), "new save verification failure");
     guards.verify = [] { return true; };
     check(first.recover(guards, err) && !pbc::fs::exists(pbc::fs::host("/saves/new")), "new save removed from live set during recovery");
-    check(read("/transactions/first/displaced/new") == "new-a", "new save is retained instead of deleted");
+    check(read("/transactions/first/displaced/0") == "new-a", "new save is retained instead of deleted");
 
     RestoreTransaction failed("/transactions/failed-recovery");
     check(failed.prepare({{"/saves/b", "/stage/b"}}, err), "prepare failed recovery");
@@ -119,6 +120,111 @@ void transactions() {
         guards.checkpoint = {};
         check(restarted.recover(guards, err) && !db_installed && read(root + "/live/a") == "before", "reconcile both sides of database commit uncertainty");
     }
+}
+void recovery_copy_races() {
+    for (const bool existed : {true, false}) for (const std::string change : {"content", "identity", "removed", "linked"}) {
+        const std::string state = "/recovery-races/" + std::string(existed ? "existing-" : "new-") + change;
+        const std::string target = state + "/live/save", staged = state + "/stage/save", directory = state + "/restore-transactions/transaction";
+        std::string error;
+        if (existed) write(target, "before");
+        write(staged, "after!");
+        RestoreTransaction transaction(directory);
+        check(transaction.prepare({{target, staged}}, error), "prepare recovery-copy race");
+        RestoreGuards guards;
+        guards.idle = guards.window = [] { return true; };
+        guards.verify = [] { return false; };
+        check(!transaction.commit(guards, error) && read(target) == "after!", "install fixture before recovery-copy race");
+        guards.verify = [] { return true; };
+        unsigned injections = 0;
+        guards.checkpoint = [&](const std::string& point) {
+            if (point != "recovery_copied") return true;
+            ++injections;
+            if (change == "content") {
+                std::ofstream out(pbc::fs::host(target), std::ios::binary | std::ios::trunc);
+                out << "played"; out.close(); check(out.good(), "write intervening content in place");
+            } else if (change == "identity") {
+                struct stat before{}, after{};
+                check(::lstat(pbc::fs::host(target).c_str(), &before) == 0, "record receiving inode");
+                write(target, "after!");
+                check(::lstat(pbc::fs::host(target).c_str(), &after) == 0 && before.st_ino != after.st_ino, "replace receiving inode with identical bytes");
+            } else {
+                check(::unlink(pbc::fs::host(target).c_str()) == 0, "remove receiving path after recovery copy");
+                if (change == "linked") {
+                    write(state + "/other", "played");
+                    check(::symlink(pbc::fs::host(state + "/other").c_str(), pbc::fs::host(target).c_str()) == 0, "replace receiving file with a link");
+                }
+            }
+            return true;
+        };
+        check(!transaction.recover(guards, error) && injections == 1, "post-copy receiving changes abort recovery before rename");
+        if (change == "removed") check(!pbc::fs::exists(pbc::fs::host(target)), "recovery preserves intervening absence");
+        else check(read(target) == (change == "identity" ? "after!" : "played"), "recovery preserves intervening content and replacement");
+        if (change == "linked") {
+            struct stat linked{};
+            check(::lstat(pbc::fs::host(target).c_str(), &linked) == 0 && S_ISLNK(linked.st_mode), "recovery never replaces an intervening link");
+        }
+        check(read(directory + (existed ? "/before/0" : "/displaced/0")) == (existed ? "before" : "after!"), "pre-copy safety material remains intact");
+        RestoreTransaction restarted(directory);
+        check(restarted.load(error) && restarted.journal()["recovery_attempted"].as_bool(), "copy-race recovery attempt is durable");
+        check(restore_recovery_status(state)["incoming_paused"].as_bool() && !restarted.recover(guards, error), "copy-race failure pauses incoming work and cannot replay");
+    }
+    for (const bool close_window : {true, false}) {
+        const std::string state = std::string("/recovery-authority/") + (close_window ? "window" : "eligibility");
+        const auto target = state + "/live/save", directory = state + "/restore-transactions/transaction";
+        write(target, "before"); write(state + "/stage/save", "after");
+        std::string error; RestoreTransaction transaction(directory);
+        check(transaction.prepare({{target, state + "/stage/save"}}, error), "prepare recovery authority race");
+        bool window = true, eligible = true; unsigned checks = 0;
+        RestoreGuards guards;
+        guards.idle = [] { return true; }; guards.window = [&] { return window; };
+        guards.verify = [] { return false; };
+        check(!transaction.commit(guards, error), "install recovery authority fixture");
+        guards.verify = [] { return true; };
+        guards.recovery_eligible = [&] { ++checks; return eligible; };
+        guards.checkpoint = [&](const std::string& point) {
+            if (point == "recovery_copied") { if (close_window) window = false; else eligible = false; }
+            return true;
+        };
+        check(!transaction.recover(guards, error) && checks > 1 && read(target) == "after", "recovery rechecks window and eligibility after copying");
+        check(restore_recovery_status(state)["incoming_paused"].as_bool(), "post-copy authority loss preserves the single-attempt pause");
+    }
+    write("/recovery-snapshot/live/save", "before"); write("/recovery-snapshot/stage/save", "after");
+    std::string error; RestoreTransaction snapshot("/recovery-snapshot/restore-transactions/transaction");
+    check(snapshot.prepare({{"/recovery-snapshot/live/save", "/recovery-snapshot/stage/save"}}, error), "prepare recovery snapshot race");
+    RestoreGuards guards;
+    guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
+    check(!snapshot.commit(guards, error), "install recovery snapshot race fixture");
+    bool corrupted = false;
+    guards.verify = [] { return true; };
+    guards.recovery_eligible = [&] {
+        if (!corrupted && snapshot.journal()["state"].as_string() == "recovering") {
+            corrupted = true; write("/recovery-snapshot/restore-transactions/transaction/before/0", "corrupt snapshot");
+        }
+        return true;
+    };
+    check(!snapshot.recover(guards, error) && corrupted && read("/recovery-snapshot/live/save") == "after", "copied snapshot must still match the journal hash after initial checks");
+    check(restore_recovery_status("/recovery-snapshot")["incoming_paused"].as_bool(), "snapshot verification failure cannot replay automatically");
+}
+void recovery_entry_identity() {
+    std::string error;
+    write("/same-leaf/staged/a", "first image"); write("/same-leaf/staged/b", "second image");
+    RestoreTransaction transaction("/same-leaf/transaction");
+    check(transaction.prepare({{"/same-leaf/images/save", "/same-leaf/staged/a"}, {"/same-leaf/meta/save", "/same-leaf/staged/b"}}, error), "prepare new files with matching basenames");
+    RestoreGuards guards;
+    guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
+    check(!transaction.commit(guards, error), "install both same-basename files");
+    RestoreTransaction restarted("/same-leaf/transaction");
+    check(restarted.load(error) && restarted.journal()["version"].as_int() == 1, "version-one journal keeps stable entry indices across restart");
+    guards.verify = [] { return true; };
+    check(restarted.recover(guards, error), "same-basename receiving files recover independently");
+    check(!pbc::fs::exists(pbc::fs::host("/same-leaf/images/save")) && !pbc::fs::exists(pbc::fs::host("/same-leaf/meta/save")), "both newly created targets leave the live set");
+    check(read("/same-leaf/transaction/displaced/0") == "first image" && read("/same-leaf/transaction/displaced/1") == "second image", "displaced copies retain each journal entry independently");
+
+    write("/commit-identity/live/save", "before"); write("/commit-identity/stage/save", "after");
+    RestoreTransaction commit("/commit-identity/transaction");
+    check(commit.prepare({{"/commit-identity/live/save", "/commit-identity/stage/save"}}, error), "prepare commit identity race");
+    guards.checkpoint = [&](const std::string& point) { if (point == "intent") write("/commit-identity/live/save", "before"); return true; };
+    check(!commit.commit(guards, error) && read("/commit-identity/live/save") == "before", "commit detects a same-content receiving replacement after copying");
 }
 void copies() {
     std::string err; Json files = Json::array();
@@ -172,6 +278,6 @@ void database_tests() {
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
-    selection(); transactions(); copies(); database_tests();
+    selection(); transactions(); recovery_copy_races(); recovery_entry_identity(); copies(); database_tests();
     std::cout << "restore transaction regression tests passed\n";
 }

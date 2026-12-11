@@ -29,3 +29,14 @@ fi
     "$build_dir/sha256.o" -lsqlite3 \
     -o "$build_dir/restore_transaction_test"
 "$build_dir/restore_transaction_test" "$build_dir/console"
+
+link_gc="-Wl,--gc-sections"
+if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/restore_recovery_guard_test.cpp" \
+    "$root/engine/src/saves/restore_transaction.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" -o "$build_dir/restore_recovery_guard_test"
+"$build_dir/restore_recovery_guard_test" "$build_dir/recovery-guard-console"
