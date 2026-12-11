@@ -98,8 +98,6 @@ int sceFsTransactionSaveDataReadParam(const char* path, void* buf, uint32_t size
 int sceFsTransactionSaveDataWriteParam(const char* path, const void* buf, uint32_t size) { (void)path; (void)buf; (void)size; return -1; }
 int sceRegMgrGetBin(int key, void* data, size_t size) { (void)key; (void)data; (void)size; return -1; }
 int sceRegMgrGetStr(int key, char* data, size_t size) { (void)key; (void)data; (void)size; return -1; }
-int sceUserServiceInitialize(const void* options) { (void)options; return 0; }
-int sceUserServiceGetNpAccountId(int user, uint64_t* account) { (void)user; *account = 0; return -1; }
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 0; }
 void sceLncUtilGetAppTitleId(unsigned int id, char* title) { (void)id; title[0] = 0; }
 #if defined(TEST_ACCOUNT_IDENTITY)

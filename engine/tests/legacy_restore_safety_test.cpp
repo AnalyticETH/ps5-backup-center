@@ -187,7 +187,7 @@ extern "C" int gc_import_finish(const char*, const gc_finish_options*, gc_finish
     if (fixture.mode == "blocking_finish") block();
     return fixture.mode == "finish_failure" ? -1 : 0;
 }
-extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) { *out = {}; out->sfo_ok = out->files = out->owner_fields_known = 1; out->user_id = 1; out->account_id = 0x1234567890abcdefULL; return 0; }
+extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) { *out = {}; out->sfo_ok = out->files = out->owner_fields_known = 1; out->user_id = 1; out->account_id = 0x1234567890abcdefULL; out->owner_parameters_valid = 1; return 0; }
 
 // Unrelated task backends are deliberately unavailable; task persistence and restore execution are production code.
 namespace pbc::images {

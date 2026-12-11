@@ -216,7 +216,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         const bool ok = gc_mount_save(fs::host(installed).c_str(), &mnt, err, sizeof err) == 0;
         const bool unmounted = gc_unmount() == 0;
         if (!ok || !unmounted || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || mnt.account_id != selected_account ||
-            !mnt.owner_fields_known || mnt.user_id != selected_user)
+            !mnt.owner_fields_known || mnt.user_id != selected_user || !mnt.owner_parameters_valid)
             return fail("verify", i.name + " : vérification au montage refusée" + (ok ? std::string() : " (" + std::string(err) + ")"));
         ids.insert(mnt.account_id);
         ++verified;
