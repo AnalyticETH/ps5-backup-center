@@ -50,6 +50,14 @@ fi
     "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -pthread \
     -o "$build_dir/restore_transaction_test"
 "$build_dir/restore_transaction_test" "$build_dir/console"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/restore_database_integrity_test.cpp" \
+    "$root/engine/src/saves/restore_database.cpp" "$root/engine/src/saves/restore_transaction.cpp" \
+    "$root/engine/src/saves/source_selection.cpp" "$root/engine/src/sync_profiles.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -o "$build_dir/restore_database_integrity_test"
+"$build_dir/restore_database_integrity_test" "$build_dir/database-console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/verified_restore_preflight_test.cpp" "$root/engine/src/saves/verified_restore.cpp" \
