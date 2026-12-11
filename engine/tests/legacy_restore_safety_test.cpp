@@ -85,7 +85,7 @@ pbc::tasks::Task wait_finished(pbc::tasks::Queue& queue, const std::string& id) 
     }
 }
 void terminal_failures() {
-    for (const std::string mode : {"game_running", "first_import", "account_mismatch", "second_preflight", "finish_failure", "stopped"}) {
+    for (const std::string mode : {"game_running", "game_unknown", "first_import", "account_mismatch", "second_preflight", "finish_failure", "stopped"}) {
         const auto root = "/terminal/" + mode;
         const auto request = setup(root, mode, mode == "second_preflight");
         const std::atomic<bool> stop{mode == "stopped"};
@@ -164,14 +164,60 @@ void resumed_proof(const bool cancel) {
           pbc::saves::restore_recovery_status(request.state_dir)["incoming_paused"].as_bool(), "paused or cancelled possibly written retry cannot replay after restart");
     release(); queue.stop();
 }
+void native_handoff_queue_admission() {
+    const std::string root = "/native-handoff";
+    auto persist = [&](const std::string& id, pbc::tasks::Type type, const Json& request) {
+        pbc::tasks::Task task; task.id = id; task.type = type; task.state = pbc::tasks::State::queued; task.title = id; task.request = request;
+        write(root + "/tasks/task-" + id + ".json", task.to_json(true).dump());
+    };
+    Json save = Json::object(); save.set("user_id", "00000001"); save.set("title_id", "PPSA00001");
+    persist("restore-save", pbc::tasks::Type::restore_save, save);
+    Json generic = Json::object(), parts = Json::array(); parts.push("save"); generic.set("parts", parts);
+    persist("restore-generic", pbc::tasks::Type::restore, generic);
+    Json full = Json::object(), categories = Json::array(); categories.push("saves"); full.set("categories", categories);
+    persist("restore-full", pbc::tasks::Type::restore, full);
+    auto admit = [](const pbc::tasks::Task& task, std::string& error) {
+        if (task.request["legacy_manual_reviewed"].as_bool()) return true;
+        error = "native sync owns this queued save restore";
+        return false;
+    };
+    pbc::tasks::Queue queue(pbc::fs::host(root + "/tasks")); queue.admit = admit;
+    check(queue.load() && queue.pause_unadmitted() == 3, "native handoff pauses every persisted legacy save restore before worker startup");
+    for (const char* id : {"restore-save", "restore-generic", "restore-full"}) {
+        pbc::tasks::Task task; check(queue.get(id, task) && task.state == pbc::tasks::State::paused && task.code == "native_sync_review_required",
+                                     "paused legacy restore is durable and visibly requires review");
+    }
+    check(!queue.resume("restore-save"), "an unreviewed remote resume cannot requeue a paused legacy save restore");
+    check(queue.resume("restore-save", true), "a reviewed local resume explicitly records manual authority");
+    pbc::tasks::Task reviewed; check(queue.get("restore-save", reviewed) && reviewed.state == pbc::tasks::State::queued &&
+        reviewed.request["legacy_manual_reviewed"].as_bool(), "reviewed local resume records durable authority before requeueing");
+    check(!queue.first_in_line("restore-save", false), "a remote priority action cannot inherit local restore authority");
+    check(queue.get("restore-save", reviewed) && reviewed.state == pbc::tasks::State::paused &&
+        !reviewed.request["legacy_manual_reviewed"].as_bool(), "remote priority action revokes local-only restore authority");
+    check(queue.resume("restore-save", true), "local review can explicitly re-authorize a paused restore");
+    check(queue.pause("restore-save") && !queue.resume("restore-save", false),
+          "a remote retry cannot inherit a prior local-review marker");
+    check(queue.get("restore-save", reviewed) && reviewed.state == pbc::tasks::State::paused &&
+        !reviewed.request["legacy_manual_reviewed"].as_bool(), "remote retry revokes local-only restore authority durably");
+
+    const std::string first_root = "/native-handoff-first";
+    auto persist_first = [&](const std::string& id, pbc::tasks::Type type, const Json& request) {
+        pbc::tasks::Task task; task.id = id; task.type = type; task.state = pbc::tasks::State::queued; task.title = id; task.request = request;
+        write(first_root + "/tasks/task-" + id + ".json", task.to_json(true).dump());
+    };
+    persist_first("restore-first", pbc::tasks::Type::restore_save, save);
+    pbc::tasks::Queue first(pbc::fs::host(first_root + "/tasks")); first.admit = admit;
+    check(first.load() && !first.first_in_line("restore-first"), "priority cannot re-admit a queued legacy save restore");
+    pbc::tasks::Task blocked; check(first.get("restore-first", blocked) && blocked.state == pbc::tasks::State::paused,
+                                    "priority denial persists the same reviewed-pause state");
+}
 }  // namespace
 
 namespace pbc::accounts {
 std::vector<Account> list() { Account account; account.user_id = "00000001"; account.account_id = "0x1234567890abcdef"; return {account}; }
 }
 extern "C" void gc_set_log(void (*)(const char*)) {}
-extern "C" int gc_probe_running_title(char out[16]) { std::snprintf(out, 16, "%s", fixture.game > 0 ? "PPSA00001" : ""); return fixture.game; }
-extern "C" int gc_running_title(char out[16]) { return gc_probe_running_title(out) > 0; }
+extern "C" int gc_probe_running_title(char out[16]) { std::snprintf(out, 16, "%s", fixture.game > 0 ? "PPSA12345" : ""); return fixture.game; }
 extern "C" int gc_unmount() { fixture.mounted.clear(); return 0; }
 extern "C" int gc_import_encrypted(const char* image, const char*, int, const char*, gc_import_info* out, char*, size_t) {
     ++fixture.imports; fixture.mounted = image; *out = {};
@@ -187,7 +233,7 @@ extern "C" int gc_import_finish(const char*, const gc_finish_options*, gc_finish
     if (fixture.mode == "blocking_finish") block();
     return fixture.mode == "finish_failure" ? -1 : 0;
 }
-extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) { *out = {}; out->sfo_ok = out->files = out->owner_fields_known = 1; out->user_id = 1; out->account_id = 0x1234567890abcdefULL; out->owner_parameters_valid = 1; return 0; }
+extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) { *out = {}; out->sfo_ok = out->files = out->owner_fields_known = 1; out->user_id = 1; out->account_id = 0x1234567890abcdefULL; out->owner_parameters_valid = 1; out->ps4 = 0; return 0; }
 
 // Unrelated task backends are deliberately unavailable; task persistence and restore execution are production code.
 namespace pbc::images {
@@ -233,6 +279,6 @@ std::vector<std::string> fetch_images(store::Store&, const std::string&, const s
 }
 int main(int argc, char** argv) {
     check(argc == 2, "legacy safety host root missing"); pbc::fs::set_host_root(argv[1]);
-    terminal_failures(); paused_download(); paused_exceptions(); remote_refusal(); resumed_proof(false); resumed_proof(true);
+    terminal_failures(); paused_download(); paused_exceptions(); remote_refusal(); resumed_proof(false); resumed_proof(true); native_handoff_queue_admission();
     std::cout << "legacy restore pause and restart safety tests passed\n";
 }
