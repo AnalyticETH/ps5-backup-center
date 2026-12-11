@@ -92,6 +92,10 @@ bool protected_unchanged(const RestoreTransaction& transaction, bool ignore_targ
                 const std::string target = file["target"].as_string();
                 const std::string auxiliary = fs::join(std::string(fs::dirname(target)), ".pbc-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
                 if (path == auxiliary && restore_file_hash(path) == file["after_hash"].as_string()) temporary = true;
+                const std::string recovery = fs::join(std::string(fs::dirname(target)), ".pbc-recover-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
+                if (file["existed"].as_bool() && path == recovery && restore_file_hash(path) == file["before_hash"].as_string()) temporary = true;
+                const std::string displaced = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
+                if (!file["existed"].as_bool() && path == displaced && restore_file_hash(path) == file["after_hash"].as_string()) temporary = true;
             }
             if (!temporary) return false;
         }
