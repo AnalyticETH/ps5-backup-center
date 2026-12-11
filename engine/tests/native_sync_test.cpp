@@ -328,12 +328,41 @@ void depot_metadata_validation() {
     malformed = valid;
     Json history = Json::array(), record = Json::object(); record.set("version", 1); record.set("owner_token", "not-a-token"); history.push(record); malformed.set("history", history);
     check(!validate_depot(malformed, error), "malformed transfer history cannot authorize reconciliation");
+    malformed = valid; malformed.set("saves", Json::object());
+    check(!validate_depot(malformed, error), "a baseline cannot outlive its depot save binding");
+    auto reconciled = valid; reconciled.set("generation", 1); reconciled.set("previous_hash", std::string(64, 'a'));
+    Json row = Json::object(); row.set("key", key); row.set("profile_id", person); row.set("user_id", "00000001");
+    row.set("platform", "PS5"); row.set("title_id", "PPSA00001"); row.set("action", "pull");
+    record = Json::object(); record.set("version", 1); record.set("owner_token", token1); record.set("console_id", c1);
+    record.set("expected_generation", 0); record.set("selected_key", key); record.set("action", "pull"); record.set("state", "reconciled_verified"); record.set("row", row);
+    history = Json::array(); history.push(record); reconciled.set("history", history);
+    check(validate_depot(reconciled, error), "reconciled history binds a completed pull to its depot save and baseline");
+    record.set("action", "publish"); history = Json::array(); history.push(record); reconciled.set("history", history);
+    check(!validate_depot(reconciled, error), "history action cannot differ from its reviewed row");
+    record.set("action", "pull"); row.set("user_id", "00000002"); record.set("row", row); history = Json::array(); history.push(record); reconciled.set("history", history);
+    check(!validate_depot(reconciled, error), "history must name the mapped user for its recorded console");
+    row.set("user_id", "00000001"); record.set("row", row); record.set("console_id", c2); history = Json::array(); history.push(record); reconciled.set("history", history);
+    check(!validate_depot(reconciled, error), "history requires the matching console baseline");
+    record.set("console_id", c1);
+    const auto missing_key = save_key(person, "PS5", "PPSA00002"); row.set("key", missing_key); row.set("title_id", "PPSA00002"); record.set("row", row); record.set("selected_key", missing_key);
+    history = Json::array(); history.push(record); reconciled.set("history", history);
+    check(!validate_depot(reconciled, error), "history cannot authorize a missing depot save");
+    row.set("key", key); row.set("title_id", "PPSA00001"); record.set("row", row); record.set("selected_key", key);
 
     MemoryStore store; Depot writer(store, "/semantic");
     check(writer.initialize(error) && writer.acquire(token1, c1, 0, error), "acquire semantic depot fixture");
     const auto before = store.files;
     check(!writer.commit(malformed, error) && store.files == before, "semantic commit failure writes no generation");
     check(writer.commit(valid, error) && writer.release(error), "valid semantic depot generation publishes");
+    check(writer.acquire(token1, c1, 1, error), "reconciliation fixture reacquires its expected generation");
+    auto reconciliation = writer.snapshot(); record.set("action", "pull"); record.set("expected_generation", 1);
+    history = Json::array(); history.push(record); reconciliation.set("history", history);
+    check(writer.commit(reconciliation, error) && writer.release(error),
+          "reconciled history commits against the generation it creates");
+    Json round_trip;
+    check(writer.read(round_trip, error) && round_trip["generation"].as_int() == 2 &&
+              round_trip["history"][0]["state"].as_string() == "reconciled_verified",
+          "persisted reconciliation history remains valid on a fresh read");
     auto persisted = parse(store.files.at("/semantic/generations/generation-0000000001.json").c_str());
     saves = persisted["saves"]; incoming = saves[key]; reference = incoming["archive"]; reference.set("path", "/archives/../unexpected.pbck"); incoming.set("archive", reference); saves.set(key, incoming); persisted.set("saves", saves);
     store.files["/semantic/generations/generation-0000000001.json"] = persisted.dump();

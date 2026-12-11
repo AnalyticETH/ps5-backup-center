@@ -643,7 +643,9 @@ bool Engine::native_sync_reconcile(const Json& config, const Json& active, const
             if (!own.is_object()) own = Json::object();
             Json common = Json::object(); common.set("fingerprint", expected); common.set("fingerprint_version", native_sync::fingerprint_version);
             own.set(key, common); baselines.set(link_id_, own); value.set("baselines", baselines);
-            Json history = Json::array(), record = active; record.set("state", "reconciled_verified"); history.push(record); value.set("history", history);
+            Json history = Json::array(), record = active;
+            record.set("action", active["row"]["action"]);
+            record.set("state", "reconciled_verified"); history.push(record); value.set("history", history);
             if (!depot.commit(value, error)) return false;
         }
         return depot.release(error);

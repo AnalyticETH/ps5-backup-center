@@ -125,16 +125,23 @@ bool owner_token(const std::string& token) {
 bool nonnegative_integer(const Json& value) {
     return value.is_number() && value.as_int(-1) >= 0 && value.as_number(-1) == static_cast<double>(value.as_int(-1));
 }
-bool history_record(const Json& record) {
+bool history_record(const Json& record, const Json& depot) {
     std::string profile, platform, title;
     const auto action = record["action"].as_string(), state = record["state"].as_string();
+    const auto generation = depot["generation"].as_int(-1), expected = record["expected_generation"].as_int(-1);
+    const auto& row = record["row"];
+    const auto& save = depot["saves"][record["selected_key"].as_string()];
+    const auto& baseline = depot["baselines"][record["console_id"].as_string()][record["selected_key"].as_string()];
     return record.is_object() && exact_version(record["version"], 1) && owner_token(record["owner_token"].as_string()) &&
-           opaque_id(record["console_id"].as_string()) && nonnegative_integer(record["expected_generation"]) &&
+           opaque_id(record["console_id"].as_string()) && nonnegative_integer(record["expected_generation"]) && expected < generation &&
            (action == "publish" || action == "pull" || action == "confirm_baseline") &&
-           (state == "verified" || state == "reconciled_verified") && record["row"].is_object() &&
+           (state == "verified" || state == "reconciled_verified") && row.is_object() &&
            split_key(record["selected_key"].as_string(), profile, platform, title) &&
-           record["row"]["key"].as_string() == record["selected_key"].as_string() && record["row"]["profile_id"].as_string() == profile &&
-           record["row"]["platform"].as_string() == platform && record["row"]["title_id"].as_string() == title;
+           row["key"].as_string() == record["selected_key"].as_string() && row["profile_id"].as_string() == profile &&
+           row["platform"].as_string() == platform && row["title_id"].as_string() == title && row["action"].as_string() == action &&
+           profile_member(depot["profiles"], profile, record["console_id"].as_string(), row["user_id"].as_string()) &&
+           save.is_object() && save["profile_id"].as_string() == profile && save["platform"].as_string() == platform && save["title_id"].as_string() == title &&
+           baseline.is_object() && exact_version(baseline["fingerprint_version"], fingerprint_version) && content_hash(baseline["fingerprint"].as_string());
 }
 bool omits_slots(const Json& local, const Json& incoming) {
     for (const auto& slot : local["slots"].items()) {
@@ -220,7 +227,6 @@ bool validate_depot(const Json& depot, std::string& error) {
         (generation.as_int() != 0 && !content_hash(depot["previous_hash"].as_string())) ||
         (depot.has("history") && (!depot["history"].is_array() || depot["history"].size() > 1))) { error = "native depot metadata shape is invalid"; return false; }
     if (!validate_profiles(depot["profiles"], depot["inventories"], error)) return false;
-    for (const auto& record : depot["history"].items()) if (!history_record(record)) { error = "native depot transfer history is invalid"; return false; }
     for (const auto& [key, save] : depot["saves"].members()) {
         std::string profile, platform, title;
         if (!split_key(key, profile, platform, title) || !save.is_object() || save["profile_id"].as_string() != profile || !observation(save) ||
@@ -234,12 +240,15 @@ bool validate_depot(const Json& depot, std::string& error) {
             std::string profile, platform, title;
             if (!split_key(key, profile, platform, title)) { error = "native depot baseline is invalid"; return false; }
             const auto user = local_user(depot["profiles"], profile, console);
-            if (user.empty() || !profile_member(depot["profiles"], profile, console, user) ||
+            const auto& save = depot["saves"][key];
+            if (user.empty() || !profile_member(depot["profiles"], profile, console, user) || !save.is_object() ||
+                save["profile_id"].as_string() != profile || save["platform"].as_string() != platform || save["title_id"].as_string() != title ||
                 !baseline.is_object() || !exact_version(baseline["fingerprint_version"], fingerprint_version) || !content_hash(baseline["fingerprint"].as_string())) {
                 error = "native depot baseline is invalid"; return false;
             }
         }
     }
+    for (const auto& record : depot["history"].items()) if (!history_record(record, depot)) { error = "native depot transfer history is invalid"; return false; }
     return true;
 }
 Json make_plan(const std::string& console, const Json& depot, const Json& local,

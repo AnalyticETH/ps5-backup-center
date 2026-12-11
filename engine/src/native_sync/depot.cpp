@@ -89,13 +89,15 @@ bool Depot::adopt_reconciled(const std::string& token, const std::string& consol
 bool Depot::commit(Json value, std::string& error) {
     Json current;
     if (!owns(error) || !read(current, error)) return false;
-    if (current.dump() != snapshot_.dump() || !header(value) || !validate_depot(value, error)) {
+    if (current.dump() != snapshot_.dump() || !header(value)) {
         if (error.empty()) error = "native depot changed or invalid commit";
         return false;
     }
     const auto generation = current["generation"].as_int() + 1;
     if (generation >= 1000000000) { error = "native depot generation limit reached"; return false; }
     value.set("generation", generation); value.set("previous_hash", digest(current.dump()));
+    // History refers to the generation being published, not the caller's snapshot.
+    if (!validate_depot(value, error)) return false;
     const auto text = value.dump();
     if (!storage_.publish_immutable(fs::join(fs::join(root_, "generations"), generation_file(generation)), text, token_, error)) return false;
     Json verified;
