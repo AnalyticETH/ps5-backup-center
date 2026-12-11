@@ -68,6 +68,14 @@ fi
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
     "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -pthread -o "$build_dir/verified_restore_preflight_test"
 "$build_dir/verified_restore_preflight_test" "$build_dir/preflight-console"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
+    -I"$root/engine/src" -I"$root/engine/third_party" \
+    "$root/engine/tests/native_sync_test.cpp" \
+    "$root/engine/src/native_sync/model.cpp" "$root/engine/src/native_sync/depot.cpp" \
+    "$root/engine/src/native_sync/transfer.cpp" "$root/engine/src/sync_profiles.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" -o "$build_dir/native_sync_test"
+"$build_dir/native_sync_test"
 
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
     -ffunction-sections -fdata-sections $link_gc \
