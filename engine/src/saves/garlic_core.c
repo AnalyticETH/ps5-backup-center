@@ -1038,6 +1038,10 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
     out->owner_result = owner_result;
     out->account_id = local_aid;
     snprintf(out->warning, sizeof(out->warning), "%s", owner_warning);
+    if (!opt && (owner_result != 0 || !local_aid)) {
+        set_err(err, errsz, "ownership reconstruction is incomplete");
+        goto out;
+    }
 
     char icon_src[MAX_PATH_LEN];
     char icon_tmp[MAX_PATH_LEN] = {0};
@@ -1075,6 +1079,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
 
     if (!g_enc_ps4 && imp_sfo_len) {
         int wr = ps5param_write_sfo(tmp_path, imp_sfo, imp_sfo_len);
+        if (wr < 0 && !opt) { set_err(err, errsz, "PS5PARAM update failed"); goto out; }
         if (wr < 0) logprintf("AVERTISSEMENT : écriture du bloc refusée (%d) ; le vrai param.sfo reste dans le PFS", wr);
         else { out->blob_written = 1; logprintf("PS5PARAM : param.sfo importé écrit dans l'en-tête (%u o)", imp_sfo_len); }
     }
@@ -1134,6 +1139,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : savedata.db inaccessible : %s", db ? sqlite3_errmsg(db) : "?");
         if (db) sqlite3_close(db);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
+        rc = -1; set_err(err, errsz, "save database unavailable");
         goto out;
     }
     char *err_msg = NULL;
@@ -1205,6 +1211,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : erreur de base : %s", err_msg ? err_msg : "?");
         sqlite3_free(err_msg);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
+        rc = -1; set_err(err, errsz, "save database update failed");
     } else {
         out->db_ok = 1;
         logprintf("import : base %s", exists ? "mise à jour" : "complétée");

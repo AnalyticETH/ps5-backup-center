@@ -37,3 +37,20 @@ fi
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
     "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/legacy_save_source_test"
 "$build_dir/legacy_save_source_test" "$build_dir/legacy-source-console"
+
+legacy_sqlite_link="$build_dir/sqlite3.o"
+if [ ! -f "$legacy_sqlite_link" ]; then legacy_sqlite_link="-lsqlite3"; fi
+"${CC:-cc}" -std=c11 -g $sanitizers -pthread \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/tests/ps5_stubs" -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/garlic_legacy_owner_test.c" $legacy_sqlite_link -lm -o "$build_dir/garlic_legacy_owner_test"
+"$build_dir/garlic_legacy_owner_test" "$build_dir/core-owner-console"
+legacy_source_selection=""
+if [ -f "$root/engine/src/saves/source_selection.cpp" ]; then legacy_source_selection="$root/engine/src/saves/source_selection.cpp"; fi
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/legacy_owner_result_test.cpp" "$root/engine/src/saves/restore.cpp" $legacy_source_selection \
+    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" $legacy_sqlite_link -lm -o "$build_dir/legacy_owner_result_test"
+"$build_dir/legacy_owner_result_test" "$build_dir/legacy-owner-console"
