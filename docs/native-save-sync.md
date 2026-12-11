@@ -176,7 +176,16 @@ Direct report-loader and startup/queue fixtures exercise version refusal,
 failed-start retention protection and old queued retention settings. Their
 backup backend and retention deletion are spies, not hardware or deletion trials.
 `run-smb-integration.sh` tests production SMB coordination in an isolated
-generated-data folder using its documented `PBC_SMB_TEST_*` environment.
+generated-data folder. It requires the fixture's isolation marker, container,
+loopback address and synthetic share before compiling or connecting.
+CI runs this against an authenticated Samba server with mandatory signing,
+normally and with ASan/UBSan. The server and generated archives live inside a
+disposable container with no external network or host share mounted. To repeat:
+
+```sh
+docker build -t pbc-smb-fixture -f engine/tests/smb-fixture/Dockerfile .
+docker run --rm --init --network none pbc-smb-fixture
+```
 
 With Node 22+ and Chrome installed, run `node engine/tests/native_web_test.mjs`
 for desktop/mobile fixtures against the production web flow and confirmation

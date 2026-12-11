@@ -17,6 +17,8 @@ std::string environment(const char* key) { const char* value = std::getenv(key);
 }
 int main() {
     pbc::store::FtpConfig config; config.host = environment("PBC_SMB_TEST_HOST"); config.root = "/" + environment("PBC_SMB_TEST_SHARE"); config.port = 445;
+    check(environment("PBC_SMB_TEST_ISOLATED") == "1" && config.host == "127.0.0.1" &&
+          config.root == "/synthetic" && std::ifstream("/.dockerenv").good(), "disposable loopback SMB fixture required");
     std::ifstream credentials(environment("PBC_SMB_TEST_CREDENTIALS"));
     for (std::string line; std::getline(credentials, line);) {
         if (line.starts_with("username=")) config.user = line.substr(9);
@@ -39,6 +41,20 @@ int main() {
     check(owner.release(error), "SMB owner release failed");
     pbc::Json metadata;
     check(a.read(metadata, error) && metadata["generation"].as_int() == 1, "SMB generation integrity readback failed");
+    check(!b.acquire(tb, "test-console-0002", 0, error) && !b.held(), "SMB accepted a stale reviewed generation");
+    const std::string interrupted = root + "/generations/.pending-" + ta + "-interrupted";
+    check(first->create_exclusive(interrupted, "incomplete metadata", error) &&
+          b.read(metadata, error) && metadata["generation"].as_int() == 1,
+          "SMB exposed interrupted temporary metadata as a committed generation");
+    const std::string raced = root + "/concurrent.json";
+    std::atomic<int> publications{0};
+    std::thread p1([&] { std::string e; if (first->publish_immutable(raced, "first publisher", ta, e)) ++publications; });
+    std::thread p2([&] { std::string e; if (second->publish_immutable(raced, "second publisher", tb, e)) ++publications; });
+    p1.join(); p2.join();
+    std::string published;
+    check(publications == 1 && first->read_small(raced, published) &&
+          (published == "first publisher" || published == "second publisher"),
+          "SMB concurrent immutable publication did not preserve exactly one complete winner");
     const std::string immutable = root + "/immutable.json", data(1024 * 1024, 'x');
     check(first->publish_immutable(immutable, data, ta, error), "SMB immutable file publication failed");
     check(!second->publish_immutable(immutable, "must-not-replace", tb, error), "SMB overwrote immutable history");

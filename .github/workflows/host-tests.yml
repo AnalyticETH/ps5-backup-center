@@ -3,6 +3,15 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  authenticated-smb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated authenticated Samba fixture
+        run: docker build -t pbc-smb-fixture -f engine/tests/smb-fixture/Dockerfile .
+      - name: SMB coordination and archive transfer with sanitizers
+        run: docker run --rm --init --network none pbc-smb-fixture
   sync-profiles:
     runs-on: ubuntu-latest
     timeout-minutes: 15
