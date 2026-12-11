@@ -115,7 +115,7 @@ void destination_tests() {
     connection_fails = false;
 }
 
-Json plan(const Json& observed, bool baseline, bool remote) {
+Json plan(const Json& observed, bool baseline, bool remote, const Json& preferences = Json::object(), bool depot_changed = false) {
     const std::string console = "console-test-001", person = "profile-test-001", other = "console-test-002";
     auto depot = pbc::native_sync::initial_depot(), inventories = Json::object();
     auto inventory = Json::object(); inventory.set("complete", true); inventory.set("accounts", pbc::accounts::to_json(pbc::accounts::list()));
@@ -130,13 +130,82 @@ Json plan(const Json& observed, bool baseline, bool remote) {
     const auto key = pbc::native_sync::save_key(person, fixture.ps4 ? "PS4" : "PS5", fixture.title);
     if (remote) {
         auto saves = Json::object(), incoming = save; incoming.set("profile_id", person); incoming.set("database_verified", true);
+        if (depot_changed) incoming.set("fingerprint", std::string(64, 'b'));
         saves.set(key, incoming); depot.set("saves", saves);
     }
     if (baseline) {
         auto baselines = Json::object(), own = Json::object(), value = Json::object();
         value.set("fingerprint", save["fingerprint"]); value.set("fingerprint_version", 1); own.set(key, value); baselines.set(console, own); depot.set("baselines", baselines);
     }
-    return pbc::native_sync::make_plan(console, depot, observed, Json::object(), Json::object(), true)["rows"][0];
+    return pbc::native_sync::make_plan(console, depot, observed, preferences, Json::object(), true)["rows"][0];
+}
+
+unsigned validation_report_tests(const std::string& host_root) {
+    unsigned cases = 0;
+    for (const bool ps4 : {false, true}) for (const bool zero : {false, true}) {
+        fixture = {ps4, zero ? 0u : 0x1234u, ps4 ? "CUSA00001" : "PPSA00001"};
+        pbc::fs::set_host_root(host_root + (ps4 ? "/ps4" : "/ps5") + (zero ? "-zero" : "-nonzero"));
+        const std::string path = "/state/native-sync/validation-reports.json", platform = ps4 ? "PS4" : "PS5", person = "profile-test-001";
+        write("/app/pbc-engine2.elf", "synthetic engine artifact");
+        write("/user/home/00000001/username.dat", "Same name");
+        write("/user/home/00000001/pbc-test-account-id", zero ? "0x0000000000000000" : "0x0000000000001234");
+        write("/user/home/00000002/username.dat", "Same name"); write("/user/home/00000002/pbc-test-account-id", "0x0000000000004321");
+        Json capability = Json::object(); capability.set("user_id", "00000001");
+        capability.set("account_status", zero ? "confirmed_zero" : "known_nonzero"); capability.set("account_id", zero ? "0000000000000000" : "0000000000001234");
+        for (const char* key : {"ownership", "database", "gameplay", "recovery"}) capability.set(key, true);
+        Json reports = Json::object(); reports.set("version", 1); reports.set("console_id", "console-test-001");
+        reports.set("engine_version", pbc::engine_version); reports.set("official_engine_sha256", pbc::saves::restore_file_hash("/app/pbc-engine2.elf")); reports.set("release_channel", "stable");
+        const auto with_capability = [&](Json value, const Json& proof, const std::string& format) {
+            Json platforms = Json::object(), profiles = Json::object(); platforms.set(format, proof); profiles.set(person, platforms); value.set("profiles", profiles); return value;
+        };
+        reports = with_capability(reports, capability, platform);
+        Json observed = Json::object(), save = Json::object(), complete = Json::array(), saves = Json::array(), slots = Json::array();
+        complete.push("00000001"); slots.push("slot"); save.set("user_id", "00000001"); save.set("platform", platform); save.set("title_id", fixture.title);
+        save.set("format", ps4 ? "ps4-pfs-v1" : "ps5-pfs-v1"); save.set("inspection", "ok"); save.set("fingerprint_version", 1); save.set("fingerprint", std::string(64, 'a'));
+        save.set("slots", slots); save.set("ownership_verified", true); save.set("database_verified", true); saves.push(save);
+        observed.set("saves", saves); observed.set("complete_users", complete); observed.set("game_state", "idle");
+        const auto inspect = [&](bool allowed, const std::string& reason) {
+            Json preferences = Json::object(); preferences.set("validated", pbc::native_validation_reports("/state", "/app", "console-test-001"));
+            const auto row = plan(observed, true, true, preferences, true); ++cases;
+            if ((row["action"].as_string() == "pull") != allowed) std::cerr << reason << ": planned " << row["action"].as_string() << ' ' << row["blocker"].as_string() << '\n';
+            check(allowed ? row["action"].as_string() == "pull" : row["action"].as_string() == "blocked" && row["blocker"].as_string() == "platform_validation_required", reason.c_str());
+        };
+        const auto assess = [&](const Json& value, bool allowed, const std::string& reason) {
+            std::string error; check(pbc::saves::restore_write_journal(path, value, error), "write private hardware-report fixture"); inspect(allowed, reason);
+        };
+        inspect(false, "missing report blocks incoming work");
+        assess(reports, true, "matching stable report permits the intended profile and platform");
+        auto prerelease = reports; prerelease.set("release_channel", "prerelease");
+        assess(prerelease, false, "prerelease report cannot validate an existing profile");
+        auto trial = capability; trial.set("trial_profile", true);
+        for (const char* key : {"ownership", "database", "gameplay"}) trial.set(key, false);
+        assess(with_capability(prerelease, trial, platform), true, "explicit fresh-profile prerelease trial uses the guarded trial path");
+        trial.set("official_prerelease", true); assess(with_capability(reports, trial, platform), false, "a stable report cannot forge prerelease authority");
+        trial.set("trial_profile", "true"); assess(with_capability(prerelease, trial, platform), false, "a string cannot enable trial permission");
+        for (const char* key : {"ownership", "database", "gameplay"}) {
+            auto proof = capability; proof.set(key, false); assess(with_capability(reports, proof, platform), false, std::string("missing ") + key + " validation blocks existing profiles");
+        }
+        auto other = capability; other.set("user_id", "00000002"); other.set("account_status", "known_nonzero"); other.set("account_id", "0000000000004321");
+        assess(with_capability(reports, other, platform), false, "another same-named user's valid proof cannot authorize this destination");
+        for (const auto& [key, value] : std::vector<std::pair<std::string, Json>>{{"user_id", "invalid"}, {"user_id", "00000003"}, {"account_status", "unknown"}, {"account_id", "0000000000009999"}}) {
+            auto proof = capability; proof.set(key, value); assess(with_capability(reports, proof, platform), false, "mismatched raw-user/account proof blocks incoming work");
+        }
+        assess(with_capability(reports, capability, ps4 ? "PS5" : "PS4"), false, "PS4 and PS5 hardware evidence remains separate");
+        for (const auto& [key, value] : std::vector<std::pair<std::string, Json>>{{"console_id", "console-test-002"}, {"engine_version", "different"}, {"official_engine_sha256", "invalid"}, {"official_engine_sha256", std::string(64, 'f')}, {"release_channel", "nightly"}, {"version", 0}, {"version", 2}, {"version", "1"}, {"version", 1.5}, {"version", 1.9}}) {
+            auto report = reports; report.set(key, value); assess(report, false, "unsupported or mismatched report header " + key + "=" + value.dump());
+        }
+        assess(reports, true, "a refused report cannot poison later valid evidence");
+        write("/app/pbc-engine2.elf", "replaced synthetic artifact"); inspect(false, "replacing the installed artifact invalidates earlier evidence"); write("/app/pbc-engine2.elf", "synthetic engine artifact");
+        check(::unlink(pbc::fs::host("/app/pbc-engine2.elf").c_str()) == 0, "remove only the private engine fixture"); inspect(false, "missing installed artifacts cannot supply report authority"); write("/app/pbc-engine2.elf", "synthetic engine artifact");
+        write("/user/home/00000001/pbc-test-account-id", "unreadable identity"); inspect(false, "failed identity reads cannot reuse zero or prior ownership evidence");
+        write("/user/home/00000001/pbc-test-account-id", zero ? "0x0000000000000000" : "0x0000000000001234");
+        write(path, "{"); inspect(false, "truncated hardware evidence blocks incoming work");
+        assess(reports, true, "complete evidence can be reviewed again after a read failure");
+        const auto target = pbc::fs::host("/copied-report.json"); write("/copied-report.json", reports.dump());
+        check(::unlink(pbc::fs::host(path).c_str()) == 0 && ::symlink(target.c_str(), pbc::fs::host(path).c_str()) == 0, "create a private linked-report fixture");
+        inspect(false, "a linked report cannot supply incoming authority");
+    }
+    return cases;
 }
 
 void run_case(const std::string& host_root, bool ps4, bool zero, const std::string& scenario) {
@@ -196,9 +265,10 @@ void run_case(const std::string& host_root, bool ps4, bool zero, const std::stri
 int main(int argc, char** argv) {
     check(argc == 2, "inspection fixture host root required"); unsigned cases = 0;
     destination_tests();
+    const auto validation_cases = validation_report_tests(std::string(argv[1]) + "/validation");
     for (const bool ps4 : {false, true}) for (const bool zero : {false, true})
         for (const std::string scenario : {"complete", "missing", "wrong", "duplicate", "extra", "empty", "integer", "real", "blob", "nul"}) {
             run_case(std::string(argv[1]) + "/case-" + std::to_string(cases++), ps4, zero, scenario);
         }
-    std::cout << "production native inspection and destination binding tests passed (" << cases << " registration cases)\n";
+    std::cout << "production native inspection, destination and validation report tests passed (" << cases << " registration, " << validation_cases << " report cases)\n";
 }

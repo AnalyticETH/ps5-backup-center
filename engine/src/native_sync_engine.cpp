@@ -70,6 +70,30 @@ std::function<bool()> destination_window(const store::Remotes& remotes, Json con
         return window && window() && configured_destination(remotes, config, captured);
     };
 }
+Json native_validation_reports(const std::string& directory, const std::string& application, const std::string& console) {
+    Json reports; std::string error;
+    // Reviewed official-release trials produce this file; preferences cannot set it.
+    if (!saves::restore_read_journal(fs::join(directory, "native-sync/validation-reports.json"), reports, error) ||
+        reports["version"].as_number(-1) != 1 || reports["console_id"].as_string() != console ||
+        reports["engine_version"].as_string() != engine_version || !native_sync::content_hash(reports["official_engine_sha256"].as_string())) return Json::object();
+    if (saves::restore_file_hash(fs::join(application, "pbc-engine2.elf")) != reports["official_engine_sha256"].as_string()) return Json::object();
+    Json validated = Json::object();
+    for (const auto& [profile, platforms] : reports["profiles"].members()) {
+        Json accepted = Json::object();
+        for (const auto& [platform, capability] : platforms.members()) {
+            if (platform != "PS4" && platform != "PS5") continue;
+            const auto identity = accounts::read_identity(capability["user_id"].as_string());
+            char account[17]; std::snprintf(account, sizeof account, "%016llx", static_cast<unsigned long long>(identity.account_id));
+            if (identity.status == PBC_ID_UNKNOWN || capability["account_status"].as_string() != accounts::identity_status(identity.status) || capability["account_id"].as_string() != account) continue;
+            Json proof = capability;
+            const bool trial = capability["trial_profile"].as_bool() && reports["release_channel"].as_string() == "prerelease";
+            if (!trial && reports["release_channel"].as_string() != "stable") continue;
+            proof.set("official_prerelease", trial); accepted.set(platform, proof);
+        }
+        validated.set(profile, accepted);
+    }
+    return validated;
+}
 std::string save_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata/" : "/savedata_prospero/") + title; }
 std::string metadata_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata_meta/user/" : "/savedata_prospero_meta/user/") + title; }
 std::string database_path(const std::string& user, bool ps4) { return std::string("/system_data/") + (ps4 ? "savedata/" : "savedata_prospero/") + user + "/db/user/savedata.db"; }
@@ -158,31 +182,7 @@ void Engine::native_sync_init() {
         const auto accounts = accounts::list();
         result.set("complete", read && accounts.size() == expected); result.set("accounts", accounts::to_json(accounts)); result.set("name", console_name()); return result;
     };
-    hooks.validations = [this] {
-        Json reports; std::string error;
-        // This file is produced by reviewed official-release hardware trials,
-        // never by a preference checkbox or legacy timestamp journal.
-        if (!saves::restore_read_journal(fs::join(dir_, "native-sync/validation-reports.json"), reports, error) ||
-            reports["version"].as_int() != 1 || reports["console_id"].as_string() != link_id_ ||
-            reports["engine_version"].as_string() != engine_version || !native_sync::content_hash(reports["official_engine_sha256"].as_string())) return Json::object();
-        if (saves::restore_file_hash(fs::join(app_dir_, "pbc-engine2.elf")) != reports["official_engine_sha256"].as_string()) return Json::object();
-        Json validated = Json::object();
-        for (const auto& [profile, platforms] : reports["profiles"].members()) {
-            Json accepted = Json::object();
-            for (const auto& [platform, capability] : platforms.members()) {
-                if (platform != "PS4" && platform != "PS5") continue;
-                const auto identity = accounts::read_identity(capability["user_id"].as_string());
-                char account[17]; std::snprintf(account, sizeof account, "%016llx", static_cast<unsigned long long>(identity.account_id));
-                if (identity.status == PBC_ID_UNKNOWN || capability["account_status"].as_string() != accounts::identity_status(identity.status) || capability["account_id"].as_string() != account) continue;
-                Json proof = capability;
-                const bool trial = capability["trial_profile"].as_bool() && reports["release_channel"].as_string() == "prerelease";
-                if (!trial && reports["release_channel"].as_string() != "stable") continue;
-                proof.set("official_prerelease", trial); accepted.set(platform, proof);
-            }
-            validated.set(profile, accepted);
-        }
-        return validated;
-    };
+    hooks.validations = [this] { return native_validation_reports(dir_, app_dir_, link_id_); };
     hooks.recovery_status = [this] { return saves::restore_recovery_status(dir_); };
     hooks.destination_identity = [this](const Json& config) {
         store::Remote remote;
