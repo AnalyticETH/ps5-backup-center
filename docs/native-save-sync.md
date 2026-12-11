@@ -52,6 +52,14 @@ legacy automatic active-save sync. The controller loads before the task worker,
 so old queued retention requests cannot prune protected history on restart.
 All completed archives, receiving safety copies and old depot generations are
 retained indefinitely.
+If native state cannot be loaded or saved at startup, native operations stay
+blocked and automatic retention pauses for every destination, since the
+controller cannot establish which history it owns. Ordinary backups can still
+finish. Status reports `native_sync_startup_failed` and `retention_paused`, and
+the TV shows a failure notification. Preserve the rejected state and history
+for reviewed repair; fixing the file does not clear the current instance's
+startup failure. Restart the engine after repair to attempt loading it again.
+
 Generation floors belong to their physical SMB endpoint and shared depot root,
 independently of the private archive folder. Cached private archives, reviewed
 source decisions and per-save settings belong to their destination/root scope.
@@ -97,6 +105,11 @@ PS4 and PS5 evidence is separate. Missing evidence blocks incoming work while
 eligible private backups continue. A missing destination PS4 ownership template
 reports `destination_game_setup_required`; launch that game once and create a
 save before reviewing its transfer again.
+
+Protocol, validation-report, fingerprint and restore-journal versions must match
+an explicitly supported numeric version exactly. A fractional or unknown version
+does not inherit support from its integer part. Unsupported inspection-cache
+versions require fresh inspection rather than reusing cached evidence.
 
 ## Restore and recovery
 
@@ -154,6 +167,9 @@ game probes, destination switching and durable rollback protection. Set
 The runner builds the bundled SQLite with production defines and includes
 actual target-core cleanup paths behind SDK mocks, production queue/legacy
 restore safety, database binary64/conflict policies and native inspection.
+Direct report-loader and startup/queue fixtures exercise version refusal,
+failed-start retention protection and old queued retention settings. Their
+backup backend and retention deletion are spies, not hardware or deletion trials.
 `run-smb-integration.sh` tests production SMB coordination in an isolated
 generated-data folder using its documented `PBC_SMB_TEST_*` environment.
 
