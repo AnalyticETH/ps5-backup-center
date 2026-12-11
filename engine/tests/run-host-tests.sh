@@ -17,7 +17,7 @@ fi
     "$root/engine/src/core/json.cpp" \
     -o "$build_dir/sync_profiles_test"
 "$build_dir/sync_profiles_test"
-"${CC:-cc}" -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -g $sanitizers \
+"${CC:-clang}" -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -g $sanitizers \
     -ffunction-sections -fdata-sections $link_gc -pthread \
     -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/garlic_owner_lookup_test.c" -o "$build_dir/garlic_owner_lookup_test"
