@@ -7,6 +7,7 @@
 #include "core/fs.hpp"
 #include "core/util.hpp"
 #include "saves/garlic_core.h"
+#include "sync_profiles.hpp"
 #include "sqlite3.h"
 
 namespace pbc::saves {
@@ -76,13 +77,16 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     } else {
     if (!fs::read(fs::host(fs::join(req.bundle, "manifest.json")), text) || !Json::parse(text, m)) return fail("bad_bundle", "manifeste illisible");
     if (!fs::exists(fs::host(fs::join(req.bundle, "complete")))) return fail("bad_bundle", "sauvegarde incomplète");
+    unsigned sources = 0;
     for (const auto& c : m["components"].items()) {
         const Json& meta = c["meta"];
         const std::string fmt = meta["format"].as_string();
-        if (fmt != "ps5-savedata" && fmt != "ps4-savedata") continue;
+        if (c["part"].as_string() != "save" || (fmt != "ps5-savedata" && fmt != "ps4-savedata")) continue;
         const std::string src_uid = meta["user_id"].as_string();
         const std::string tid = m["item"]["title_id"].as_string();
         if (!req.title_id.empty() && req.title_id != tid) continue;
+        if (!sync_profiles::valid_user(src_uid)) return fail("source_profile", "invalid save source profile");
+        if (++sources > 1) return fail("source_profile", "choose one source profile and save format");
         add_dir(fs::join(req.bundle, std::string("data/save/") + (fmt == "ps4-savedata" ? "ps4/" : "ps5/") + src_uid + "/" + tid + "/images"), tid);
     }
     }

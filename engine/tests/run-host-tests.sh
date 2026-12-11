@@ -5,6 +5,8 @@ build_dir=$(mktemp -d "${TMPDIR:-/tmp}/pbc-sync-tests.XXXXXX")
 trap 'rm -rf -- "$build_dir"' EXIT HUP INT TERM
 
 sanitizers=""
+link_gc="-Wl,--gc-sections"
+if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi
 if [ "${SANITIZE:-0}" = 1 ]; then
     sanitizers="-fsanitize=address,undefined -fno-omit-frame-pointer"
 fi
@@ -15,3 +17,18 @@ fi
     "$root/engine/src/core/json.cpp" \
     -o "$build_dir/sync_profiles_test"
 "$build_dir/sync_profiles_test"
+"${CC:-cc}" -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -g $sanitizers \
+    -ffunction-sections -fdata-sections $link_gc -pthread \
+    -I"$root/engine/tests/support" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/garlic_owner_lookup_test.c" -o "$build_dir/garlic_owner_lookup_test"
+"$build_dir/garlic_owner_lookup_test" "$build_dir/duplicate-username.dat"
+"${CC:-cc}" -std=c11 -c "$root/engine/third_party/self_update_sha256.c" -o "$build_dir/sha256.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/legacy_save_source_test.cpp" "$root/engine/src/saves/inspect.cpp" \
+    "$root/engine/src/saves/restore.cpp" "$root/engine/src/accounts/accounts.cpp" \
+    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/legacy_save_source_test"
+"$build_dir/legacy_save_source_test" "$build_dir/legacy-source-console"
