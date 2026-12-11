@@ -28,6 +28,32 @@ const char* blocker_message(const std::string& blocker) {
 }
 namespace {
 std::string digest(const std::string& text) { Sha256 hash; hash.add(text.data(), text.size()); return hash.hex(); }
+bool boolean(const Json& value) { return value.type() == Json::Type::boolean; }
+bool exact_version(const Json& value, std::int64_t expected) {
+    return value.is_number() && value.as_int(-1) == expected && value.as_number(-1) == static_cast<double>(expected);
+}
+bool account_id(const Json& value, const std::string& status) {
+    const std::string raw = value.as_string();
+    if (status == "unknown") return raw.empty();
+    std::string id = raw;
+    if (id.starts_with("0x") || id.starts_with("0X")) id.erase(0, 2);
+    if (id.size() != 16 || id.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+    const bool zero = id.find_first_not_of('0') == std::string::npos;
+    return status == "confirmed_zero" ? zero : status == "known_nonzero" && !zero;
+}
+bool valid_inventory(const Json& inventories) {
+    if (!inventories.is_object()) return false;
+    for (const auto& [console, inventory] : inventories.members()) {
+        if (!opaque_id(console) || !inventory.is_object() || !boolean(inventory["complete"]) || !inventory["complete"].as_bool() || !inventory["accounts"].is_array()) return false;
+        std::set<std::string> users;
+        for (const auto& account : inventory["accounts"].items()) {
+            const auto user = account["user_id"].as_string(), status = account["account_status"].as_string();
+            if (!account.is_object() || !sync_profiles::valid_user(user) || !users.insert(user).second ||
+                (status != "known_nonzero" && status != "confirmed_zero" && status != "unknown") || !account_id(account["account_id"], status)) return false;
+        }
+    }
+    return true;
+}
 bool endpoint_present(const Json& inventories, const std::string& console, const std::string& user) {
     unsigned found = 0;
     for (const auto& account : inventories[console]["accounts"].items()) if (account["user_id"].as_string() == user) ++found;
@@ -63,11 +89,35 @@ bool complete_user(const Json& local, const std::string& user) {
     return false;
 }
 bool observation(const Json& value) {
-    if (value["inspection"].as_string() != "ok" || value["fingerprint_version"].as_number(-1) != fingerprint_version ||
-        !content_hash(value["fingerprint"].as_string()) || value["format"].as_string().empty() || !value["slots"].is_array() || !value["slots"].size()) return false;
+    if (!value.is_object() || value["inspection"].as_string() != "ok" || !exact_version(value["fingerprint_version"], fingerprint_version) ||
+        !sync_profiles::valid_user(value["user_id"].as_string()) || save_key("profile-validation-000000", value["platform"].as_string(), value["title_id"].as_string()).empty() ||
+        !content_hash(value["fingerprint"].as_string()) || value["format"].as_string().empty() || !value["slots"].is_array() || !value["slots"].size() ||
+        !boolean(value["ownership_verified"]) || !boolean(value["database_verified"])) return false;
     std::set<std::string> slots;
     for (const auto& slot : value["slots"].items()) if (slot.as_string().empty() || !slots.insert(slot.as_string()).second) return false;
     return true;
+}
+bool split_key(const std::string& key, std::string& profile, std::string& platform, std::string& title) {
+    const auto first = key.find(':'), second = first == std::string::npos ? std::string::npos : key.find(':', first + 1);
+    if (first == std::string::npos || second == std::string::npos || key.find(':', second + 1) != std::string::npos) return false;
+    profile = key.substr(0, first); platform = key.substr(first + 1, second - first - 1); title = key.substr(second + 1);
+    return save_key(profile, platform, title) == key;
+}
+bool profile_member(const Json& profiles, const std::string& profile, const std::string& console, const std::string& user) {
+    unsigned matches = 0;
+    for (const auto& mapping : profiles.items()) if (mapping["id"].as_string() == profile)
+        for (const auto& member : mapping["members"].items()) if (member["console_id"].as_string() == console && member["user_id"].as_string() == user) ++matches;
+    return matches == 1;
+}
+bool archive_binding(const Json& archive, const Json& profiles, const std::string& profile, const Json& save) {
+    if (!archive.is_object() || !boolean(archive["verified"]) || !archive["verified"].as_bool() ||
+        (archive.has("absent") && (!boolean(archive["absent"]) || archive["absent"].as_bool())) ||
+        !opaque_id(archive["console_id"].as_string()) || !sync_profiles::valid_user(archive["source_user_id"].as_string()) ||
+        archive["source_user_id"].as_string() != save["user_id"].as_string() || archive["platform"].as_string() != save["platform"].as_string() ||
+        archive["title_id"].as_string() != save["title_id"].as_string() || !exact_version(archive["fingerprint_version"], fingerprint_version) ||
+        archive["fingerprint"].as_string() != save["fingerprint"].as_string() || !content_hash(archive["archive_sha256"].as_string()) ||
+        archive["path"].as_string().empty() || !archive["path"].as_string().starts_with("/") || archive["path"].as_string().find("..") != std::string::npos) return false;
+    return profile_member(profiles, profile, archive["console_id"].as_string(), archive["source_user_id"].as_string());
 }
 bool omits_slots(const Json& local, const Json& incoming) {
     for (const auto& slot : local["slots"].items()) {
@@ -132,13 +182,43 @@ bool validate_profiles(const Json& profiles, const Json& inventories, std::strin
     if (!profiles.is_array()) { error = "profile mappings must be an array"; return false; }
     std::set<std::string> ids, endpoints;
     for (const auto& profile : profiles.items()) {
-        if (!opaque_id(profile["id"].as_string()) || !ids.insert(profile["id"].as_string()).second ||
-            !profile["confirmed"].as_bool() || profile["members"].size() != 2) { error = "each logical profile needs a unique ID and two confirmed endpoints"; return false; }
+        if (!profile.is_object() || !opaque_id(profile["id"].as_string()) || !ids.insert(profile["id"].as_string()).second ||
+            !boolean(profile["confirmed"]) || !profile["confirmed"].as_bool() || !profile["members"].is_array() || profile["members"].size() != 2) { error = "each logical profile needs a unique ID and two confirmed endpoints"; return false; }
         std::set<std::string> consoles;
         for (const auto& member : profile["members"].items()) {
             const auto console = member["console_id"].as_string(), user = member["user_id"].as_string();
-            if (!endpoint_present(inventories, console, user) || !consoles.insert(console).second || !endpoints.insert(console + ":" + user).second) {
+            if (!member.is_object() || !endpoint_present(inventories, console, user) || !consoles.insert(console).second || !endpoints.insert(console + ":" + user).second) {
                 error = "profile endpoint is missing, duplicated, or has an incomplete inventory"; return false;
+            }
+        }
+    }
+    return true;
+}
+bool validate_depot(const Json& depot, std::string& error) {
+    error.clear();
+    const auto generation = depot["generation"];
+    if (!depot.is_object() || depot["format"].as_string() != "pbc-native-save-sync" || !exact_version(depot["version"], 1) ||
+        !generation.is_number() || generation.as_int(-1) < 0 || generation.as_int(-1) >= 1000000000 || generation.as_number(-1) != static_cast<double>(generation.as_int(-1)) ||
+        !depot["saves"].is_object() || !depot["baselines"].is_object() || !valid_inventory(depot["inventories"]) ||
+        (generation.as_int() != 0 && !content_hash(depot["previous_hash"].as_string())) ||
+        (depot.has("history") && !depot["history"].is_array())) { error = "native depot metadata shape is invalid"; return false; }
+    if (!validate_profiles(depot["profiles"], depot["inventories"], error)) return false;
+    for (const auto& [key, save] : depot["saves"].members()) {
+        std::string profile, platform, title;
+        if (!split_key(key, profile, platform, title) || !save.is_object() || save["profile_id"].as_string() != profile || !observation(save) ||
+            save["platform"].as_string() != platform || save["title_id"].as_string() != title || !archive_binding(save["archive"], depot["profiles"], profile, save)) {
+            error = "native depot save binding is invalid"; return false;
+        }
+    }
+    for (const auto& [console, entries] : depot["baselines"].members()) {
+        if (!opaque_id(console) || !depot["inventories"][console].is_object() || !entries.is_object()) { error = "native depot baseline scope is invalid"; return false; }
+        for (const auto& [key, baseline] : entries.members()) {
+            std::string profile, platform, title;
+            if (!split_key(key, profile, platform, title)) { error = "native depot baseline is invalid"; return false; }
+            const auto user = local_user(depot["profiles"], profile, console);
+            if (user.empty() || !profile_member(depot["profiles"], profile, console, user) ||
+                !baseline.is_object() || !exact_version(baseline["fingerprint_version"], fingerprint_version) || !content_hash(baseline["fingerprint"].as_string())) {
+                error = "native depot baseline is invalid"; return false;
             }
         }
     }

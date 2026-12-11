@@ -12,6 +12,8 @@ std::string save_key(const std::string& profile, const std::string& platform, co
 Json initial_depot();
 Json propose_profiles(const Json& inventories);
 bool validate_profiles(const Json& profiles, const Json& inventories, std::string& error);
+// Validate every persisted generation before it can influence a sync plan.
+bool validate_depot(const Json& depot, std::string& error);
 Json make_plan(const std::string& console, const Json& depot, const Json& local,
                const Json& preferences, const Json& decisions, bool window);
 bool plan_matches(const Json& reviewed, const Json& current);

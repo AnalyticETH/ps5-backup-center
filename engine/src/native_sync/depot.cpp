@@ -51,7 +51,7 @@ bool Depot::read(Json& value, std::string& error) {
         std::string text; Json generation;
         if (!storage_.read_small(fs::join(fs::join(root_, "generations"), file.name), text, 16u << 20) ||
             !Json::parse(text, generation) || generation.dump() != text || !header(generation) || generation["generation"].as_int() != next ||
-            generation["previous_hash"].as_string() != previous) return failed("native depot metadata unreadable or chain invalid");
+            generation["previous_hash"].as_string() != previous || !validate_depot(generation, error)) return failed("native depot metadata unreadable, invalid, or chain invalid");
         previous = digest(text); value = std::move(generation); ++next;
     }
     // A rejected acquisition or commit can still observe newer durable history.
@@ -89,7 +89,10 @@ bool Depot::adopt_reconciled(const std::string& token, const std::string& consol
 bool Depot::commit(Json value, std::string& error) {
     Json current;
     if (!owns(error) || !read(current, error)) return false;
-    if (current.dump() != snapshot_.dump() || !header(value)) { error = "native depot changed or invalid commit"; return false; }
+    if (current.dump() != snapshot_.dump() || !header(value) || !validate_depot(value, error)) {
+        if (error.empty()) error = "native depot changed or invalid commit";
+        return false;
+    }
     const auto generation = current["generation"].as_int() + 1;
     if (generation >= 1000000000) { error = "native depot generation limit reached"; return false; }
     value.set("generation", generation); value.set("previous_hash", digest(current.dump()));

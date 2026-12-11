@@ -248,7 +248,7 @@ void controller_flow() {
     peer_user.set("user_id", "00000009"); peer_accounts = Json::array(); peer_accounts.push(peer_user); peer_inventory.set("accounts", peer_accounts); inventories.set(c2, peer_inventory); seeded.set("inventories", inventories);
     auto mappings = seeded["profiles"], mapping = mappings[0], members = mapping["members"], peer_member = members[1];
     peer_member.set("user_id", "00000009"); members = Json::array(); members.push(mapping["members"][0]); members.push(peer_member); mapping.set("members", members); mappings = Json::array(); mappings.push(mapping); seeded.set("profiles", mappings);
-    auto saves = seeded["saves"], remote_save = saves[key], source_ref = remote_save["archive"]; source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); seeded.set("saves", saves);
+    auto saves = seeded["saves"], remote_save = saves[key], source_ref = remote_save["archive"]; remote_save.set("user_id", "00000009"); source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); seeded.set("saves", saves);
     check(seed.commit(seeded, error) && seed.release(error), "seed confirmed native mappings and baseline");
     std::atomic<std::int64_t> clock{100}, wall{50000}; std::atomic<int> content{1}, restores{0}, raw_user_errors{0}, probes{0};
     ControllerHooks hooks;
@@ -297,7 +297,7 @@ void controller_flow() {
     Json latest; check(seed.read(latest, error), "read published generation");
     Depot other(*backend, "/flow"); check(other.initialize(error) && other.acquire(token2, c2, latest["generation"].as_int(), error), "offline peer publishes through NAS independently");
     auto incoming = other.snapshot(); remote(incoming, c);
-    saves = incoming["saves"]; remote_save = saves[key]; source_ref = remote_save["archive"]; source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); incoming.set("saves", saves);
+    saves = incoming["saves"]; remote_save = saves[key]; source_ref = remote_save["archive"]; remote_save.set("user_id", "00000009"); source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); incoming.set("saves", saves);
     check(other.commit(incoming, error) && other.release(error), "commit peer incoming content");
     controller.request("GET", "plan", refresh, error);
     eventually([&] { std::string e; return controller.request("GET", "plan", Json(), e)["rows"][0]["action"].as_string() == "pull"; });
@@ -309,6 +309,33 @@ void controller_flow() {
     check(raw_user_errors == 0, "publishing, source selection, receiving safety backup and restore preserve exact raw users");
     window.set("action", "close"); window.set("window_id", authority); controller.request("POST", "window", window, error);
     check(!controller.window_valid(authority), "closing visible flow removes incoming eligibility"); controller.stop();
+}
+void depot_metadata_validation() {
+    std::string error;
+    auto valid = metadata(); remote(valid, a); common(valid, a);
+    check(validate_depot(valid, error), "complete native depot fixture is semantically valid");
+    auto malformed = valid;
+    auto saves = malformed["saves"], incoming = saves[key], reference = incoming["archive"];
+    reference.set("console_id", "console-00000003"); incoming.set("archive", reference); saves.set(key, incoming); malformed.set("saves", saves);
+    check(!validate_depot(malformed, error), "archive source outside the logical profile is rejected before planning");
+    malformed = valid;
+    auto baselines = malformed["baselines"], own = baselines[c1], baseline = own[key]; baseline.set("fingerprint_version", 1.5); own.set(key, baseline); baselines.set(c1, own); malformed.set("baselines", baselines);
+    check(!validate_depot(malformed, error), "unsupported baseline fingerprints are rejected before planning");
+    malformed = valid;
+    auto inventories = malformed["inventories"], inventory = inventories[c1], accounts = inventory["accounts"], account = accounts[0];
+    account.set("account_status", "known_nonzero"); accounts = Json::array(); accounts.push(account); inventory.set("accounts", accounts); inventories.set(c1, inventory); malformed.set("inventories", inventories);
+    check(!validate_depot(malformed, error), "account status cannot contradict an archived account identity");
+
+    MemoryStore store; Depot writer(store, "/semantic");
+    check(writer.initialize(error) && writer.acquire(token1, c1, 0, error), "acquire semantic depot fixture");
+    const auto before = store.files;
+    check(!writer.commit(malformed, error) && store.files == before, "semantic commit failure writes no generation");
+    check(writer.commit(valid, error) && writer.release(error), "valid semantic depot generation publishes");
+    auto persisted = parse(store.files.at("/semantic/generations/generation-0000000001.json").c_str());
+    saves = persisted["saves"]; incoming = saves[key]; reference = incoming["archive"]; reference.set("path", "/archives/../unexpected.pbck"); incoming.set("archive", reference); saves.set(key, incoming); persisted.set("saves", saves);
+    store.files["/semantic/generations/generation-0000000001.json"] = persisted.dump();
+    Depot reader(store, "/semantic"); Json observed;
+    check(!reader.read(observed, error), "semantic corruption on disk cannot become a sync plan");
 }
 void schema_versions() {
     for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
@@ -360,19 +387,10 @@ void coordination() {
     check(!first.read(read, error), "corrupt generation cannot become an empty valid depot");
 }
 void transfer() {
-    for (const bool repair : {false, true}) for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "ownership", "database", "journal", "bad_source_user", "bad_source_console", "source_version", "safety_version", "installed_version", "safety_corrupt", "window_closed", "game_launched"}) {
+    for (const bool repair : {false, true}) for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "ownership", "database", "journal", "safety_version", "installed_version", "safety_corrupt", "window_closed", "game_launched"}) {
         MemoryStore storage; Depot setup(storage, "/transfer"); std::string error;
         check(setup.initialize(error) && setup.acquire(token1, c1, 0, error), "transfer fixture owner");
         auto value = metadata(); remote(value, repair ? a : b); common(value, a);
-        if (failure == "bad_source_user" || failure == "bad_source_console") {
-            auto saves = value["saves"], incoming = saves[key], ref = incoming["archive"];
-            ref.set(failure == "bad_source_user" ? "source_user_id" : "console_id", failure == "bad_source_user" ? "00000009" : "wrong-console-01");
-            incoming.set("archive", ref); saves.set(key, incoming); value.set("saves", saves);
-        }
-        if (failure == "source_version") {
-            auto saves = value["saves"], incoming = saves[key], ref = incoming["archive"];
-            ref.set("fingerprint_version", 1.5); incoming.set("archive", ref); saves.set(key, incoming); value.set("saves", saves);
-        }
         check(setup.commit(value, error) && setup.release(error), "transfer fixture generation");
         Json snapshot; check(setup.read(snapshot, error), "transfer metadata read");
         Json observed = local(), decisions = Json::object();
@@ -428,6 +446,6 @@ void transfer() {
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "native flow fixture root required"); pbc::fs::set_host_root(argv[1]); check(pbc::fs::mkdirs(pbc::fs::host("/")), "native flow fixture root");
-    planning(); fingerprint_versions(); ownership_repair_planning(); semantic_content(); schema_versions(); coordination(); transfer(); controller_flow(); std::cout << "native SMB sync regression tests passed\n";
+    planning(); fingerprint_versions(); ownership_repair_planning(); semantic_content(); depot_metadata_validation(); schema_versions(); coordination(); transfer(); controller_flow(); std::cout << "native SMB sync regression tests passed\n";
     return 0;
 }
