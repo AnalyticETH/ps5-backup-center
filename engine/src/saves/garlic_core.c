@@ -88,6 +88,7 @@ int gc_probe_running_title(char out[16]) { out[0] = 0; return -1; }
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -869,19 +870,25 @@ static const char *import_owner_warning(int result) {
 }
 
 /* ── Démarrage : montages laissés par une exécution précédente (main.c l. 9456) ── */
-static void init_once(void) {
+static int init_once(void) {
     static int done = 0;
-    if (done) return;
-    done = 1;
+    if (done) return 0;
     struct stat st0;
     const char *points[] = {PBC_MNT_SD, PBC_MNT_OWNER};
     for (int i = 0; i < 2; i++) {
-        if (stat(points[i], &st0) != 0) continue;
+        if (stat(points[i], &st0) != 0) { if (errno == ENOENT) continue; return -1; }
+        struct statfs mounted;
+        if (statfs(points[i], &mounted) != 0 || !memchr(mounted.f_mntonname, 0, sizeof(mounted.f_mntonname)) || mounted.f_mntonname[0] != '/') return -1;
+        if (strcmp(mounted.f_mntonname, points[i]) != 0) continue;
         UmountOpt u0;
         memset(&u0, 0, sizeof(u0));
         sceFsInitUmountSaveDataOpt(&u0);
-        if (sceFsUmountSaveData(&u0, points[i], 0, 0) == 0) logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
+        if (sceFsUmountSaveData(&u0, points[i], 0, 0) < 0) return -1;
+        if (statfs(points[i], &mounted) != 0 || strcmp(mounted.f_mntonname, points[i]) == 0) return -1;
+        logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
     }
+    done = 1;
+    return 0;
 }
 
 static int valid_uid(const char *uid_hex) {
@@ -909,9 +916,9 @@ int gc_import_encrypted(const char *image_path, const char *key_path_or_null, in
     if (err && errsz) err[0] = 0;
     if (!image_path || !valid_uid(uid_hex)) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
     if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     recursive_mkdir(PBC_WORK); mkdir_0777(PBC_WORK);
     /* PBC : l'image vient du backup au lieu du corps de la requête HTTP. */
@@ -1264,9 +1271,9 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     if (err && errsz) err[0] = 0;
     if (!image_path) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
     if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     const char *bname = strrchr(image_path, '/');
     bname = bname ? bname + 1 : image_path;
@@ -1371,8 +1378,7 @@ int gc_unmount(void) {
 void gc_startup_cleanup(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    init_once();
-    remove_import_tmp();
+    if (init_once() == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);
 }
