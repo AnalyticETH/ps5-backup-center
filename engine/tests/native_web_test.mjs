@@ -129,5 +129,5 @@ try {
     if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL');
   }
   await new Promise((resolve) => server.close(resolve));
-  fs.rmSync(temporary, { recursive: true, force: true });
+  await fs.promises.rm(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
