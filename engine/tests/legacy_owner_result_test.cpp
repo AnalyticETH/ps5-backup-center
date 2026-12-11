@@ -69,13 +69,14 @@ int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) {
     ++fixture.mounts; *out = {}; out->sfo_ok = out->files = 1;
     out->user_id = fixture.mode == "mount_local_user" ? 2 : 1; out->owner_fields_known = fixture.mode != "mount_unknown_owner";
     out->owner_parameters_valid = fixture.mode != "mount_parameters";
+    out->ps4 = (fixture.title.starts_with("CUSA") ? 1 : 0) ^ (fixture.mode == "mount_platform" ? 1 : 0);
     out->account_id = fixture.mode == "mount_owner" ? 0x2222 : fixture.mode == "mount_zero" ? 0 : 0x1234; return 0;
 }
 }
 
 int main(int argc, char** argv) {
     check(argc == 2, "legacy owner fixture host root required"); unsigned cases = 0;
-    for (const bool ps4 : {false, true}) for (const std::string mode : {"", "zero", "unknown", "preflight_owner", "finish_owner", "finish_account", "finish_database", "finish_warning", "mount_owner", "mount_zero", "mount_local_user", "mount_unknown_owner", "mount_unmount", "check_unmount", "mount_parameters"})
+    for (const bool ps4 : {false, true}) for (const std::string mode : {"", "zero", "unknown", "preflight_owner", "finish_owner", "finish_account", "finish_database", "finish_warning", "mount_owner", "mount_zero", "mount_local_user", "mount_unknown_owner", "mount_unmount", "check_unmount", "mount_parameters", "mount_platform"})
         run_case(std::string(argv[1]) + "/case-" + std::to_string(cases++), ps4, mode);
     std::cout << "production legacy exact-owner and database-result tests passed (" << cases << " cases)\n";
 }

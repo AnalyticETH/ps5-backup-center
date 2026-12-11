@@ -11,6 +11,11 @@ hashed, inspected, and prepared privately before a live write. A multi-profile
 archive cannot silently select its first profile. A PS4 source also needs its
 matching sealed key. Unknown ownership and incomplete reconstruction fail.
 
+Legacy activated-account restores also require strict ownership preparation
+before installation, the selected destination account at preflight and final
+mount, and successful database registration. Confirmed-zero ownership remains
+exclusive to the validated internal workflow.
+
 Preparation snapshots receiving images, keys, metadata and the SQLite database.
 Each file replacement has a durable intent and completion record, verified
 before/after copies, and an adjacent temporary file. Affected database rows use
