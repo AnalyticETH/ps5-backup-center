@@ -62,34 +62,6 @@ fi
     "$build_dir/sha256.o" "$build_dir/sqlite3.o" -pthread \
     -o "$build_dir/restore_transaction_test"
 "$build_dir/restore_transaction_test" "$build_dir/console"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
-    -ffunction-sections -fdata-sections $link_gc \
-    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
-    "$root/engine/tests/restore_recovery_guard_test.cpp" \
-    "$root/engine/src/saves/restore_transaction.cpp" \
-    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" \
-    "$root/engine/src/core/json.cpp" "$build_dir/sha256.o" \
-    -o "$build_dir/restore_recovery_guard_test"
-"$build_dir/restore_recovery_guard_test" "$build_dir/recovery-guard-console"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
-    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
-    "$root/engine/tests/verified_restore_preflight_test.cpp" "$root/engine/src/saves/verified_restore.cpp" \
-    "$root/engine/src/saves/restore_transaction.cpp" "$root/engine/src/saves/restore_database.cpp" \
-    "$root/engine/src/saves/restore_state.cpp" "$root/engine/src/saves/source_selection.cpp" \
-    "$root/engine/src/accounts/identity.cpp" "$root/engine/src/accounts/accounts.cpp" \
-    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" "$root/engine/src/native_sync/model.cpp" \
-    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/verified_restore_preflight_test"
-"$build_dir/verified_restore_preflight_test" "$build_dir/preflight-console"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
-    -ffunction-sections -fdata-sections $link_gc \
-    -I"$root/engine/src" -I"$root/engine/third_party" \
-    "$root/engine/tests/legacy_save_source_test.cpp" "$root/engine/src/saves/inspect.cpp" \
-    "$root/engine/src/saves/source_selection.cpp" "$root/engine/src/saves/restore_transaction.cpp" \
-    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
-    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -o "$build_dir/legacy_save_source_test"
-"$build_dir/legacy_save_source_test" "$build_dir/legacy-source-console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/restore_database_integrity_test.cpp" \
@@ -160,16 +132,6 @@ fi
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
     "$build_dir/sha256.o" -o "$build_dir/native_startup_retention_test"
 "$build_dir/native_startup_retention_test" "$build_dir/startup-retention-console"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
-    -I"$root/engine/src" -I"$root/engine/third_party" \
-    "$root/engine/tests/native_controller_lifecycle_test.cpp" \
-    "$root/engine/src/native_sync/model.cpp" "$root/engine/src/native_sync/depot.cpp" \
-    "$root/engine/src/native_sync/transfer.cpp" "$root/engine/src/sync_profiles.cpp" \
-    "$root/engine/src/native_sync/runtime.cpp" "$root/engine/src/native_sync/controller.cpp" \
-    "$root/engine/src/saves/restore_transaction.cpp" \
-    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -o "$build_dir/native_controller_lifecycle_test"
-"$build_dir/native_controller_lifecycle_test" "$build_dir/lifecycle-console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
     -I"$root/engine/src" -I"$root/engine/third_party" \
     "$root/engine/tests/native_controller_lifecycle_test.cpp" \

@@ -70,7 +70,12 @@ void scheduling() {
         restarted.network_failed(now);
         check(!restarted.due(now + delay - 1, true) && restarted.due(now + delay, true), "network backoff is 30/60/120/300 seconds and capped");
         now += delay;
+        const auto failures = restarted.save()["network_failures"].as_int();
+        restarted.inspected(now, true);
+        check(restarted.save()["network_failures"].as_int() == failures, "successful inspection alone cannot reset pending archive failures");
     }
+    restarted.checked(now, false);
+    check(restarted.save()["network_failures"].as_int() == 0 && restarted.save()["retry_at"].as_int() == 0, "only a completed check resets network backoff");
 }
 template<class F> void eventually(F check_state) {
     for (int i = 0; i < 400; ++i) { if (check_state()) return; std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
@@ -89,7 +94,7 @@ void controller() {
     hooks.storage = [](const Json&, std::string& error) -> std::unique_ptr<pbc::store::Store> { error = "SMB unavailable"; return nullptr; };
     hooks.inspect = [](const Json&, Json&, const std::atomic<bool>&, std::string&) { return false; };
     hooks.operations = [](const Json&, const std::function<bool()>&, const std::atomic<bool>&) { return TransferOps{}; };
-    hooks.reconcile = [](const Json&, const Json&, const std::function<bool()>&, std::string&) { return false; };
+    hooks.reconcile = [](const Json&, const Json&, const std::function<bool()>&, const Depot::Observation&, std::string&) { return false; };
     std::string error;
     Controller current("/controller", "test-console-001", hooks); controller = &current;
     check(current.start(error), "controller starts from durable state");

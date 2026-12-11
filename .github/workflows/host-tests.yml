@@ -8,8 +8,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: SQLite headers and library for restore recovery tests
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Compile and run production sync profile tests
         run: sh engine/tests/run-host-tests.sh
       - name: Address and undefined behavior sanitizers

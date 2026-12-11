@@ -38,6 +38,8 @@ that warning. No code attempts to block game launches.
   An incoming recovery pause still allows safe backup/publishing work.
 - Check pending work every five minutes while idle. Network retries wait
   30, 60, 120, then at most 300 seconds.
+  Inspection alone does not reset retries; the entire archive/publish cycle
+  must finish successfully.
 - Persist pending work and catch up after shutdown. Timers use a monotonic
   clock and restart without reusing a previous boot's timers or sync window.
 - Notify on readiness, completed archives/uploads, conflicts and failures.
@@ -56,6 +58,11 @@ source decisions and per-save settings belong to their destination/root scope.
 Switching destinations invalidates the preview and window. Returning to a
 previous destination restores its own state, including rollback detection;
 password changes do not create a new destination identity.
+Every successfully read generation advances the durable floor, including reads
+during rejected lock acquisition, failed publication and restart reconciliation.
+Every native storage callback opens one validated destination snapshot. An
+endpoint, folder or authentication removal during work revokes incoming
+authority rather than redirecting a later lookup by remote ID.
 
 TV and web settings can pause/resume work, change automatic publishing, follow
 individual saves, and permit validated slot replacement for an individual
@@ -76,6 +83,10 @@ confirmation captures the same revision shown in its preview; refreshing behind
 the confirmation cannot authorize a newer plan. A stale selection fails closed.
 Extra receiving slots require reviewed replacement, or a separately validated
 profile/title permission. Both versions remain archived.
+Multi-row selections carry their reviewed choices across their own serialized
+commits only; another writer or changed row still invalidates the selection.
+Missing, duplicate or unrelated database slot registrations never count as a
+healthy identical save; the preview requires reviewed repair.
 
 Ownership/database/gameplay evidence is not a preference. The controller reads
 `native-sync/validation-reports.json` produced by reviewed official-release
@@ -122,6 +133,11 @@ cannot invoke native multi-profile operations.
 Configuration commands are queued and return `accepted`; inspect persistent
 status for completion (`last_command_result` and `last_command_error`). Accepted
 commands remain durable and visible while an earlier transaction reconciles.
+`prefs_revision` binds a settings snapshot to its update. Both interfaces refresh
+preferences on command completion even if the content plan is unchanged, and
+reject stale settings confirmations rather than replacing newer decisions.
+The TV waits for settings to load before offering choices that modify them;
+confirmation never substitutes settings received after the dialog opened.
 Non-live configuration commands resume after restart; an interrupted live
 selection is cancelled and requires another reviewed plan and window.
 Window IDs do not survive a restart. Readiness is false
@@ -135,6 +151,9 @@ restore journals and TV confirmation handling. Lifecycle regressions include
 blocked-worker game sessions, reconciliation timing, queued settings, stalled
 game probes, destination switching and durable rollback protection. Set
 `SANITIZE=1` for ASan/UBSan.
+The runner builds the bundled SQLite with production defines and includes
+actual target-core cleanup paths behind SDK mocks, production queue/legacy
+restore safety, database binary64/conflict policies and native inspection.
 `run-smb-integration.sh` tests production SMB coordination in an isolated
 generated-data folder using its documented `PBC_SMB_TEST_*` environment.
 

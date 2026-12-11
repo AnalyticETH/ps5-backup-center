@@ -2,10 +2,23 @@
 #include "native_sync_test.cpp"
 #undef main
 
+#include <cstdio>
 #include <semaphore>
 #include "saves/restore_transaction.hpp"
 
 namespace {
+class AcquisitionRaceStore final : public MemoryStore {
+public:
+    std::function<void()> before_acquire;
+    bool create_exclusive(const std::string& path, std::string_view data, std::string& error) override {
+        if (before_acquire) {
+            auto callback = std::move(before_acquire); before_acquire = {};
+            callback();
+        }
+        return MemoryStore::create_exclusive(path, data, error);
+    }
+};
+
 struct Lifecycle {
     std::shared_ptr<MemoryStore> backend = std::make_shared<MemoryStore>();
     Json seeded = metadata();
@@ -17,6 +30,7 @@ struct Lifecycle {
     std::binary_semaphore inspection_entered{0}, inspection_resume{0}, probe_entered{0}, probe_resume{0};
     std::function<void(int)> inspecting;
     std::function<bool(const std::function<bool()>&)> reconciling;
+    std::function<void(ControllerHooks&)> customize_hooks;
     std::unique_ptr<Controller> controller;
     std::string directory, root;
 
@@ -79,18 +93,21 @@ struct Lifecycle {
             ops.restore = [&](const Json&, const Json& source, const Json&, const std::string&, std::string&) { ++restores; restored_at = clock.load(); content = source["fingerprint"].as_string() == b ? 1 : 2; return true; };
             ops.recover_verification_failure = [](const Json&, const std::string&, std::string&) { return false; }; return ops;
         };
-        hooks.reconcile = [&](const Json& config, const Json& active, const std::function<bool()>& authority, std::string& error) {
+        hooks.reconcile = [&](const Json& config, const Json& active, const std::function<bool()>& authority, const Depot::Observation& observed, std::string& error) {
             ++reconciled;
             if (reconciling && !reconciling(authority)) { error = "recovery waits for a fresh idle window"; return false; }
-            Depot depot(*backend, config["depot_root"].as_string());
+            Depot depot(*backend, config["depot_root"].as_string(), observed);
             return depot.initialize(error) && depot.adopt_reconciled(active["owner_token"].as_string(), c1, error) && depot.release(error);
         };
         return hooks;
     }
-    void start(bool publish = false, bool follow = false) {
-        std::string error; controller = std::make_unique<Controller>(directory, c1, hooks()); check(controller->start(error), "lifecycle controller starts");
+    void start(bool publish = false, bool follow = false, const Json& extra = Json::object()) {
+        auto configured_hooks = hooks(); if (customize_hooks) customize_hooks(configured_hooks);
+        std::string error; controller = std::make_unique<Controller>(directory, c1, configured_hooks); check(controller->start(error), "lifecycle controller starts");
         Json config = Json::object(); config.set("enabled", true); config.set("remote_id", "smb-old"); config.set("depot_root", root);
-        config.set("publish_enabled", publish); config.set("follow_all", follow); post("prefs", config);
+        config.set("publish_enabled", publish); config.set("follow_all", follow);
+        for (const auto& [name, value] : extra.members()) config.set(name, value);
+        post("prefs", config);
         eventually([&] { return configured > 0 && status()["game"]["state"].as_string() == "idle" && status()["runtime"]["settle_until"].as_int() > 0; });
     }
     void settle() { clock = status()["runtime"]["settle_until"].as_int() + 1; refresh(); }
@@ -256,10 +273,248 @@ void private_archive_move_preserves_depot_floor() {
     test.settle(); eventually([&] { return test.status()["error"].as_string().find("generations disappeared") != std::string::npos; });
     check(test.status()["last_generation"].as_int() == 4, "shared-depot floor remains durable independently of private archive roots"); test.controller->stop();
 }
+
+void stale_profile_confirmation_after_rollback() {
+    Lifecycle test("profile-floor", a, 4);
+    auto inventories = test.seeded["inventories"];
+    for (const auto& console : {c1, c2}) {
+        auto own = inventories[console], accounts = own["accounts"], added = accounts[0];
+        added.set("user_id", "00000002"); accounts.push(added); own.set("accounts", accounts); inventories.set(console, own);
+    }
+    test.seeded.set("inventories", inventories); test.seed(test.root, 1);
+    test.start(); test.settle(); eventually([&] { return test.plan()["generation"].as_int() == 5; });
+    std::string error;
+    const auto dialog = test.controller->request("GET", "profiles", Json(), error);
+    auto mappings = dialog["profiles"], added = mappings[0], members = Json::array();
+    added.set("id", dialog["new_profile_id"]);
+    for (auto member : added["members"].items()) { member.set("user_id", "00000002"); members.push(member); }
+    added.set("members", members); mappings.push(added);
+    remote(test.seeded, b); test.seed(test.root, 1); test.refresh();
+    eventually([&] { return test.status()["last_generation"].as_int() == 6; });
+    check(test.backend->remove(test.root + "/generations/generation-0000000006.json"), "roll back while an ordinary profile dialog remains open");
+    test.refresh(); eventually([&] { return test.status()["error"].as_string().find("generations disappeared") != std::string::npos; });
+    auto body = Json::object(); body.set("generation", dialog["generation"]); body.set("profiles", mappings); test.post("profiles", body);
+    eventually([&] { return test.status()["pending_command"].is_null(); });
+    check(test.status()["last_command_result"].as_string() == "failed" && test.status()["last_command_error"].as_string().find("generations disappeared") != std::string::npos,
+          "a stale profile dialog cannot publish over a known missing generation");
+    Depot actual(*test.backend, test.root); check(actual.initialize(error) && actual.snapshot()["generation"].as_int() == 5 && actual.snapshot()["profiles"].size() == 1,
+          "failed mapping leaves the rolled-back depot and missing history untouched");
+    test.controller->stop();
+}
+
+void reconciliation_preserves_generation_floor() {
+    Lifecycle test("reconcile-floor", a, 4); std::string error;
+    Depot depot(*test.backend, test.root); check(depot.initialize(error) && depot.acquire(token1, c1, 4, error), "seed interrupted metadata ownership");
+    check(test.backend->remove(test.root + "/generations/generation-0000000004.json"), "roll back an interrupted metadata transaction");
+    auto state = Json::object(), config = Json::object(), active = Json::object();
+    config.set("enabled", true); config.set("remote_id", "smb-old"); config.set("depot_root", test.root); config.set("private_root", "/private/smb-old");
+    active.set("state", "metadata"); active.set("owner_token", token1); active.set("console_id", c1);
+    state.set("version", 1); state.set("config", config); state.set("last_generation", 4); state.set("active_transaction", active);
+    check(pbc::saves::restore_write_journal(test.directory + "/native-sync/state.json", state, error), "persist known floor and interrupted owner");
+    test.controller = std::make_unique<Controller>(test.directory, c1, test.hooks()); check(test.controller->start(error), "restart interrupted controller with floor");
+    eventually([&] { return test.status()["runtime"]["settle_until"].as_int() > 0; }); test.settle();
+    eventually([&] { return test.status()["error"].as_string().find("generations disappeared") != std::string::npos; });
+    check(test.reconciled == 0 && !test.status()["active_transaction"].is_null(), "rollback blocks reconciliation callbacks and retains durable ownership");
+    test.controller->stop();
+}
+
+void failed_inspection_preserves_generation_floor(bool foreign_commit) {
+    Lifecycle test(foreign_commit ? "observed-floor" : "inventory-floor", a, 3); test.content = 1;
+    std::atomic<bool> fail_inspection{false};
+    test.customize_hooks = [&](ControllerHooks& hooks) {
+        const auto original = hooks.inspect;
+        hooks.inspect = [&, original](const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error) {
+            if (fail_inspection) { error = "save inspection unavailable"; return false; }
+            return original(config, result, stop, error);
+        };
+    };
+    test.start(); test.settle(); eventually([&] { return test.plan()["generation"].as_int() == 3; });
+    const auto stale = test.selection("");
+    if (foreign_commit) { remote(test.seeded, c); test.seed(test.root, 1); }
+    else {
+        auto inventories = test.seeded["inventories"], inventory = inventories[c1]; inventory.set("name", "updated local inventory");
+        inventories.set(c1, inventory); test.seeded.set("inventories", inventories);
+    }
+    fail_inspection = true; test.refresh();
+    eventually([&] { return test.status()["last_generation"].as_int() == 4 && test.status()["error"].as_string() == "save inspection unavailable"; });
+    Json durable; std::string error;
+    check(pbc::saves::restore_read_journal(test.directory + "/native-sync/state.json", durable, error) && durable["last_generation"].as_int() == 4,
+          "observed and locally committed generations become durable before inspection completes");
+    check(test.backend->remove(test.root + "/generations/generation-0000000004.json"), "roll back the generation whose inspection failed");
+    fail_inspection = false; test.post("start", stale);
+    eventually([&] { return test.status()["pending_command"].is_null(); });
+    check(test.status()["last_command_error"].as_string().find("generations disappeared") != std::string::npos,
+          "an accepted cached transfer cannot write below the floor after an incomplete refresh");
+    Depot actual(*test.backend, test.root); check(actual.initialize(error) && actual.snapshot()["generation"].as_int() == 3 && actual.snapshot()["saves"][key]["fingerprint"].as_string() == a,
+          "stale transfer leaves missing metadata and the previous NAS save untouched");
+    test.controller->stop();
+}
+
+void acquisition_observation_preserves_generation_floor(const std::string& operation) {
+    Lifecycle test("acquire-floor-" + operation, a, 3); test.content = 1;
+    if (operation == "profiles") {
+        auto inventories = test.seeded["inventories"];
+        for (const auto& console : {c1, c2}) {
+            auto inventory = inventories[console], accounts = inventory["accounts"], added = accounts[0];
+            added.set("user_id", "00000002"); accounts.push(added); inventory.set("accounts", accounts); inventories.set(console, inventory);
+        }
+        test.seeded.set("inventories", inventories); test.seed(test.root, 1);
+    }
+    const auto storage = std::make_shared<AcquisitionRaceStore>();
+    storage->files = test.backend->files; test.backend = storage;
+    const auto initial_generation = operation == "profiles" ? 4 : 3;
+    test.start(); test.settle(); eventually([&] { return test.plan()["generation"].as_int() == initial_generation; });
+    auto body = test.selection("");
+    if (operation == "profiles") {
+        std::string error; const auto dialog = test.controller->request("GET", "profiles", Json(), error);
+        check(error.empty(), "read ordinary profile confirmation before acquisition race");
+        auto mappings = dialog["profiles"], added = mappings[0], members = Json::array();
+        added.set("id", dialog["new_profile_id"]);
+        for (auto member : added["members"].items()) { member.set("user_id", "00000002"); members.push(member); }
+        added.set("members", members); mappings.push(added);
+        body = Json::object(); body.set("generation", dialog["generation"]); body.set("profiles", mappings);
+    }
+    storage->before_acquire = [&] {
+        std::string error; Depot peer(*storage, test.root); auto changed = test.seeded; remote(changed, c);
+        check(peer.initialize(error) && peer.acquire(token2, c2, initial_generation, error) && peer.commit(changed, error) && peer.release(error),
+              "peer publishes between initial metadata read and local ownership acquisition");
+    };
+    if (operation == "inventory") {
+        auto inventories = test.seeded["inventories"], inventory = inventories[c1]; inventory.set("name", "changed local inventory");
+        inventories.set(c1, inventory); test.seeded.set("inventories", inventories); test.refresh();
+    } else test.post(operation, body);
+    eventually([&] { return test.status()["error"].as_string() == "reviewed plan is stale" && test.status()["pending_command"].is_null(); });
+    Json durable; std::string error;
+    check(test.status()["last_generation"].as_int() == initial_generation + 1 &&
+          pbc::saves::restore_read_journal(test.directory + "/native-sync/state.json", durable, error) && durable["last_generation"].as_int() == initial_generation + 1,
+          "a newer generation first read inside failed acquisition is retained durably");
+    char removed[64]; std::snprintf(removed, sizeof removed, "/generations/generation-%010d.json", initial_generation + 1);
+    check(storage->remove(test.root + removed), "roll back the generation observed during acquisition");
+    test.clock += 31; test.refresh(); eventually([&] { return test.status()["error"].as_string().find("generations disappeared") != std::string::npos; });
+    check(!test.status()["active_transaction"].is_null(), "missing acquisition history retains durable ownership for reviewed recovery");
+    Depot actual(*storage, test.root);
+    check(actual.initialize(error) && actual.snapshot()["generation"].as_int() == initial_generation && actual.snapshot()["saves"][key]["fingerprint"].as_string() == a,
+          "failed acquisition and rollback never recreate a missing generation or replace its save pointer");
+    test.controller->stop();
+}
+
+void incomplete_chain_preserves_verified_history() {
+    Lifecycle test("partial-chain", a, 3); test.content = 1;
+    test.start(); test.settle(); eventually([&] { return test.plan()["generation"].as_int() == 3; });
+    const auto stale = test.selection(""); remote(test.seeded, c); test.seed(test.root, 1);
+    std::string error;
+    check(test.backend->publish_immutable(test.root + "/generations/generation-0000000005.json", "{", token1, error), "simulate unreadable trailing metadata");
+    test.refresh(); eventually([&] { return test.status()["error"].as_string().find("metadata unreadable") != std::string::npos; });
+    Json durable;
+    check(pbc::saves::restore_read_journal(test.directory + "/native-sync/state.json", durable, error) && durable["last_generation"].as_int() == 4,
+          "a valid newer chain prefix becomes durable even when its next generation is unreadable");
+    for (const auto* name : {"generation-0000000004.json", "generation-0000000005.json"})
+        check(test.backend->remove(test.root + "/generations/" + name), "simulate loss of a verified prefix and its unreadable tail");
+    test.post("start", stale); eventually([&] { return test.status()["pending_command"].is_null(); });
+    check(test.status()["last_command_error"].as_string().find("generations disappeared") != std::string::npos,
+          "discarding unreadable metadata cannot mask loss of its previously verified history");
+    Depot actual(*test.backend, test.root);
+    check(actual.initialize(error) && actual.snapshot()["generation"].as_int() == 3 && actual.snapshot()["saves"][key]["fingerprint"].as_string() == a,
+          "a failed chain read never authorizes replacement of missing history");
+    test.controller->stop();
+}
+
+void selected_choices_across_commits(bool incoming, bool foreign_commit) {
+    Lifecycle test(std::string("batch-") + (incoming ? "pull" : "publish") + (foreign_commit ? "-foreign" : ""));
+    const auto second_key = save_key(person, "PS5", "PPSA00002");
+    auto values = test.seeded["saves"], second = values[key], reference = second["archive"];
+    second.set("title_id", "PPSA00002"); reference.set("title_id", "PPSA00002"); second.set("archive", reference); values.set(second_key, second); test.seeded.set("saves", values);
+    common(test.seeded, c); auto baselines = test.seeded["baselines"], own = baselines[c1]; own.set(second_key, own[key]); baselines.set(c1, own); test.seeded.set("baselines", baselines); test.seed(test.root, 1);
+    std::map<std::string, std::string> content{{"PPSA00001", b}, {"PPSA00002", b}};
+    const auto inspected = [&] {
+        auto result = local(""); auto saves = Json::array();
+        for (const auto& [title, fingerprint] : content) { auto value = save(fingerprint); value.set("title_id", title); saves.push(value); }
+        result.set("saves", saves); return result;
+    };
+    std::atomic<int> publications{0}, installs{0}, cleanups{0};
+    test.customize_hooks = [&](ControllerHooks& hooks) {
+        hooks.inspect = [&](const Json&, Json& result, const std::atomic<bool>&, std::string&) { result = inspected(); return true; };
+        const auto original = hooks.operations;
+        hooks.operations = [&, original](const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop) {
+            auto ops = original(config, window, stop);
+            ops.inspect = [&](Json& result, std::string&) { result = inspected(); return true; };
+            ops.archive = [](const Json& row, const std::string&, const std::string&, Json& result, std::string&) {
+                result = archive(row["local"]["fingerprint"].as_string()); result.set("title_id", row["title_id"]); result.set("recovery_complete", true); return true;
+            };
+            ops.publish_archive = [&](const Json& source, const std::string&, Json& result, std::string&) { ++publications; result = source; return true; };
+            ops.restore = [&](const Json& row, const Json& source, const Json&, const std::string&, std::string&) { ++installs; content[row["title_id"].as_string()] = source["fingerprint"].as_string(); return true; };
+            return ops;
+        };
+        hooks.cleanup = [&](const Json&, const Json&, std::string& error) {
+            if (++cleanups == 1 && foreign_commit) {
+                Depot other(*test.backend, test.root);
+                return other.initialize(error) && other.acquire(token2, c2, other.snapshot()["generation"].as_int(), error) && other.commit(other.snapshot(), error) && other.release(error);
+            }
+            return true;
+        };
+    };
+    auto extra = Json::object(), decisions = Json::object();
+    for (const auto& selected : {key, second_key}) {
+        auto choice = Json::object(); choice.set("generation", 2); choice.set("local_fingerprint", b); choice.set("depot_fingerprint", a); choice.set("source", incoming ? "depot" : "local"); decisions.set(selected, choice);
+    }
+    extra.set("decisions", decisions); test.start(false, false, extra); test.settle(); eventually([&] { return test.plan()["rows"].size() == 2; });
+    const auto window = incoming ? test.window() : "";
+    if (incoming) eventually([&] { return test.plan()["rows"][0]["action"].as_string() == "pull"; });
+    const auto reviewed = test.plan(); auto body = Json::object(), keys = Json::array(); keys.push(key); keys.push(second_key);
+    body.set("keys", keys); body.set("generation", reviewed["generation"]); body.set("revision", reviewed["revision"]); body.set("window_id", window); test.post("start", body);
+    eventually([&] { return test.status()["pending_command"].is_null(); });
+    check((incoming ? installs.load() : publications.load()) == (foreign_commit ? 1 : 2), "only own consecutive commits preserve the remaining reviewed choices");
+    check(test.status()["last_command_result"].as_string() == (foreign_commit ? "failed" : "completed"), "foreign commits invalidate the batch, while unchanged selected rows complete");
+    if (foreign_commit) check(test.status()["last_command_error"].as_string().find("selected save changed") != std::string::npos, "foreign generation requires a new reviewed plan");
+    test.controller->stop();
+}
+
+void archive_retry_backoff() {
+    Lifecycle test("archive-retries"); std::atomic<int> attempts{0}; std::atomic<bool> available{false};
+    test.customize_hooks = [&](ControllerHooks& hooks) {
+        const auto original = hooks.operations;
+        hooks.operations = [&, original](const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop) {
+            auto ops = original(config, window, stop); const auto archive_operation = ops.archive;
+            ops.archive = [&, archive_operation](const Json& row, const std::string& role, const std::string& token, Json& result, std::string& error) {
+                ++attempts;
+                if (!available) { error = "SMB archive write failed"; return false; }
+                return archive_operation(row, role, token, result, error);
+            }; return ops;
+        };
+    };
+    test.start(false, true); test.settle();
+    const int delays[] = {30, 60, 120};
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        eventually([&] { return attempts >= attempt && test.status()["runtime"]["retry_at"].as_int() > test.clock.load(); });
+        const auto runtime = test.status()["runtime"];
+        check(runtime["network_failures"].as_int() == attempt && runtime["retry_at"].as_int() - test.clock.load() == delays[attempt - 1], "archive failures retain exponential backoff despite successful inspections");
+        if (attempt == 3) available = true;
+        test.clock = runtime["retry_at"].as_int();
+    }
+    eventually([&] { return attempts >= 4 && test.status()["runtime"]["network_failures"].as_int() == 0 && test.status()["archives"][key]["verified"].as_bool(); });
+    check(test.status()["runtime"]["retry_at"].as_int() == 0, "completed archive work resets backoff"); test.controller->stop();
+}
+
+void stale_preferences_do_not_replace_newer_choices() {
+    Lifecycle test("preferences-revision"); test.start();
+    const auto stale = test.prefs(); auto first = Json::object(), choices = Json::object(), choice = Json::object();
+    choice.set("source", "local"); choices.set(key, choice); first.set("decisions", choices); first.set("prefs_revision", stale["prefs_revision"]); test.post("prefs", first);
+    eventually([&] { return test.status()["pending_command"].is_null(); });
+    auto second = Json::object(); second.set("decisions", Json::object()); second.set("prefs_revision", stale["prefs_revision"]);
+    std::string error; test.controller->request("POST", "prefs", second, error);
+    check(error.find("preferences changed") != std::string::npos && test.prefs()["decisions"][key]["source"].as_string() == "local", "a stale cached map cannot erase later accepted source decisions");
+    test.controller->stop();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     check(argc == 2, "lifecycle fixture root required"); pbc::fs::set_host_root(argv[1]); check(pbc::fs::mkdirs(pbc::fs::host("/")), "lifecycle fixture directory");
     blocked_inspection_session(); accepted_command_reconciliation(); interrupted_reconciliation(); destination_isolation(); stalled_game_observation(); reconciliation_clock_rollback(); queued_command_restart(); destination_entry_reconfiguration(); private_archive_move_preserves_depot_floor();
+    stale_profile_confirmation_after_rollback(); reconciliation_preserves_generation_floor();
+    failed_inspection_preserves_generation_floor(false); failed_inspection_preserves_generation_floor(true);
+    for (const auto& operation : {"start", "profiles", "inventory"}) acquisition_observation_preserves_generation_floor(operation);
+    incomplete_chain_preserves_verified_history();
+    for (const bool incoming : {false, true}) for (const bool foreign : {false, true}) selected_choices_across_commits(incoming, foreign);
+    archive_retry_backoff(); stale_preferences_do_not_replace_newer_choices();
     std::cout << "native controller lifecycle regression tests passed\n";
 }

@@ -14,6 +14,7 @@ async function nativeSyncOpen() {
   let ownedWindow = "";
   const request = (operation) => api("/sync/native/" + operation);
   const send = (operation, body) => post("/sync/native/" + operation, body);
+  const savePrefs = (body, reviewed = prefs) => send("prefs", { ...body, ...(reviewed.prefs_revision ? { prefs_revision: reviewed.prefs_revision } : {}) });
   const userName = (consoleId, userId) => {
     const inventory = (profiles.inventories || {})[consoleId] || {};
     const user = (inventory.accounts || []).find((account) => account.user_id === userId);
@@ -56,7 +57,8 @@ async function nativeSyncOpen() {
       if (ownedWindow && next.window_open && ownedWindow === next.window_id && !document.hidden) {
         try { await send("window", { action: "heartbeat", window_id: ownedWindow }); } catch (_) { ownedWindow = ""; }
       }
-      if (full || next.plan_revision !== status.plan_revision) [prefs, profiles, plan] = await Promise.all([request("prefs"), request("profiles"), request("plan")]);
+      const completed = (next.last_command || {}).id !== (status.last_command || {}).id || next.last_command_result !== status.last_command_result;
+      if (full || completed || next.prefs_revision !== status.prefs_revision || next.plan_revision !== status.plan_revision) [prefs, profiles, plan] = await Promise.all([request("prefs"), request("profiles"), request("plan")]);
       const changed = JSON.stringify(next) !== JSON.stringify(status);
       status = next;
       if (full || changed) render();
@@ -79,16 +81,17 @@ async function nativeSyncOpen() {
       if (button.hasAttribute("data-native-enter")) {
         if (await ask(T("Sync before playing"), `<p>${esc(T("Wait for completion before launching a game. This window cannot block home-screen launches."))}</p><p>${esc(T("The other PS5 may have unpublished changes even after checking the NAS."))}</p><p>${esc(T("If the NAS is unavailable, local play is allowed with changes kept pending."))}</p>`, T("Acknowledge and check NAS"))) ownedWindow = (await send("window", { action: "enter", acknowledge_offline_uncertainty: true })).window_id;
       } else if (button.hasAttribute("data-native-end")) { await send("window", { action: "close", window_id: ownedWindow }); ownedWindow = ""; }
-      else if (button.hasAttribute("data-native-toggle")) { await send("prefs", { enabled: !status.enabled }); if (status.enabled) ownedWindow = ""; }
+      else if (button.hasAttribute("data-native-toggle")) { await savePrefs({ enabled: !status.enabled }); if (status.enabled) ownedWindow = ""; }
       else if (button.hasAttribute("data-native-refresh")) await request("plan?refresh=1");
       else if (button.hasAttribute("data-native-setup")) {
+        const reviewedPrefs = prefs;
         const destinations = (state.places || []).filter((place) => place.protocol === "smb");
         if (!destinations.length) throw new Error(T("Add an authenticated SMB backup destination first."));
         const html = `<p>${esc(T("Use the existing private archive folder. The shared native-save-sync folder stays separate. All completed versions are retained; incoming saves still require validation."))}</p><label>${esc(T("SMB destination"))}<select id="native-remote"><option value="">${esc(T("Choose a destination"))}</option>${destinations.map((place) => `<option value="${esc(place.id)}">${esc(place.label || place.id)}</option>`).join("")}</select></label><label><input id="native-publish" type="checkbox" ${prefs.publish_enabled !== false ? "checked" : ""}> ${esc(T("Automatic publishing"))}</label><label><input id="native-follow-all" type="checkbox" ${prefs.follow_all !== false ? "checked" : ""}> ${esc(T("Follow all mapped saves"))}</label>`;
         if (await ask(T("Setup native save sync"), html, T("Enable backups and publishing"))) {
           const remote = document.querySelector("#native-remote").value;
           if (!remote) throw new Error(T("Choose a destination"));
-          await send("prefs", { enabled: true, remote_id: remote, publish_enabled: document.querySelector("#native-publish").checked, follow_all: document.querySelector("#native-follow-all").checked });
+          await savePrefs({ enabled: true, remote_id: remote, publish_enabled: document.querySelector("#native-publish").checked, follow_all: document.querySelector("#native-follow-all").checked }, reviewedPrefs);
         }
       } else if (button.hasAttribute("data-native-map")) {
         const current = await request("profiles"), inventories = Object.entries(current.inventories || {});
@@ -104,30 +107,30 @@ async function nativeSyncOpen() {
           await send("profiles", { generation: current.generation, profiles: [...(current.profiles || []), { id: current.new_profile_id, confirmed: true, members }] });
         }
       } else if (button.hasAttribute("data-native-repair")) {
-        const row = plan.rows[Number(button.dataset.nativeRepair)], generation = plan.generation;
+        const reviewedPrefs = prefs, row = plan.rows[Number(button.dataset.nativeRepair)], generation = plan.generation;
         const note = `<p>${esc(row.title_id)} &middot; ${esc(destination(row))}</p><p>${esc(T("Local ownership or database registration is not verified. Repair uses the NAS copy after safety backups and compatibility checks. Both versions are retained."))}</p><p><code style="overflow-wrap:anywhere">${esc(row.depot && row.depot.fingerprint || "")}</code></p>`;
         if (await ask(T("Review save repair"), note, T("Use NAS copy to repair"))) {
-          const decisions = { ...(prefs.decisions || {}), [row.key]: { generation, source: "depot", repair: true, local_fingerprint: row.local && row.local.fingerprint || "", depot_fingerprint: row.depot && row.depot.fingerprint || "" } };
-          await send("prefs", { decisions });
+          const decisions = { ...(reviewedPrefs.decisions || {}), [row.key]: { generation, source: "depot", repair: true, local_fingerprint: row.local && row.local.fingerprint || "", depot_fingerprint: row.depot && row.depot.fingerprint || "" } };
+          await savePrefs({ decisions }, reviewedPrefs);
         }
       } else if (button.hasAttribute("data-native-resolve")) {
-        const row = plan.rows[Number(button.dataset.nativeResolve)], generation = plan.generation;
+        const reviewedPrefs = prefs, row = plan.rows[Number(button.dataset.nativeResolve)], generation = plan.generation;
         const note = `<p>${esc(row.title_id)} &middot; ${esc(destination(row))}</p><p>${esc(T("Both versions are retained. Choose a source for this title only."))}</p><label>${esc(T("Source"))}<select id="native-source"><option value="">${esc(T("Choose a source"))}</option><option value="local">${esc(T("This PS5"))}</option><option value="depot">${esc(T("NAS depot"))}</option></select></label><p><code style="overflow-wrap:anywhere">${esc(row.local && row.local.fingerprint || "")}</code><br><code style="overflow-wrap:anywhere">${esc(row.depot && row.depot.fingerprint || "")}</code></p><label><input id="native-replace" type="checkbox"> ${esc(T("Allow reviewed replacement of the complete receiving save set, retaining both backups"))}</label>`;
         if (await ask(T("Review save source"), note, T("Save this choice"))) {
           const selected = document.querySelector("#native-source").value;
           if (!selected) throw new Error(T("Choose a source"));
-          const decisions = { ...(prefs.decisions || {}), [row.key]: { generation, source: selected, local_fingerprint: row.local && row.local.fingerprint || "", depot_fingerprint: row.depot && row.depot.fingerprint || "", reviewed_replacement: document.querySelector("#native-replace").checked } };
-          await send("prefs", { decisions });
+          const decisions = { ...(reviewedPrefs.decisions || {}), [row.key]: { generation, source: selected, local_fingerprint: row.local && row.local.fingerprint || "", depot_fingerprint: row.depot && row.depot.fingerprint || "", reviewed_replacement: document.querySelector("#native-replace").checked } };
+          await savePrefs({ decisions }, reviewedPrefs);
         }
       } else if (button.hasAttribute("data-native-follow")) {
         const row = plan.rows[Number(button.dataset.nativeFollow)], saves = { ...(prefs.followed_saves || {}) };
         if (prefs.follow_all) for (const candidate of plan.rows) if (candidate.key) saves[candidate.key] = true;
-        saves[row.key] = !followed(row); await send("prefs", { follow_all: false, followed_saves: saves });
+        saves[row.key] = !followed(row); await savePrefs({ follow_all: false, followed_saves: saves });
       } else if (button.hasAttribute("data-native-replacement")) {
-        const row = plan.rows[Number(button.dataset.nativeReplacement)], permissions = { ...(prefs.replacement_permissions || {}) };
+        const reviewedPrefs = prefs, row = plan.rows[Number(button.dataset.nativeReplacement)], permissions = { ...(reviewedPrefs.replacement_permissions || {}) };
         const allow = !permissions[row.key];
         if (!allow || await ask(T("Allow validated automatic slot replacement"), `<p>${esc(row.title_id)} / ${esc(destination(row))}</p><p>${esc(T("Both pre-transfer backups are retained indefinitely"))}</p>`, T("Allow for this profile and title"))) {
-          permissions[row.key] = allow; await send("prefs", { replacement_permissions: permissions });
+          permissions[row.key] = allow; await savePrefs({ replacement_permissions: permissions }, reviewedPrefs);
         }
       } else if (button.hasAttribute("data-native-start")) {
         const selected = [...view.querySelectorAll("[data-native-row]:checked")].map((input) => plan.rows[Number(input.dataset.nativeRow)]);
@@ -137,7 +140,7 @@ async function nativeSyncOpen() {
         if (await ask(T("Apply reviewed saves"), `<ul>${summary}</ul><p>${esc(T("Verified receiving safety copies are created before any live write. Keep this window open and wait before launching a game."))}</p>`, T("Apply selected saves"))) await send("start", reviewed);
       }
       await refresh(true);
-    } catch (error) { toast(error.message); }
+    } catch (error) { toast(error.message); await refresh(true); }
   };
   const timer = setInterval(() => { if (box.isConnected) refresh(); else clearInterval(timer); }, 1500);
   await refresh(true);

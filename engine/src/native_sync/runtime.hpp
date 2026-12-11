@@ -12,7 +12,8 @@ public:
     void observe(const std::string& game_state, const std::string& title, std::int64_t now);
     bool due(std::int64_t now, bool scanned) const;
     bool settled(std::int64_t now) const;
-    void checked(std::int64_t now, bool uploads_pending);
+    void inspected(std::int64_t now, bool uploads_pending);
+    void checked(std::int64_t now, bool uploads_pending, bool reset_backoff = true);
     void network_failed(std::int64_t now);
     void request_check() { state_.set("startup_check", true); }
     Json save() const { return state_; }

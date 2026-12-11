@@ -760,7 +760,8 @@ private:
     void native_sync_init();
     bool native_sync_inspect(const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error);
     native_sync::TransferOps native_sync_operations(const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop);
-    bool native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window, std::string& error);
+    bool native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window,
+                               const native_sync::Depot::Observation& observed, std::string& error);
     std::unique_ptr<native_sync::Controller> native_sync_;
     std::int64_t full_last_note(const tasks::Task& t);  // dernière sauvegarde complète réussie : date, endroit, coffre joint ; rend sa date (0 : plus ancienne)
     void full_last_verified(std::int64_t at, bool verified);  // le bilan lu (full_report) : « vérifiée » ou non, pour cette sauvegarde-là

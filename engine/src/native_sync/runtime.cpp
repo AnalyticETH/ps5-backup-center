@@ -32,9 +32,12 @@ bool Runtime::due(std::int64_t now, bool scanned) const {
     if (!scanned || !settled(now) || now < state_["retry_at"].as_int()) return false;
     return state_["startup_check"].as_bool() || state_["check_after_close"].as_bool() || now >= state_["last_check"].as_int() + 300;
 }
-void Runtime::checked(std::int64_t now, bool uploads_pending) {
-    state_.set("last_check", now); state_.set("pending_uploads", uploads_pending); state_.set("startup_check", false);
-    state_.set("check_after_close", false); state_.set("retry_at", 0); state_.set("network_failures", 0);
+void Runtime::inspected(std::int64_t now, bool uploads_pending) {
+    state_.set("last_check", now); state_.set("pending_uploads", uploads_pending);
+}
+void Runtime::checked(std::int64_t now, bool uploads_pending, bool reset_backoff) {
+    inspected(now, uploads_pending); state_.set("startup_check", false); state_.set("check_after_close", false);
+    if (reset_backoff) { state_.set("retry_at", 0); state_.set("network_failures", 0); }
 }
 void Runtime::network_failed(std::int64_t now) {
     const auto attempts = std::clamp<std::int64_t>(state_["network_failures"].as_int() + 1, 1, 5);

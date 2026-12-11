@@ -22,7 +22,7 @@ struct ControllerHooks {
     std::function<std::unique_ptr<store::Store>(const Json&, std::string&)> storage;
     std::function<bool(const Json&, Json&, const std::atomic<bool>&, std::string&)> inspect;
     std::function<TransferOps(const Json&, const std::function<bool()>&, const std::atomic<bool>&)> operations;
-    std::function<bool(const Json&, const Json&, const std::function<bool()>&, std::string&)> reconcile;
+    std::function<bool(const Json&, const Json&, const std::function<bool()>&, const Depot::Observation&, std::string&)> reconcile;
     std::function<bool(const Json&, const Json&, std::string&)> cleanup;
     std::function<void(const std::string&, const std::string&)> notify;
 };
@@ -39,6 +39,9 @@ public:
     bool protects_archive(const std::string& remote) const;
 private:
     bool persist(std::string& error);
+    bool accept_depot(const Json& config, const Json& snapshot, std::string& error);
+    bool finish_check(std::uint64_t epoch, std::string& error);
+    bool reconcile(const Json& config, const Json& active, std::uint64_t epoch, std::string& error);
     bool refresh(const Json& config, std::uint64_t epoch, std::string& error);
     bool archive_pending(const Json& config, const Json& plan, std::uint64_t epoch, std::string& error);
     bool run_rows(const Json& config, const Json& plan, const Json& keys, const Json& decisions, const std::string& window, std::uint64_t epoch, std::string& error);

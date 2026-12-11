@@ -8,6 +8,10 @@ using pbc::Json;
 using namespace ui_util;
 namespace {
 bool eligible(const Json& row) { const auto action = row["action"].as_string(); return action == "pull" || action == "publish" || action == "confirm_baseline"; }
+Json reviewed_preferences(Json body, const Json& prefs) {
+    if (!prefs["prefs_revision"].as_string().empty()) body.set("prefs_revision", prefs["prefs_revision"]);
+    return body;
+}
 std::string endpoint_name(const Json& inventories, const Json& member) {
     const auto inventory = inventories[member["console_id"].as_string()];
     const auto user = member["user_id"].as_string(); std::string name;
@@ -24,8 +28,12 @@ void Ui::native_sync_get(const std::string& operation, std::function<void(const 
     });
 }
 void Ui::native_sync_post(const std::string& operation, const Json& body, const std::function<void()>& done) {
+    if (operation == "prefs" && body["prefs_revision"].as_string().empty()) {
+        toast(tr("Sync settings are still loading. Try again after they finish."));
+        native_sync_at_ = 0; native_sync_load(); return;
+    }
     model_.command("POST", "/api/v2/sync/native/" + operation, body.dump(), [this, done](const std::string& error, const std::string&) {
-        if (!error.empty()) { post_toast(error); return; }
+        if (!error.empty()) { post_toast(error); post_ui([this] { native_sync_prefs_ = Json(); native_sync_at_ = 0; }); return; }
         post_ui([this, done] { native_sync_at_ = 0; if (done) done(); });
     });
 }
@@ -40,9 +48,16 @@ void Ui::native_sync_load(bool refresh) {
         }
         post_ui([this, result] {
             const bool changed = result["plan_revision"].as_string() != native_sync_status_["plan_revision"].as_string() || native_sync_plan_.is_null();
+            const bool preferences_changed = result["prefs_revision"].as_string() != native_sync_status_["prefs_revision"].as_string() ||
+                result["last_command"]["id"].as_string() != native_sync_status_["last_command"]["id"].as_string() ||
+                result["last_command_result"].as_string() != native_sync_status_["last_command_result"].as_string();
             native_sync_status_ = result; native_sync_loading_ = false;
             if (changed) native_sync_get("plan", [this](const Json& plan) { native_sync_plan_ = plan; });
-            if (native_sync_prefs_.is_null()) native_sync_get("prefs", [this](const Json& prefs) { native_sync_prefs_ = prefs; });
+            if (preferences_changed) native_sync_prefs_ = Json();
+            if (native_sync_prefs_.is_null()) native_sync_get("prefs", [this](const Json& prefs) {
+                if (native_sync_status_["prefs_revision"].as_string().empty() || prefs["prefs_revision"].as_string() == native_sync_status_["prefs_revision"].as_string()) native_sync_prefs_ = prefs;
+                else native_sync_at_ = 0;
+            });
         });
     });
 }
@@ -52,6 +67,7 @@ void Ui::native_sync_close() {
     native_sync_post("window", body);
 }
 void Ui::native_sync_menu() {
+    const auto reviewed_prefs = native_sync_prefs_;
     std::vector<std::pair<std::string, std::function<void()>>> choices{
         {tr("Sync before playing"), [this] {
             open_actions(tr("Sync before playing"), {{tr("Acknowledge and check NAS"), [this] {
@@ -70,32 +86,32 @@ void Ui::native_sync_menu() {
     };
     if (!native_sync_prefs_["remote_id"].as_string().empty()) {
         const bool enabled = native_sync_status_["enabled"].as_bool();
-        choices.push_back({tr(enabled ? "Pause backups and publishing" : "Resume backups and publishing"), [this, enabled] {
+        choices.push_back({tr(enabled ? "Pause backups and publishing" : "Resume backups and publishing"), [this, enabled, reviewed_prefs] {
             if (enabled) native_sync_close();
-            Json body = Json::object(); body.set("enabled", !enabled); native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
+            Json body = Json::object(); body.set("enabled", !enabled); native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
         }});
-        choices.push_back({tr(native_sync_prefs_["publish_enabled"].as_bool() ? "Pause automatic publishing" : "Enable automatic publishing"), [this] {
-            Json body = Json::object(); body.set("publish_enabled", !native_sync_prefs_["publish_enabled"].as_bool()); native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); });
+        choices.push_back({tr(reviewed_prefs["publish_enabled"].as_bool() ? "Pause automatic publishing" : "Enable automatic publishing"), [this, reviewed_prefs] {
+            Json body = Json::object(); body.set("publish_enabled", !reviewed_prefs["publish_enabled"].as_bool()); native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); });
         }});
-        choices.push_back({tr("Follow all mapped saves"), [this] {
-            Json body = Json::object(); body.set("follow_all", true); native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); });
+        choices.push_back({tr("Follow all mapped saves"), [this, reviewed_prefs] {
+            Json body = Json::object(); body.set("follow_all", true); native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); });
         }});
         const auto row = native_sync_plan_["rows"][static_cast<std::size_t>(native_sync_selected_)];
         if (!row["key"].as_string().empty()) {
             const bool followed = native_sync_prefs_["follow_all"].as_bool() || native_sync_prefs_["followed_saves"][row["key"].as_string()].as_bool();
-            choices.push_back({tr(followed ? "Stop following this save" : "Follow this save"), [this, row, followed] {
-                Json saves = native_sync_prefs_["followed_saves"], body = Json::object(); if (!saves.is_object()) saves = Json::object();
-                if (native_sync_prefs_["follow_all"].as_bool()) for (const auto& candidate : native_sync_plan_["rows"].items()) if (!candidate["key"].as_string().empty()) saves.set(candidate["key"].as_string(), true);
+            choices.push_back({tr(followed ? "Stop following this save" : "Follow this save"), [this, row, followed, reviewed_prefs] {
+                Json saves = reviewed_prefs["followed_saves"], body = Json::object(); if (!saves.is_object()) saves = Json::object();
+                if (reviewed_prefs["follow_all"].as_bool()) for (const auto& candidate : native_sync_plan_["rows"].items()) if (!candidate["key"].as_string().empty()) saves.set(candidate["key"].as_string(), true);
                 saves.set(row["key"].as_string(), !followed); body.set("follow_all", false); body.set("followed_saves", saves);
-                native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); });
+                native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); });
             }});
             const auto proof = native_sync_prefs_["validated"][row["profile_id"].as_string()][row["platform"].as_string()];
             if (proof["recovery"].as_bool() && proof["gameplay"].as_bool() && proof["full_set_titles"][row["title_id"].as_string()].as_bool()) {
                 const bool allow = !native_sync_prefs_["replacement_permissions"][row["key"].as_string()].as_bool();
-                choices.push_back({tr(allow ? "Allow validated automatic slot replacement" : "Require reviewed slot replacement"), [this, row, allow] {
-                    open_actions(tr("Allow validated automatic slot replacement"), {{tr("Allow for this profile and title"), [this, row, allow] {
-                        Json permissions = native_sync_prefs_["replacement_permissions"], body = Json::object(); if (!permissions.is_object()) permissions = Json::object();
-                        permissions.set(row["key"].as_string(), allow); body.set("replacement_permissions", permissions); native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); });
+                choices.push_back({tr(allow ? "Allow validated automatic slot replacement" : "Require reviewed slot replacement"), [this, row, allow, reviewed_prefs] {
+                    open_actions(tr("Allow validated automatic slot replacement"), {{tr("Allow for this profile and title"), [this, row, allow, reviewed_prefs] {
+                        Json permissions = reviewed_prefs["replacement_permissions"], body = Json::object(); if (!permissions.is_object()) permissions = Json::object();
+                        permissions.set(row["key"].as_string(), allow); body.set("replacement_permissions", permissions); native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); });
                     }}, {tr("Cancel"), [] {}}});
                     popup_note_ = row["title_id"].as_string() + " / " + row["user_id"].as_string() + ". " + tr("Both pre-transfer backups are retained indefinitely");
                 }});
@@ -107,12 +123,17 @@ void Ui::native_sync_menu() {
     popup_note_ = native_sync_status_["message"].as_string() + " " + native_sync_status_["error"].as_string();
 }
 void Ui::native_sync_setup() {
+    const auto reviewed_prefs = native_sync_prefs_;
+    if (reviewed_prefs["prefs_revision"].as_string().empty()) {
+        toast(tr("Sync settings are still loading. Try again after they finish."));
+        native_sync_at_ = 0; native_sync_load(); return;
+    }
     std::vector<std::pair<std::string, std::function<void()>>> choices;
     for (const auto& place : snap_->places) if (place.protocol == "smb") {
-        choices.push_back({place.label, [this, id = place.id] {
-            open_actions(tr("Setup native save sync"), {{tr("Enable backups and publishing"), [this, id] {
+        choices.push_back({place.label, [this, id = place.id, reviewed_prefs] {
+            open_actions(tr("Setup native save sync"), {{tr("Enable backups and publishing"), [this, id, reviewed_prefs] {
                 Json body = Json::object(); body.set("enabled", true); body.set("remote_id", id); body.set("publish_enabled", true); body.set("follow_all", true);
-                native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
+                native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
             }}, {tr("Cancel"), [] {}}});
             popup_note_ = tr("Use the existing private archive folder. The shared native-save-sync folder stays separate. All completed versions are retained; incoming saves still require validation.");
         }});
@@ -162,6 +183,7 @@ void Ui::native_sync_profiles() {
     });
 }
 void Ui::native_sync_row() {
+    const auto reviewed_prefs = native_sync_prefs_;
     const auto& row = native_sync_plan_["rows"][static_cast<std::size_t>(native_sync_selected_)];
     if (eligible(row)) {
         if (row["action"].as_string() == "pull" && native_sync_window_.empty()) { toast(tr("Enter Sync before playing to apply this save.")); return; }
@@ -173,14 +195,19 @@ void Ui::native_sync_row() {
         return;
     }
     const auto blocker = row["blocker"].as_string();
+    if ((blocker == "receiving_repair_review" || blocker == "both_changed" || blocker == "initial_difference_review" || blocker == "extra_slots_review") &&
+        reviewed_prefs["prefs_revision"].as_string().empty()) {
+        toast(tr("Sync settings are still loading. Try again after they finish."));
+        native_sync_at_ = 0; native_sync_load(); return;
+    }
     if (blocker == "receiving_repair_review") {
         const auto generation = native_sync_plan_["generation"];
-        open_actions(tr("Review save repair"), {{tr("Use NAS copy to repair"), [this, row, generation] {
-            Json decision = Json::object(), decisions = native_sync_prefs_["decisions"], body = Json::object(); if (!decisions.is_object()) decisions = Json::object();
+        open_actions(tr("Review save repair"), {{tr("Use NAS copy to repair"), [this, row, generation, reviewed_prefs] {
+            Json decision = Json::object(), decisions = reviewed_prefs["decisions"], body = Json::object(); if (!decisions.is_object()) decisions = Json::object();
             decision.set("source", "depot"); decision.set("repair", true); decision.set("generation", generation);
             decision.set("local_fingerprint", row["local"]["fingerprint"]); decision.set("depot_fingerprint", row["depot"]["fingerprint"]);
             decisions.set(row["key"].as_string(), decision); body.set("decisions", decisions);
-            native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
+            native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
         }}, {tr("Cancel"), [] {}}});
         popup_note_ = tr("Local ownership or database registration is not verified. Repair uses the NAS copy after safety backups and compatibility checks. Both versions are retained.");
         return;
@@ -188,11 +215,11 @@ void Ui::native_sync_row() {
     if (blocker != "both_changed" && blocker != "initial_difference_review" && blocker != "extra_slots_review") { toast(row["message"].as_string()); return; }
     std::vector<std::pair<std::string, std::function<void()>>> choices;
     const auto generation = native_sync_plan_["generation"];
-    for (const auto& source : {std::string("local"), std::string("depot")}) for (const bool replace : {false, true}) choices.push_back({std::string(source == "local" ? tr("This PS5") : tr("NAS depot")) + (replace ? " / " + std::string(tr("Reviewed complete-set replacement")) : " / " + std::string(tr("Preserve receiving slots"))), [this, row, source, replace, generation] {
-        Json decision = Json::object(), decisions = native_sync_prefs_["decisions"], body = Json::object(); if (!decisions.is_object()) decisions = Json::object();
+    for (const auto& source : {std::string("local"), std::string("depot")}) for (const bool replace : {false, true}) choices.push_back({std::string(source == "local" ? tr("This PS5") : tr("NAS depot")) + (replace ? " / " + std::string(tr("Reviewed complete-set replacement")) : " / " + std::string(tr("Preserve receiving slots"))), [this, row, source, replace, generation, reviewed_prefs] {
+        Json decision = Json::object(), decisions = reviewed_prefs["decisions"], body = Json::object(); if (!decisions.is_object()) decisions = Json::object();
         decision.set("source", source); decision.set("generation", generation); decision.set("local_fingerprint", row["local"]["fingerprint"]);
         decision.set("depot_fingerprint", row["depot"]["fingerprint"]); decision.set("reviewed_replacement", replace); decisions.set(row["key"].as_string(), decision); body.set("decisions", decisions);
-        native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
+        native_sync_post("prefs", reviewed_preferences(body, reviewed_prefs), [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
     }});
     open_actions(tr("Review save source"), std::move(choices)); popup_note_ = tr("Both versions are retained. Choose a source for this title only.");
 }

@@ -18,12 +18,14 @@
 #undef private
 
 #include <cstdlib>
+#include <algorithm>
 #include <iostream>
 
 using pbc::Json;
 namespace {
 std::vector<std::function<void()>> actions;
 std::vector<std::pair<std::string, Json>> requests;
+std::vector<std::function<void(const std::string&, const std::string&)>> callbacks;
 std::string message;
 void check(bool ok, const char* why) { if (!ok) { std::cerr << why << '\n'; std::exit(1); } }
 Json parse(const char* text) { Json value; check(Json::parse(text, value), "TV fixture JSON"); return value; }
@@ -33,9 +35,10 @@ const char* tr(const char* text) { return text; }
 void Model::stop() {}
 void Covers::stop() {}
 void Model::command(std::string, std::string path, std::string body,
-                    std::function<void(const std::string&, const std::string&)>) {
+                    std::function<void(const std::string&, const std::string&)> done) {
     Json value; if (!body.empty()) check(Json::parse(body, value), "TV request JSON");
     requests.emplace_back(std::move(path), std::move(value));
+    callbacks.push_back(std::move(done));
 }
 void Ui::open_actions(std::string, std::vector<std::pair<std::string, std::function<void()>>> items) {
     actions.clear(); for (auto& item : items) actions.push_back(std::move(item.second));
@@ -57,11 +60,13 @@ int main() {
     check(requests.empty() && !message.empty(), "TV cannot submit an incoming row without its own explicit window");
     Json row = ui.native_sync_plan_["rows"][0]; row.set("action", "blocked"); row.set("blocker", "initial_difference_review");
     Json rows = Json::array(); rows.push(row); ui.native_sync_plan_.set("rows", rows);
+    ui.native_sync_prefs_ = parse(R"({"prefs_revision":"preferences-v1","decisions":{}})");
     ui.native_sync_row(); check(actions.size() == 4, "source and complete-set choices are title-specific");
-    confirm = actions[1]; ui.native_sync_plan_.set("generation", 5); confirm();
+    confirm = actions[1]; ui.native_sync_plan_.set("generation", 5); ui.native_sync_prefs_.set("prefs_revision", "preferences-v2"); confirm();
     check(requests.back().first == "/api/v2/sync/native/prefs", "TV saves a reviewed choice rather than restoring directly");
     const auto decision = requests.back().second["decisions"][row["key"].as_string()];
     check(decision["generation"].as_int() == 4 && decision["local_fingerprint"].as_string() == "before" && decision["reviewed_replacement"].as_bool(), "TV source review stays bound to its original generation and fingerprints");
+    check(requests.back().second["prefs_revision"].as_string() == "preferences-v1", "TV source confirmation cannot erase settings accepted after its dialog opened");
     requests.clear(); row.set("blocker", "receiving_repair_review"); row.set("repair_required", true);
     row.set("local", parse(R"({"fingerprint":"same-content","ownership_verified":false,"database_verified":true})")); row.set("depot", parse(R"({"fingerprint":"same-content"})"));
     rows = Json::array(); rows.push(row); ui.native_sync_plan_.set("rows", rows); ui.native_sync_plan_.set("generation", 6);
@@ -85,5 +90,42 @@ int main() {
     requests.clear(); ui.native_sync_window_ = "owned-window"; ui.native_sync_close();
     check(requests.size() == 1 && requests[0].second["action"].as_string() == "close" && requests[0].second["window_id"].as_string() == "owned-window", "leaving the TV flow revokes only its recorded window");
     ui.native_sync_close(); check(requests.size() == 1, "TV without an owned window cannot close another client's window");
+    requests.clear(); callbacks.clear(); ui.pending_ui_.clear();
+    const auto drain = [&] {
+        while (!ui.pending_ui_.empty()) { auto work = std::move(ui.pending_ui_); ui.pending_ui_.clear(); for (auto& task : work) task(); }
+    };
+    ui.native_sync_status_ = parse(R"({"plan_revision":"same-plan","prefs_revision":"old-prefs","last_command":{"id":"old-command"},"last_command_result":"completed"})");
+    ui.native_sync_prefs_ = parse(R"({"prefs_revision":"old-prefs","follow_all":true})"); ui.native_sync_plan_.set("revision", "same-plan");
+    ui.native_sync_loading_ = false; ui.native_sync_at_ = 0; ui.native_sync_load();
+    auto next = ui.native_sync_status_; next.set("prefs_revision", "new-prefs"); next.set("last_command", parse(R"({"id":"new-command"})"));
+    callbacks.back()("", next.dump()); drain();
+    check(requests.back().first == "/api/v2/sync/native/prefs", "asynchronous settings completion reloads preferences without a plan change");
+    callbacks.back()("", R"({"prefs_revision":"new-prefs","follow_all":false})"); drain();
+    check(!ui.native_sync_prefs_["follow_all"].as_bool(true), "TV controls use completed preference values");
+    const auto stale_reply = callbacks.back();
+    ui.native_sync_at_ = 0; ui.native_sync_load(); next.set("prefs_revision", "latest-prefs"); next.set("last_command", parse(R"({"id":"latest-command"})"));
+    callbacks.back()("", next.dump()); drain(); callbacks.back()("", R"({"prefs_revision":"latest-prefs","follow_all":true})"); drain();
+    stale_reply("", R"({"prefs_revision":"new-prefs","follow_all":false})"); drain();
+    check(ui.native_sync_prefs_["prefs_revision"].as_string() == "latest-prefs" && ui.native_sync_prefs_["follow_all"].as_bool(), "an old preference response cannot replace newer completed settings");
+    requests.clear(); callbacks.clear(); actions.clear(); ui.native_sync_prefs_ = Json();
+    row.set("action", "blocked"); row.set("blocker", "initial_difference_review");
+    rows = Json::array(); rows.push(row); ui.native_sync_plan_.set("rows", rows);
+    ui.native_sync_at_ = 0; ui.native_sync_loading_ = false; ui.native_sync_row();
+    check(actions.empty() && std::none_of(requests.begin(), requests.end(), [](const auto& request) { return request.second.is_object(); }),
+          "TV cannot review settings-dependent choices before its preferences arrive");
+    ui.native_sync_prefs_ = parse(R"({"prefs_revision":"new-preferences","decisions":{"another-title":{"source":"depot"}}})");
+    auto unreviewed = Json::object(); unreviewed.set("decisions", Json::object()); ui.native_sync_post("prefs", unreviewed);
+    check(std::none_of(requests.begin(), requests.end(), [](const auto& request) { return request.second.is_object(); }),
+          "TV cannot substitute newly arrived preferences for a missing reviewed revision");
+    requests.clear(); callbacks.clear(); actions.clear();
+    auto snapshot = std::make_shared<app::Snapshot>(); app::Place place; place.id = "smb-old"; place.protocol = "smb"; place.label = "NAS";
+    snapshot->places.push_back(place); ui.snap_ = snapshot;
+    ui.native_sync_prefs_ = parse(R"({"prefs_revision":"setup-opened","remote_id":"smb-old","publish_enabled":true})");
+    ui.native_sync_setup(); check(actions.size() == 1, "TV setup presents the reviewed SMB destination");
+    auto choose_destination = actions[0]; choose_destination(); confirm = actions[0];
+    ui.native_sync_prefs_ = parse(R"({"prefs_revision":"setup-newer","remote_id":"smb-new","publish_enabled":false})");
+    confirm();
+    check(requests.size() == 1 && requests.back().second["prefs_revision"].as_string() == "setup-opened" &&
+          requests.back().second["remote_id"].as_string() == "smb-old", "TV setup retains its original settings revision through both dialogs");
     std::cout << "native TV reviewed-plan, repair and incoming-window tests passed\n";
 }

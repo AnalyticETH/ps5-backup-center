@@ -12,6 +12,9 @@
 
 namespace pbc::native_sync {
 namespace {
+std::string configuration_revision(const Json& config) {
+    const auto text = config.dump(); Sha256 hash; hash.add(text.data(), text.size()); return hash.hex();
+}
 bool actionable(const std::string& action) { return action == "pull" || action == "publish" || action == "confirm_baseline"; }
 Json find_row(const Json& plan, const std::string& key) {
     Json result; unsigned found = 0;
@@ -30,7 +33,8 @@ std::string destination_key(const Json& config) { return scope_key(config, true)
 void remember_generation(Json& state, const Json& config) {
     const auto key = scope_key(config, false); if (key.empty()) return;
     auto floors = state["generation_floors"]; if (!floors.is_object()) floors = Json::object();
-    const auto generation = std::max({floors[key].as_int(), state["last_generation"].as_int(), state["last_completed"]["generation"].as_int()});
+    const auto completed = state["active_transaction"]["state"].as_string() == "completed" ? state["active_transaction"]["generation"].as_int() : 0;
+    const auto generation = std::max({floors[key].as_int(), state["last_generation"].as_int(), state["last_completed"]["generation"].as_int(), completed});
     floors.set(key, generation); state.set("generation_floors", floors); state.set("last_generation", generation);
 }
 Json destination_state(const Json& state, const Json& config) {
@@ -56,6 +60,39 @@ bool Controller::persist(std::string& error) {
         destinations.set(key, destination_state(state_, config_)); state_.set("destinations", destinations);
     }
     return saves::restore_write_journal(fs::join(dir_, "state.json"), state_, error);
+}
+
+bool Controller::accept_depot(const Json& config, const Json& snapshot, std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto key = scope_key(config, false), current = scope_key(config_, false);
+    auto floors = state_["generation_floors"]; if (!floors.is_object()) floors = Json::object();
+    const auto floor = std::max(floors[key].as_int(), key == current ? state_["last_generation"].as_int() : 0);
+    const auto generation = snapshot["generation"].as_int(-1);
+    if (key.empty() || generation < floor) { error = "native depot generations disappeared; review recovery before publishing"; return false; }
+    if (generation > floors[key].as_int() || (key == current && generation > state_["last_generation"].as_int())) {
+        floors.set(key, generation); state_.set("generation_floors", floors);
+        if (key == current) state_.set("last_generation", generation);
+        if (!persist(error)) return false;
+    }
+    return true;
+}
+
+bool Controller::finish_check(std::uint64_t epoch, std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (epoch != game_epoch_ || !settled_locked()) { error = "game observation changed before pending work completed"; return false; }
+    runtime_.checked(scheduler_time(), runtime_.save()["pending_uploads"].as_bool()); return persist(error);
+}
+
+bool Controller::reconcile(const Json& config, const Json& active, std::uint64_t epoch, std::string& error) {
+    auto storage = hooks_.storage(config, error); if (!storage) return false;
+    Depot depot(*storage, config["depot_root"].as_string(),
+        [this, &config](const Json& snapshot, std::string& err) { return accept_depot(config, snapshot, err); });
+    if (!depot.initialize(error) || !accept_depot(config, depot.snapshot(), error) || !operation_allowed(epoch)) return false;
+    const auto authority = [this, epoch] { return operation_allowed(epoch) && window_valid(); };
+    const Depot::Observation observed = [this, &config](const Json& snapshot, std::string& err) { return accept_depot(config, snapshot, err); };
+    if (!hooks_.reconcile || !hooks_.reconcile(config, active, authority, observed, error) || !operation_allowed(epoch)) return false;
+    Json current;
+    return depot.read(current, error) && accept_depot(config, current, error) && operation_allowed(epoch);
 }
 
 bool Controller::start(std::string& error) {
@@ -160,9 +197,10 @@ Json Controller::request(const std::string& method, const std::string& operation
             status.set("window_id", window_id_); status.set("window_open", window_locked()); status.set("game", game_); status.set("play_epoch", game_epoch_);
             status.set("sync_ready", state_["sync_ready"].as_bool() && status["window_open"].as_bool());
             status.set("recovery", hooks_.recovery_status ? hooks_.recovery_status() : Json()); status.set("enabled", config_["enabled"].as_bool());
+            status.set("prefs_revision", configuration_revision(config_));
             return status;
         }
-        if (operation == "prefs") { Json value = config_; value.set("validated", hooks_.validations()); return value; }
+        if (operation == "prefs") { Json value = config_; value.set("validated", hooks_.validations()); value.set("prefs_revision", configuration_revision(config_)); return value; }
         if (operation == "profiles") {
             Json value = Json::object(); value.set("profiles", depot_["profiles"]); value.set("inventories", depot_["inventories"]); value.set("new_profile_id", random_id(16));
             value.set("proposals", propose_profiles(depot_["inventories"])); value.set("generation", depot_["generation"]); return value;
@@ -170,6 +208,9 @@ Json Controller::request(const std::string& method, const std::string& operation
         if (operation == "plan") { if (body["refresh"].as_bool()) { refresh_requested_ = true; cv_.notify_all(); } return plan_; }
     }
     if (method != "POST") { error = "unsupported native-sync operation"; return Json(); }
+    if (operation == "prefs" && !(body.has("enabled") && !body["enabled"].as_bool()) && body.has("prefs_revision") && body["prefs_revision"].as_string() != configuration_revision(config_)) {
+        error = "native sync preferences changed; refresh before saving"; return Json();
+    }
     if (operation == "window") {
         if (body["action"].as_string() == "close") {
             if (!body["window_id"].as_string().empty() && body["window_id"].as_string() != window_id_) { error = "sync window changed"; return Json(); }
@@ -203,7 +244,7 @@ Json Controller::request(const std::string& method, const std::string& operation
         if (!persist(error)) return Json();
         return config_;
     }
-    if (operation == "prefs" && body.size() == 1 && body["enabled"].as_bool() && !config_["remote_id"].as_string().empty()) {
+    if (operation == "prefs" && body.size() == (body.has("prefs_revision") ? 2u : 1u) && body["enabled"].as_bool() && !config_["remote_id"].as_string().empty()) {
         if (!config_["enabled"].as_bool()) { runtime_.load(runtime_.save()); game_ = Json(); game_seen_ = {}; ++game_epoch_; }
         config_.set("enabled", true); runtime_.request_check();
         if (!persist(error)) return Json();
@@ -250,7 +291,7 @@ void Controller::failure(const std::string& error, bool network, bool interrupte
         state_.set("state", interrupted ? "waiting_for_idle" : network ? "offline" : "blocked"); state_.set("error", error); state_.set("sync_ready", false);
         state_.set("message", interrupted ? "Game state changed. Pending work waits for a confirmed idle console and a fresh settling period." : network ? "Sync unavailable. Local play is allowed; changes remain pending." : "Review blocked saves before syncing. Both versions remain preserved.");
         if (interrupted) { runtime_.request_check(); refresh_requested_ = true; }
-        else if (network) runtime_.network_failed(scheduler_time()); else runtime_.checked(scheduler_time(), true);
+        else if (network) runtime_.network_failed(scheduler_time()); else runtime_.checked(scheduler_time(), true, false);
         std::string persist_error; if (!persist(persist_error)) state_.set("persistence_error", persist_error);
     }
     if (notify && hooks_.notify) hooks_.notify("Save sync needs attention", error);
@@ -263,9 +304,11 @@ bool Controller::refresh(const Json& config, std::uint64_t epoch, std::string& e
     };
     if (!allowed()) return false;
     auto storage = hooks_.storage(config, error); if (!storage) return false;
-    Depot depot(*storage, config["depot_root"].as_string()); if (!depot.initialize(error)) return false;
+    Depot depot(*storage, config["depot_root"].as_string(),
+        [this, &config](const Json& snapshot, std::string& err) { return accept_depot(config, snapshot, err); });
+    if (!depot.initialize(error)) return false;
     if (!allowed()) return false;
-    { std::lock_guard<std::mutex> lock(mutex_); if (depot.snapshot()["generation"].as_int() < state_["last_generation"].as_int()) { error = "native depot generations disappeared; review recovery before publishing"; return false; } }
+    if (!accept_depot(config, depot.snapshot(), error)) return false;
     const Json inventory = hooks_.inventory();
     if (!inventory["complete"].as_bool()) { error = "local profile inventory is incomplete"; return false; }
     if (!allowed()) return false;
@@ -280,7 +323,7 @@ bool Controller::refresh(const Json& config, std::uint64_t epoch, std::string& e
         if (!allowed()) return false;
         Json value = depot.snapshot(), inventories = value["inventories"];
         inventories.set(console_, inventory); value.set("inventories", inventories);
-        if (!depot.commit(value, error) || !depot.release(error)) return false;
+        if (!depot.commit(value, error) || !accept_depot(config, depot.snapshot(), error) || !depot.release(error)) return false;
         { std::lock_guard<std::mutex> lock(mutex_); state_.set("active_transaction", Json()); if (!persist(error)) return false; }
     }
     Json local; if (!hooks_.inspect(config, local, stop_, error)) return false;
@@ -300,7 +343,7 @@ bool Controller::refresh(const Json& config, std::uint64_t epoch, std::string& e
         if (epoch != game_epoch_ || !settled_locked()) { error = "game observation changed before inspection completed; pending work retained"; return false; }
         announce = ready && !state_["sync_ready"].as_bool() && window_locked();
         announce_conflict = conflicts && state_["state"].as_string() != "conflict";
-        depot_ = depot.snapshot(); plan_ = plan; runtime_.checked(scheduler_time(), pending);
+        depot_ = depot.snapshot(); plan_ = plan; runtime_.inspected(scheduler_time(), pending);
         state_.set("last_generation", depot_["generation"]); state_.set("plan_revision", plan_["revision"]);
         state_.set("state", conflicts ? "conflict" : ready ? "checked" : "pending"); state_.set("error", ""); state_.set("nas_checked_at", now());
         state_.set("message", conflicts ? "Both versions are preserved. Choose a source." : ready ? "NAS checked; other PS5 may have unpublished changes" : "Pending saves or setup requirements");
@@ -342,15 +385,19 @@ bool Controller::archive_pending(const Json& config, const Json& plan, std::uint
 
 bool Controller::run_rows(const Json& config, const Json& reviewed, const Json& keys, const Json& decisions, const std::string& window, std::uint64_t epoch, std::string& error) {
     std::int64_t expected = reviewed["generation"].as_int(-1);
+    Json batch_decisions = decisions;
     const auto authority = [this, window, epoch] { return !window.empty() && operation_allowed(epoch) && window_valid(window); };
     for (const auto& selected : keys.items()) {
         if (!operation_allowed(epoch)) { error = "game observation changed or native sync stopped; pending work retained"; return false; }
         auto storage = hooks_.storage(config, error); if (!storage) return false;
-        Depot depot(*storage, config["depot_root"].as_string()); if (!depot.initialize(error)) return false;
+        Depot depot(*storage, config["depot_root"].as_string(),
+            [this, &config](const Json& snapshot, std::string& err) { return accept_depot(config, snapshot, err); });
+        if (!depot.initialize(error)) return false;
+        if (!accept_depot(config, depot.snapshot(), error)) return false;
         Json current; if (!hooks_.inspect(config, current, stop_, error)) return false;
         if (!operation_allowed(epoch)) { error = "game observation changed during transfer inspection; pending work retained"; return false; }
         Json prefs = config; prefs.set("validated", hooks_.validations()); prefs.set("recovery", hooks_.recovery_status());
-        const auto fresh = make_plan(console_, depot.snapshot(), current, prefs, decisions, authority());
+        const auto fresh = make_plan(console_, depot.snapshot(), current, prefs, batch_decisions, authority());
         if (depot.snapshot()["generation"].as_int() != expected || find_row(reviewed, selected.as_string()).dump() != find_row(fresh, selected.as_string()).dump()) {
             error = "selected save changed; review a fresh plan"; return false;
         }
@@ -383,8 +430,19 @@ bool Controller::run_rows(const Json& config, const Json& reviewed, const Json& 
             return persist(err);
         };
         Json result;
-        if (!execute_row(depot, console_, random_id(16), fresh, selected.as_string(), prefs, decisions, operations, result, error)) return false;
+        if (!execute_row(depot, console_, random_id(16), fresh, selected.as_string(), prefs, batch_decisions, operations, result, error)) return false;
+        if (!accept_depot(config, depot.snapshot(), error)) return false;
         ++expected;
+        // Only our completed commit may advance choices captured by this selection.
+        // The next iteration still checks its entire original row and generation.
+        for (const auto& next : keys.items()) {
+            auto choice = decisions[next.as_string()]; const auto original = find_row(reviewed, next.as_string());
+            if (choice["generation"].as_int(-1) == reviewed["generation"].as_int() &&
+                choice["local_fingerprint"].as_string() == original["local"]["fingerprint"].as_string() &&
+                choice["depot_fingerprint"].as_string() == original["depot"]["fingerprint"].as_string()) {
+                choice.set("generation", expected); batch_decisions.set(next.as_string(), choice);
+            }
+        }
         if (hooks_.cleanup) {
             std::string cleanup_error;
             if (!hooks_.cleanup(config, result, cleanup_error)) { std::lock_guard<std::mutex> lock(mutex_); state_.set("workspace_cleanup_error", cleanup_error); }
@@ -424,8 +482,7 @@ void Controller::loop() {
         std::string error;
         if (!active.is_null() && config["enabled"].as_bool() && reconcile_due) {
             { std::lock_guard<std::mutex> lock(mutex_); state_.set("last_reconciliation", now()); reconcile_after_ = monotonic() + std::chrono::seconds(30); }
-            const auto authority = [this, epoch] { return operation_allowed(epoch) && window_valid(); };
-            if (operation_allowed(epoch) && hooks_.reconcile && hooks_.reconcile(config, active, authority, error) && operation_allowed(epoch)) {
+            if (reconcile(config, active, epoch, error)) {
                 std::lock_guard<std::mutex> lock(mutex_); state_.set("active_transaction", Json()); persist(error); refresh_requested_ = true;
             } else {
                 if (error.empty()) error = "Interrupted sync requires an idle sync window or recovery review";
@@ -445,6 +502,7 @@ void Controller::loop() {
                 if (hooks_.configure(updated, error)) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (command["config_epoch"].as_int() != static_cast<std::int64_t>(config_epoch_)) error = "native sync configuration was cancelled";
+                    else if (body.has("prefs_revision") && body["prefs_revision"].as_string() != configuration_revision(config_)) error = "native sync preferences changed; refresh before saving";
                     else {
                         if (!config_["enabled"].as_bool() && updated["enabled"].as_bool()) {
                             runtime_.load(runtime_.save()); game_ = Json(); game_seen_ = {}; ++game_epoch_;
@@ -455,8 +513,9 @@ void Controller::loop() {
             } else if (op == "profiles") {
                 auto storage = hooks_.storage(config, error);
                 if (storage) {
-                    Depot depot(*storage, config["depot_root"].as_string());
-                    if (depot.initialize(error) && body["generation"].as_int(-1) == depot.snapshot()["generation"].as_int() && validate_profiles(body["profiles"], depot.snapshot()["inventories"], error)) {
+                    Depot depot(*storage, config["depot_root"].as_string(),
+                        [this, &config](const Json& snapshot, std::string& err) { return accept_depot(config, snapshot, err); });
+                    if (depot.initialize(error) && accept_depot(config, depot.snapshot(), error) && body["generation"].as_int(-1) == depot.snapshot()["generation"].as_int() && validate_profiles(body["profiles"], depot.snapshot()["inventories"], error)) {
                         bool changed_existing = false;
                         for (const auto& old : depot.snapshot()["profiles"].items()) {
                             bool same = false; for (const auto& next : body["profiles"].items()) if (next.dump() == old.dump()) same = true;
@@ -468,7 +527,7 @@ void Controller::loop() {
                             { std::lock_guard<std::mutex> lock(mutex_); state_.set("active_transaction", transaction); persist(error); }
                             if (error.empty() && depot.acquire(token, console_, depot.snapshot()["generation"].as_int(), error)) {
                                 auto value = depot.snapshot(); value.set("profiles", body["profiles"]);
-                                if (depot.commit(value, error) && depot.release(error)) { std::lock_guard<std::mutex> lock(mutex_); state_.set("active_transaction", Json()); persist(error); refresh_requested_ = true; }
+                                if (depot.commit(value, error) && accept_depot(config, depot.snapshot(), error) && depot.release(error)) { std::lock_guard<std::mutex> lock(mutex_); state_.set("active_transaction", Json()); persist(error); refresh_requested_ = true; }
                             }
                         }
                     } else if (error.empty()) error = "profile inventory changed; review mappings again";
@@ -484,7 +543,7 @@ void Controller::loop() {
                     Json keys = Json::array();
                     for (const auto& row : preview["rows"].items()) if (config["publish_enabled"].as_bool() && (row["action"].as_string() == "publish" || row["action"].as_string() == "confirm_baseline") &&
                         (config["follow_all"].as_bool() || config["followed_saves"][row["key"].as_string()].as_bool())) keys.push(row["key"]);
-                    if (keys.size()) run_rows(config, preview, keys, config["decisions"], "", epoch, error);
+                    if (!keys.size() || run_rows(config, preview, keys, config["decisions"], "", epoch, error)) finish_check(epoch, error);
                 }
             }
         }

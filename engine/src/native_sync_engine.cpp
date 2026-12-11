@@ -17,6 +17,7 @@
 #include "core/titles.hpp"
 #include "native_sync/archive.hpp"
 #include "native_sync/model.hpp"
+#include "store/smb.hpp"
 #include "saves/garlic_core.h"
 #include "saves/inspect.hpp"
 #include "saves/operations.hpp"
@@ -26,6 +27,7 @@
 #include "saves/source_selection.hpp"
 #include "saves/verified_restore.hpp"
 #include "sync_profiles.hpp"
+#include "sqlite3.h"
 
 namespace pbc {
 namespace {
@@ -43,6 +45,30 @@ std::string destination_identity(const store::Remote& remote) {
     Json identity = Json::object(); identity.set("type", "smb"); identity.set("host", host);
     identity.set("port", remote.ftp.port ? remote.ftp.port : 445); identity.set("share", share);
     return digest(identity.dump());
+}
+bool authenticated_smb(const store::Remote& remote) {
+    return remote.type == "smb" && !remote.id.empty() && !remote.ftp.host.empty() &&
+        !remote.ftp.user.empty() && remote.ftp.user != "anonymous" && !remote.ftp.password.empty();
+}
+bool configured_destination(const store::Remotes& remotes, const Json& config, store::Remote& captured) {
+    return remotes.find(config["remote_id"].as_string(), captured) && authenticated_smb(captured) &&
+        config["destination_identity"].as_string() == destination_identity(captured) &&
+        captured.folder() == config["private_root"].as_string();
+}
+std::unique_ptr<store::Store> native_storage(const store::Remotes& remotes, const Json& config, std::string& error) {
+    store::Remote captured;
+    if (!configured_destination(remotes, config, captured)) {
+        error = "native SMB destination changed; review and configure it again"; return nullptr;
+    }
+    // Open this validated snapshot, without resolving its mutable ID a second time.
+    captured.ftp.account = captured.id;
+    return store::smb(captured.ftp, error);
+}
+std::function<bool()> destination_window(const store::Remotes& remotes, Json config, std::function<bool()> window) {
+    return [&remotes, config = std::move(config), window = std::move(window)] {
+        store::Remote captured;
+        return window && window() && configured_destination(remotes, config, captured);
+    };
 }
 std::string save_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata/" : "/savedata_prospero/") + title; }
 std::string metadata_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata_meta/user/" : "/savedata_prospero_meta/user/") + title; }
@@ -74,6 +100,23 @@ bool images_in(const std::string& directory, std::vector<std::string>& images, J
         images.push_back(fs::join(directory, file.name)); slots.push(file.name.substr(6));
     }
     return true;
+}
+bool registered_slots(const Json& rows, const Json& slots) {
+    if (!rows.is_array() || !slots.is_array() || !slots.size() || rows.size() != slots.size()) return false;
+    std::set<std::string> expected, registered;
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto& slot : slots.items()) {
+        if (!slot.is_string() || !saves::valid_save_component(slot.as_string())) return false;
+        std::string encoded;
+        for (const unsigned char c : slot.as_string()) { encoded += hex[c >> 4]; encoded += hex[c & 15]; }
+        if (!expected.insert(encoded).second) return false;
+    }
+    for (const auto& row : rows.items()) {
+        const auto& dir = row["dir_name"];
+        if (dir["type"].as_int(-1) != SQLITE_TEXT || !expected.count(dir["value"].as_string()) ||
+            !registered.insert(dir["value"].as_string()).second) return false;
+    }
+    return registered == expected;
 }
 bool archive_allowed(const Json& config, const Json& archive) {
     return native_sync::archive_path(archive["path"].as_string(), config["private_root"].as_string()) ||
@@ -147,7 +190,7 @@ void Engine::native_sync_init() {
     };
     hooks.configure = [this](Json& config, std::string& error) {
         store::Remote remote;
-        if (!remotes_->find(config["remote_id"].as_string(), remote) || remote.type != "smb" || remote.ftp.user.empty() || remote.ftp.user == "anonymous" || remote.ftp.password.empty()) {
+        if (!remotes_->find(config["remote_id"].as_string(), remote) || !authenticated_smb(remote)) {
             error = "native save sync requires an existing authenticated SMB backup destination"; return false;
         }
         const auto root = remote.folder();
@@ -170,24 +213,18 @@ void Engine::native_sync_init() {
         return true;
     };
     hooks.storage = [this](const Json& config, std::string& error) -> std::unique_ptr<store::Store> {
-        store::Remote remote;
-        if (!remotes_->find(config["remote_id"].as_string(), remote) || remote.type != "smb" ||
-            (!config["destination_identity"].as_string().empty() && config["destination_identity"].as_string() != destination_identity(remote)) ||
-            remote.folder() != config["private_root"].as_string()) {
-            error = "native SMB destination changed; review and configure it again"; return nullptr;
-        }
-        return remotes_->open(remote.id, error);
+        return native_storage(*remotes_, config, error);
     };
     hooks.inspect = [this](const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error) { return native_sync_inspect(config, result, stop, error); };
     hooks.operations = [this](const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop) { return native_sync_operations(config, window, stop); };
-    hooks.reconcile = [this](const Json& config, const Json& active, const std::function<bool()>& window, std::string& error) { return native_sync_reconcile(config, active, window, error); };
+    hooks.reconcile = [this](const Json& config, const Json& active, const std::function<bool()>& window, const native_sync::Depot::Observation& observed, std::string& error) { return native_sync_reconcile(config, active, window, observed, error); };
     hooks.cleanup = [this](const Json& config, const Json& completed, std::string& error) {
         std::lock_guard<std::recursive_mutex> operation(saves::operation_mutex());
         if (completed["row"]["action"].as_string() != "pull") return true;
         const auto token = completed["owner_token"].as_string();
         if (token.size() != 32 || token.find_first_not_of("0123456789abcdef") != std::string::npos) { error = "invalid completed restore token"; return false; }
         const std::atomic<bool> stop{false};
-        auto storage = remotes_->open(config["remote_id"].as_string(), error); if (!storage) return false;
+        auto storage = native_storage(*remotes_, config, error); if (!storage) return false;
         if (!archive_allowed(config, completed["source"]) || !archive_allowed(config, completed["receiving_safety"]) ||
             !native_sync::verify_archive(*storage, completed["source"], stop, error) || !native_sync::verify_archive(*storage, completed["receiving_safety"], stop, error)) return false;
         const auto path = fs::join(dir_, "restore-transactions/" + token); saves::RestoreTransaction transaction(path);
@@ -260,7 +297,8 @@ bool Engine::native_sync_inspect(const Json&, Json& result, const std::atomic<bo
                     image["owner_fields_known"].as_bool() && image["owner_parameters_valid"].as_bool() && image["owner_user_id"].as_int(-1) == user && image["owner_account_id"].as_string() == expected;
                 Json rows; std::string database_error;
                 item.set("ownership_verified", owned);
-                item.set("database_verified", identity.status != PBC_ID_UNKNOWN && saves::restore_database_rows(database_path(account.user_id, ps4), title.name, rows, database_error) && saves::restore_database_owner(rows, identity.account_id, user));
+                item.set("database_verified", identity.status != PBC_ID_UNKNOWN && saves::restore_database_rows(database_path(account.user_id, ps4), title.name, rows, database_error) &&
+                    saves::restore_database_owner(rows, identity.account_id, user) && registered_slots(rows, slots));
                 observations.push(item);
                 Json entry = Json::object(); entry.set("raw", raw); entry.set("version", 2); entry.set("images", version); cache.set(key, entry);
             }
@@ -275,11 +313,13 @@ bool Engine::native_sync_inspect(const Json&, Json& result, const std::atomic<bo
 
 native_sync::TransferOps Engine::native_sync_operations(const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop) {
     native_sync::TransferOps operations;
-    operations.idle = [&stop] { return !stop && idle(); }; operations.window = window;
+    const auto authority = destination_window(*remotes_, config, window);
+    operations.idle = [this, config, &stop] { store::Remote captured; return !stop && idle() && configured_destination(*remotes_, config, captured); };
+    operations.window = authority;
     operations.inspect = [this, config, &stop](Json& result, std::string& error) { return native_sync_inspect(config, result, stop, error); };
     operations.verify_archive = [this, config, &stop](const Json& reference, std::string& error) {
         if (!archive_allowed(config, reference)) { error = "archive is outside the configured native roots"; return false; }
-        auto storage = remotes_->open(config["remote_id"].as_string(), error);
+        auto storage = native_storage(*remotes_, config, error);
         return storage && native_sync::verify_archive(*storage, reference, stop, error);
     };
     operations.archive = [this, config, &stop](const Json& row, const std::string& role, const std::string& transaction, Json& reference, std::string& error) {
@@ -289,7 +329,7 @@ native_sync::TransferOps Engine::native_sync_operations(const Json& config, cons
         if (!sync_profiles::valid_user(user) || native_sync::save_key(row["profile_id"].as_string(), row["platform"].as_string(), title).empty()) { error = "invalid archive profile/title"; return false; }
         const auto work = fs::join(dir_, "native-sync/archive-prepared/" + transaction + "-" + role + "-" + random_id(8));
         TemporaryTree cleanup{work};
-        auto storage = remotes_->open(config["remote_id"].as_string(), error); if (!storage) return false;
+        auto storage = native_storage(*remotes_, config, error); if (!storage) return false;
         fs::Space space;
         if (!fs::space(fs::host(dir_), space) || space.free < (1ull << 30)) { error = "insufficient console workspace for verified snapshots"; return false; }
         const auto images = save_directory(user, title, ps4), metadata = metadata_directory(user, title, ps4);
@@ -357,13 +397,13 @@ native_sync::TransferOps Engine::native_sync_operations(const Json& config, cons
         return native_sync::verify_archive(*storage, reference, stop, error);
     };
     operations.publish_archive = [this, config, &stop](const Json& source, const std::string& transaction, Json& result, std::string& error) {
-        auto storage = remotes_->open(config["remote_id"].as_string(), error); if (!storage || !archive_allowed(config, source)) return false;
+        auto storage = native_storage(*remotes_, config, error); if (!storage || !archive_allowed(config, source)) return false;
         return native_sync::copy_archive(*storage, source, fs::join(config["depot_root"].as_string(), "archives/" + transaction + ".pbck"), stop, result, error);
     };
-    auto request = [this, config, window, &stop](const Json& row, const Json& source, const std::string& transaction, bool check, std::string& error) {
+    auto request = [this, config, authority, &stop](const Json& row, const Json& source, const std::string& transaction, bool check, std::string& error) {
         saves::RestoreSaveResult result;
-        if (!window() || !idle() || stop || !archive_allowed(config, source)) { result.error = error = "restore requires an idle incoming-sync window"; return result; }
-        auto storage = remotes_->open(config["remote_id"].as_string(), error); if (!storage) { result.error = error; return result; }
+        if (!authority() || !idle() || stop || !archive_allowed(config, source)) { result.error = error = "restore requires an idle incoming-sync window"; return result; }
+        auto storage = native_storage(*remotes_, config, error); if (!storage) { result.error = error; return result; }
         std::uint64_t incoming_bytes = 0;
         if (!native_sync::archive_bytes(*storage, source, incoming_bytes, error) || !saves::restore_workspace(dir_, incoming_bytes, error)) { result.error = error; return result; }
         const auto staging = fs::join(dir_, "native-sync/downloads/" + transaction);
@@ -375,7 +415,7 @@ native_sync::TransferOps Engine::native_sync_operations(const Json& config, cons
             result.error = error = "incoming archive content differs from the reviewed fingerprint"; return result;
         }
         saves::RestoreSaveRequest restore; restore.images_dir = staging; restore.user_id = row["user_id"].as_string(); restore.source_user_id = source["source_user_id"].as_string(); restore.title_id = row["title_id"].as_string();
-        restore.allow_resign = true; restore.allow_confirmed_zero = true; restore.state_dir = dir_; restore.transaction_id = transaction; restore.verified_transaction = true; restore.window_valid = window; restore.check_only = check;
+        restore.allow_resign = true; restore.allow_confirmed_zero = true; restore.state_dir = dir_; restore.transaction_id = transaction; restore.verified_transaction = true; restore.window_valid = authority; restore.check_only = check;
         restore.replace_complete_set = row["replace_complete_set"].as_bool();
         restore.expected_receiving_state = row["expected_receiving_state"].as_string().empty() ? row["local"]["state_fingerprint"].as_string() : row["expected_receiving_state"].as_string();
         result = saves::verified_restore_save(restore, nullptr, stop); error = result.error; return result;
@@ -386,21 +426,23 @@ native_sync::TransferOps Engine::native_sync_operations(const Json& config, cons
         Json receiving = row; receiving.set("expected_receiving_state", safety["receiving_state"]);
         return request(receiving, source, transaction, false, error).ok;
     };
-    operations.recover_verification_failure = [this, window](const Json& row, const std::string& token, std::string& error) {
+    operations.recover_verification_failure = [this, authority](const Json& row, const std::string& token, std::string& error) {
         saves::RestoreTransaction transaction(fs::join(dir_, "restore-transactions/" + token));
         if (!transaction.load(error) || !transaction.verification_failed(error)) return false;
-        if (!window() || !idle()) { error = "recovery waits for an idle incoming-sync window"; return false; }
-        saves::RestoreSaveRequest recovery; recovery.state_dir = dir_; recovery.user_id = row["user_id"].as_string(); recovery.title_id = row["title_id"].as_string(); recovery.transaction_id = token; recovery.window_valid = window;
+        if (!authority() || !idle()) { error = "recovery waits for an idle incoming-sync window"; return false; }
+        saves::RestoreSaveRequest recovery; recovery.state_dir = dir_; recovery.user_id = row["user_id"].as_string(); recovery.title_id = row["title_id"].as_string(); recovery.transaction_id = token; recovery.window_valid = authority;
         const auto result = saves::recover_verified_restore(recovery); error = result.error; return result.ok;
     };
     return operations;
 }
 
-bool Engine::native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window, std::string& error) {
+bool Engine::native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window,
+                                   const native_sync::Depot::Observation& observed, std::string& error) {
+    const auto authority = destination_window(*remotes_, config, window);
     const auto token = active["owner_token"].as_string();
     if (token.size() != 32 || token.find_first_not_of("0123456789abcdef") != std::string::npos || active["console_id"].as_string() != link_id_) { error = "invalid durable native sync owner"; return false; }
-    auto storage = remotes_->open(config["remote_id"].as_string(), error); if (!storage) return false;
-    native_sync::Depot depot(*storage, config["depot_root"].as_string()); if (!depot.initialize(error)) return false;
+    auto storage = native_storage(*remotes_, config, error); if (!storage) return false;
+    native_sync::Depot depot(*storage, config["depot_root"].as_string(), observed); if (!depot.initialize(error)) return false;
     std::vector<fs::Entry> entries; if (!storage->list(config["depot_root"].as_string(), entries)) { error = "native depot ownership unavailable"; return false; }
     bool lock_exists = false; for (const auto& entry : entries) if (entry.name == ".owner-lock") lock_exists = true;
     auto release_owned = [&] {
@@ -417,7 +459,7 @@ bool Engine::native_sync_reconcile(const Json& config, const Json& active, const
     }
     if (phase == "completed" && active["row"]["action"].as_string() != "pull" &&
         depot.snapshot()["baselines"][link_id_][active["selected_key"].as_string()]["fingerprint"].as_string() == active["row"]["local"]["fingerprint"].as_string()) return release_owned();
-    if (!window() || !idle()) { error = "Interrupted restore waits for Sync before playing"; return false; }
+    if (!authority() || !idle()) { error = "Interrupted restore waits for Sync before playing"; return false; }
     const auto path = fs::join(dir_, "restore-transactions/" + token);
     struct stat live_journal{};
     if (::lstat(fs::host(path).c_str(), &live_journal) != 0) {
@@ -453,8 +495,8 @@ bool Engine::native_sync_reconcile(const Json& config, const Json& active, const
         for (const auto& save : observed["saves"].items()) if (save["user_id"].as_string() == active["row"]["user_id"].as_string() &&
             save["platform"].as_string() == active["row"]["platform"].as_string() && save["title_id"].as_string() == active["row"]["title_id"].as_string() &&
             save["ownership_verified"].as_bool() && save["database_verified"].as_bool() && save["fingerprint"].as_string() == expected) ++matches;
-        if (matches != 1 || !window() || !idle()) { error = "receiving save changed after interruption; review required"; return false; }
-        auto ops = native_sync_operations(config, window, stop);
+        if (matches != 1 || !authority() || !idle()) { error = "receiving save changed after interruption; review required"; return false; }
+        auto ops = native_sync_operations(config, authority, stop);
         if (!ops.verify_archive(active["source"], error) || !ops.verify_archive(active["receiving_safety"], error)) return false;
         if (!baseline_done) {
             auto value = depot.snapshot(), baselines = value["baselines"], own = baselines[link_id_];
@@ -467,7 +509,7 @@ bool Engine::native_sync_reconcile(const Json& config, const Json& active, const
         return depot.release(error);
     }
     if (state == "committing") {
-        saves::RestoreSaveRequest request; request.state_dir = dir_; request.user_id = active["row"]["user_id"].as_string(); request.title_id = active["row"]["title_id"].as_string(); request.transaction_id = token; request.window_valid = window;
+        saves::RestoreSaveRequest request; request.state_dir = dir_; request.user_id = active["row"]["user_id"].as_string(); request.title_id = active["row"]["title_id"].as_string(); request.transaction_id = token; request.window_valid = authority;
         const auto recovered = saves::recover_verified_restore(request); if (!recovered.ok) { error = recovered.error; return false; }
     } else if (state != "recovered" && state != "prepared") {
         error = "Restore recovery requires review; incoming saves remain paused"; return false;
