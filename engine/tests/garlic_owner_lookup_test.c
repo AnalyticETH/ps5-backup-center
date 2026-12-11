@@ -5,6 +5,10 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mount.h>
+
+struct fixture_statfs { char f_mntonname[1024]; };
+static int fixture_statfs(const char* path, struct fixture_statfs* state) { (void)path; (void)state; return -1; }
 
 static const char *username_fixture;
 static unsigned username_reads, registry_reads, identity_reads, initializations;
@@ -16,8 +20,10 @@ static int fixture_open(const char *path, int flags, ...) {
 }
 #define PBCK_PS5 1
 #define open fixture_open
+#define statfs fixture_statfs
 #include "../src/saves/garlic_core.c"
 #undef open
+#undef statfs
 
 int sceUserServiceInitialize(const void *options) { (void)options; ++initializations; return 0; }
 int sceUserServiceGetNpAccountId(int user, uint64_t *out) {

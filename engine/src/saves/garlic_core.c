@@ -87,6 +87,7 @@ int gc_running_title(char out[16]) { out[0] = 0; return 0; }
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -699,11 +700,12 @@ static int do_mount(const char *path, const char *mount_point, uint8_t key[0x20]
 }
 
 static int unmount_save(void) {
-    if (!g_mounted) return -1;
+    if (!g_mounted) return 0;
     UmountOpt uopt;
     memset(&uopt, 0, sizeof(uopt));
     sceFsInitUmountSaveDataOpt(&uopt);
-    sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+    int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+    if (ret < 0) return ret;
     sync();
     /* PBC : Garlic recopie ici la copie de travail sur la sauvegarde d'origine (édition). Le moteur ne fait
      * que relire : la copie est supprimée, l'original n'est jamais réécrit. */
@@ -719,7 +721,7 @@ static int unmount_save(void) {
 }
 
 static int mount_by_path_at(const char *path, const char *mount_point, int track, char *err, size_t errsz) {
-    if (track && g_mounted) unmount_save();
+    if (track && g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); return -1; }
     const char *bname = strrchr(path, '/');
     bname = bname ? bname + 1 : path;
     int is_ps4 = image_is_ps4(path);
@@ -850,19 +852,25 @@ static const char *import_owner_warning(int result) {
 }
 
 /* ── Démarrage : montages laissés par une exécution précédente (main.c l. 9456) ── */
-static void init_once(void) {
+static int init_once(void) {
     static int done = 0;
-    if (done) return;
-    done = 1;
+    if (done) return 0;
     struct stat st0;
     const char *points[] = {PBC_MNT_SD, PBC_MNT_OWNER};
     for (int i = 0; i < 2; i++) {
-        if (stat(points[i], &st0) != 0) continue;
+        if (stat(points[i], &st0) != 0) { if (errno == ENOENT) continue; return -1; }
+        struct statfs mounted;
+        if (statfs(points[i], &mounted) != 0 || !memchr(mounted.f_mntonname, 0, sizeof(mounted.f_mntonname)) || mounted.f_mntonname[0] != '/') return -1;
+        if (strcmp(mounted.f_mntonname, points[i]) != 0) continue;
         UmountOpt u0;
         memset(&u0, 0, sizeof(u0));
         sceFsInitUmountSaveDataOpt(&u0);
-        if (sceFsUmountSaveData(&u0, points[i], 0, 0) == 0) logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
+        if (sceFsUmountSaveData(&u0, points[i], 0, 0) < 0) return -1;
+        if (statfs(points[i], &mounted) != 0 || strcmp(mounted.f_mntonname, points[i]) == 0) return -1;
+        logprintf("démarrage : sauvegarde restée montée sur %s démontée", points[i]);
     }
+    done = 1;
+    return 0;
 }
 
 static int valid_uid(const char *uid_hex) {
@@ -890,10 +898,10 @@ int gc_import_encrypted(const char *image_path, const char *key_path_or_null, in
     if (err && errsz) err[0] = 0;
     if (!image_path || !valid_uid(uid_hex)) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
-    if (g_mounted) unmount_save();
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
+    if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     recursive_mkdir(PBC_WORK); mkdir_0777(PBC_WORK);
     /* PBC : l'image vient du backup au lieu du corps de la requête HTTP. */
     const char *tmp = ps4 ? TMP_PS4 : TMP_PS5;
@@ -936,12 +944,12 @@ int gc_import_encrypted(const char *image_path, const char *key_path_or_null, in
         goto out;
     }
     if (sfo_ret < 0) {
-        unmount_save(); unlink(tmp);
+        if (unmount_save() == 0) unlink(tmp);
         set_err(err, errsz, "param.sfo illisible");
         goto out;
     }
     if (!sfo.title_id[0] || !sfo.dir_name[0]) {
-        unmount_save(); unlink(tmp);
+        if (unmount_save() == 0) unlink(tmp);
         set_err(err, errsz, "param.sfo sans TITLE_ID ni SAVEDATA_DIRECTORY");
         goto out;
     }
@@ -1063,7 +1071,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         }
     }
 
-    unmount_save();  /* rechiffre l'image PFS */
+    if (unmount_save() < 0) { set_err(err, errsz, "save unmount failed before installation"); goto out; }
 
     if (!g_enc_ps4 && imp_sfo_len) {
         int wr = ps5param_write_sfo(tmp_path, imp_sfo, imp_sfo_len);
@@ -1235,10 +1243,10 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     if (err && errsz) err[0] = 0;
     if (!image_path) { set_err(err, errsz, "paramètres invalides"); return -1; }
     pthread_mutex_lock(&g_mtx);
-    init_once();
     creds_save();
     int rc = -1;
-    if (g_mounted) unmount_save();
+    if (init_once() < 0) { set_err(err, errsz, "previous mount state is unknown; working files retained"); goto out; }
+    if (g_mounted && unmount_save() < 0) { set_err(err, errsz, "previous save could not be unmounted"); goto out; }
     const char *bname = strrchr(image_path, '/');
     bname = bname ? bname + 1 : image_path;
     int is_ps4 = image_is_ps4(image_path);
@@ -1328,8 +1336,9 @@ out:
 int gc_unmount(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    int ret = unmount_save();
-    remove_import_tmp();
+    int ret = init_once();
+    if (ret == 0) ret = unmount_save();
+    if (ret == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);
     return ret;
@@ -1340,8 +1349,7 @@ int gc_unmount(void) {
 void gc_startup_cleanup(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    init_once();
-    remove_import_tmp();
+    if (init_once() == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);
 }
