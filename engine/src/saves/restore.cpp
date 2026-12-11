@@ -103,6 +103,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         return fail("no_account_id", "le compte cible n'a pas d'identifiant : activez-le d'abord (sinon le jeu verrait une sauvegarde corrompue)");
 
     const auto selected_account = static_cast<std::uint64_t>(std::strtoull(target_account.c_str(), nullptr, 16));
+    const auto selected_user = static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16));
 
     // 3. Jeu fermé.
     std::set<std::string> titles;
@@ -145,7 +146,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
                         (pre.sfo_zeroed ? "à zéro" : "lu") + ", compte cible " + hex16(pre.user_account_id) + ")");
         }
         if (req.check_only) {
-            gc_unmount();
+            if (gc_unmount() != 0) return fail("unmount", i.name + " : save unmount failed");
             Json one = Json::object();
             one.set("title_id", i.title_id);
             one.set("name", i.name);
@@ -201,8 +202,9 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         const std::string installed = fs::join(fs::join("/user/home", req.user_id), std::string(i.ps4 ? "savedata/" : "savedata_prospero/") + i.title_id + "/" + i.name);
         gc_mount_info mnt{};
         const bool ok = gc_mount_save(fs::host(installed).c_str(), &mnt, err, sizeof err) == 0;
-        gc_unmount();
-        if (!ok || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || mnt.account_id != selected_account)
+        const bool unmounted = gc_unmount() == 0;
+        if (!ok || !unmounted || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || mnt.account_id != selected_account ||
+            !mnt.owner_fields_known || mnt.user_id != selected_user)
             return fail("verify", i.name + " : vérification au montage refusée" + (ok ? std::string() : " (" + std::string(err) + ")"));
         ids.insert(mnt.account_id);
         ++verified;

@@ -317,11 +317,16 @@ static int parse_sfo_mem(const uint8_t *buf, size_t size, sfo_info_t *info) {
             memcpy(&info->blocks, val, 4);
         else if (strcmp(key, "PARAMS") == 0 || strcmp(key, "USER_PARAM") == 0) {
             if (n >= 4) memcpy(&info->user_param, val, 4);
+            if (strcmp(key, "PARAMS") == 0 && n >= 8 && !info->uid_offset) {
+                memcpy(&info->user_id, val + 4, 4); info->uid_offset = (uint32_t)val_pos + 4;
+            }
         }
-        else if (strcmp(key, "ACCOUNT_ID") == 0 && n >= 8)
-            memcpy(&info->account_id, val, 8);
-        else if (strcmp(key, "USER_ID") == 0 && n >= 4)
-            memcpy(&info->user_id, val, 4);
+        else if (strcmp(key, "ACCOUNT_ID") == 0 && n >= 8) {
+            memcpy(&info->account_id, val, 8); info->aid_offset = (uint32_t)val_pos;
+        }
+        else if (strcmp(key, "USER_ID") == 0 && n >= 4) {
+            memcpy(&info->user_id, val, 4); info->uid_offset = (uint32_t)val_pos;
+        }
         else if (strcmp(key, "FORMAT") == 0)
             snprintf(info->format, sizeof(info->format), "%.*s", (int)n, (const char *)val);
         else if (strcmp(key, "SAVEDATA_LIST_PARAM") == 0 && n >= 4) {
@@ -1327,6 +1332,8 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     out->sfo_zeroed = (sfo_ret == -2) && !sfo_from_blob;
     out->from_blob = sfo_from_blob;
     out->account_id = sfo_info.account_id;
+    out->user_id = sfo_info.user_id;
+    out->owner_fields_known = sfo_info.uid_offset != 0 && sfo_info.aid_offset != 0;
     snprintf(out->title_id, sizeof(out->title_id), "%s", sfo_info.title_id);
     snprintf(out->main_title, sizeof(out->main_title), "%s", sfo_info.main_title);
     snprintf(out->mount_point, sizeof(out->mount_point), "%s", g_mount_point);
