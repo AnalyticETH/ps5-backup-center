@@ -27,6 +27,7 @@ struct RestoreSaveRequest {
     bool check_only = false;  // vérification seule : chaque image est lue puis démontée, rien n'est importé
     std::string state_dir;    // pour la copie de sécurité
     std::string transaction_id;
+    std::string expected_receiving_state;
     std::function<bool()> window_valid;
     bool verified_transaction = false;
 };

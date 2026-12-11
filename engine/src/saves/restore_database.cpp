@@ -1,12 +1,17 @@
 #include "saves/restore_database.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
 
 #include "core/fs.hpp"
+#include "core/util.hpp"
+#include "saves/restore_transaction.hpp"
+#include "saves/source_selection.hpp"
+#include "sync_profiles.hpp"
 #include "sqlite3.h"
 
 namespace pbc::saves {
@@ -88,6 +93,31 @@ bool replacement_valid(sqlite3* db, const std::string& title, const Json& replac
     }
     return true;
 }
+bool supported_schema(sqlite3* db) {
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='savedata' COLLATE NOCASE", -1, &statement, nullptr) != SQLITE_OK) return false;
+    const int triggers = sqlite3_step(statement); sqlite3_finalize(statement);
+    if (triggers != SQLITE_DONE) return false;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table'", -1, &statement, nullptr) != SQLITE_OK) return false;
+    bool ok = true; int result;
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        const auto* table_text = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
+        if (!table_text) { ok = false; break; }
+        const std::string table(table_text);
+        if (!safe_column(table)) { ok = false; break; }
+        const auto query = "PRAGMA foreign_key_list(" + table + ")"; sqlite3_stmt* keys = nullptr;
+        if (sqlite3_prepare_v2(db, query.c_str(), -1, &keys, nullptr) != SQLITE_OK) { ok = false; break; }
+        int key;
+        while ((key = sqlite3_step(keys)) == SQLITE_ROW) {
+            const auto* reference = reinterpret_cast<const char*>(sqlite3_column_text(keys, 2));
+            if (!reference || sqlite3_stricmp(table.c_str(), "savedata") == 0 || sqlite3_stricmp(reference, "savedata") == 0) { ok = false; break; }
+        }
+        if (key != SQLITE_DONE) ok = false;
+        sqlite3_finalize(keys); if (!ok) break;
+    }
+    if (result != SQLITE_DONE) ok = false;
+    sqlite3_finalize(statement); return ok;
+}
 }  // namespace
 
 bool restore_database_snapshot(const std::string& source, const std::string& destination, std::string& error) {
@@ -114,6 +144,47 @@ bool restore_database_rows(const std::string& database, const std::string& title
     if (!ok) error = "save database rows unreadable";
     return ok;
 }
+bool restore_database_preflight(const std::string& database, std::string& error) {
+    sqlite3* db = nullptr;
+    bool ok = sqlite3_open_v2(fs::host(database).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK;
+    if (ok) ok = supported_schema(db);
+    sqlite3_stmt* check = nullptr;
+    if (ok) ok = sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &check, nullptr) == SQLITE_OK;
+    if (ok) {
+        ok = sqlite3_step(check) == SQLITE_ROW;
+        const auto* result = ok ? reinterpret_cast<const char*>(sqlite3_column_text(check, 0)) : nullptr;
+        ok = result && std::string(result) == "ok" && sqlite3_step(check) == SQLITE_DONE;
+    }
+    if (check) sqlite3_finalize(check);
+    if (db && sqlite3_close(db) != SQLITE_OK) ok = false;
+    if (!ok) error = "save database schema/integrity needs reviewed platform support";
+    return ok;
+}
+
+bool restore_database_owner(const Json& value, std::uint64_t account, std::uint32_t user) {
+    if (!value.is_array() || !value.size()) return false;
+    for (const auto& row : value.items()) {
+        if (row["account_id"]["type"].as_int() != SQLITE_INTEGER || row["user_id"]["type"].as_int() != SQLITE_INTEGER ||
+            row["account_id"]["value"].as_string() != std::to_string(std::bit_cast<std::int64_t>(account)) ||
+            row["user_id"]["value"].as_string() != std::to_string(user)) return false;
+    }
+    return true;
+}
+bool restore_save_state(const std::string& user, const std::string& title, bool ps4, Json& state, std::string& error) {
+    if (!sync_profiles::valid_user(user) || !valid_save_component(title)) { error = "invalid save state identity"; return false; }
+    const auto database = std::string("/system_data/") + (ps4 ? "savedata/" : "savedata_prospero/") + user + "/db/user/savedata.db";
+    const auto images = "/user/home/" + user + (ps4 ? "/savedata/" : "/savedata_prospero/") + title;
+    const auto meta = "/user/home/" + user + (ps4 ? "/savedata_meta/user/" : "/savedata_prospero_meta/user/") + title;
+    Json before, after;
+    if (!restore_database_rows(database, title, before, error)) return false;
+    const auto image_signature = restore_tree_signature(images, error), meta_signature = restore_tree_signature(meta, error);
+    if (image_signature.empty() || meta_signature.empty() || !restore_database_rows(database, title, after, error) || before.dump() != after.dump()) {
+        if (error.empty()) error = "save database changed while capturing state";
+        return false;
+    }
+    state = Json::object(); state.set("version", 1); state.set("images", image_signature); state.set("metadata", meta_signature); state.set("database", before);
+    const auto text = state.dump(); Sha256 hash; hash.add(text.data(), text.size()); state.set("fingerprint", hash.hex()); return true;
+}
 
 bool restore_database_apply(const std::string& database, const std::string& title,
                            const Json& expected, const Json& replacement, std::string& error) {
@@ -124,7 +195,7 @@ bool restore_database_apply(const std::string& database, const std::string& titl
     }
     sqlite3_busy_timeout(db, 1000);
     bool ok = sqlite3_exec(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK &&
-              replacement_valid(db, title, replacement);
+              supported_schema(db) && replacement_valid(db, title, replacement);
     Json current;
     if (ok) ok = rows(db, title, current) && current.dump() == expected.dump();
     sqlite3_stmt* st = nullptr;

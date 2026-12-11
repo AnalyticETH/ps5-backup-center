@@ -29,6 +29,16 @@ fi
     "$build_dir/sha256.o" -lsqlite3 \
     -o "$build_dir/restore_transaction_test"
 "$build_dir/restore_transaction_test" "$build_dir/console"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/verified_restore_preflight_test.cpp" "$root/engine/src/saves/verified_restore.cpp" \
+    "$root/engine/src/saves/restore_transaction.cpp" "$root/engine/src/saves/restore_database.cpp" \
+    "$root/engine/src/saves/restore_state.cpp" "$root/engine/src/saves/source_selection.cpp" \
+    "$root/engine/src/accounts/accounts.cpp" \
+    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/verified_restore_preflight_test"
+"$build_dir/verified_restore_preflight_test" "$build_dir/preflight-console"
 
 link_gc="-Wl,--gc-sections"
 if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi

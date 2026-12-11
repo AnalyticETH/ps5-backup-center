@@ -18,6 +18,13 @@ a compare-and-replace transaction; unrelated title rows are not replaced.
 Inspection, backups, imports and recovery share an operation lock across their
 complete sequences, in addition to the core's individual mount-call lock.
 
+Check-only runs the same private ownership reconstruction, database preparation,
+content and complete-slot checks before reporting success. It rechecks the idle
+window and receiving state, removes its disposable prepared work, and never
+installs a live file. Savedata triggers and incoming/outgoing foreign keys need
+reviewed platform support and are rejected during both preflight and row commit,
+including schemas that spell the table name with different letter case.
+
 Interrupted live restores are not requeued by the generic worker. Journals are
 reconciled separately. Recovery requires an idle sync window and recorded
 before/after content with no unexpected receiving changes. It is attempted at

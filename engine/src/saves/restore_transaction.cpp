@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
+#include <map>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -203,6 +205,74 @@ bool restore_snapshot_tree(const std::string& from, const std::string& to, Json&
     if (::closedir(dir) != 0) ok = false;
     if (!ok && error.empty()) error = "save directory changed during snapshot";
     return ok;
+}
+
+namespace {
+bool inspect_restore_tree(const std::string& from, const std::string& relative, unsigned depth,
+                          const std::function<bool(const std::string&, const std::string&, const struct stat&)>& file,
+                          std::string& error) {
+    if (depth > 16) { error = "save directory nesting limit exceeded"; return false; }
+    Parent parent(from);
+    const int fd = parent.fd < 0 ? -1 : ::openat(parent.fd, parent.leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    DIR* dir = fd < 0 ? nullptr : ::fdopendir(fd);
+    if (!dir && fd >= 0) ::close(fd);
+    if (!dir) { if (errno == ENOENT) return true; error = "save directory unreadable"; return false; }
+    bool ok = true;
+    for (;;) {
+        errno = 0;
+        const dirent* entry = ::readdir(dir);
+        if (!entry) { if (errno) ok = false; break; }
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        const auto source = fs::join(from, name), rel = relative.empty() ? name : fs::join(relative, name);
+        struct stat st{};
+        if (::fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
+        if (S_ISDIR(st.st_mode)) ok = inspect_restore_tree(source, rel, depth + 1, file, error);
+        else if (S_ISREG(st.st_mode)) ok = file(source, rel, st);
+        else { error = "unsupported save file type"; ok = false; }
+        if (!ok) break;
+    }
+    if (::closedir(dir) != 0) ok = false;
+    if (!ok && error.empty()) error = "save directory changed during inspection";
+    return ok;
+}
+}  // namespace
+
+bool restore_tree_bytes(const std::string& from, std::uint64_t& bytes, std::string& error) {
+    return inspect_restore_tree(from, "", 0, [&](const std::string&, const std::string&, const struct stat& metadata) {
+        if (metadata.st_size < 0 || bytes > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(metadata.st_size)) {
+            error = "save snapshot size overflow"; return false;
+        }
+        bytes += static_cast<std::uint64_t>(metadata.st_size); return true;
+    }, error);
+}
+
+bool restore_workspace(const std::string& state_dir, std::uint64_t bytes, std::string& error) {
+    fs::Space space;
+    if (bytes > (std::numeric_limits<std::uint64_t>::max() - (1ull << 30)) / 4 ||
+        !fs::space(fs::host(state_dir), space) || space.free < bytes * 4 + (1ull << 30)) {
+        error = "insufficient console workspace for prepared restore and recovery"; return false;
+    }
+    return true;
+}
+
+std::string restore_tree_signature(const std::string& from, std::string& error) {
+    Parent parent(from); struct stat directory{};
+    if (parent.fd < 0 || ::fstatat(parent.fd, parent.leaf.c_str(), &directory, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return "absent";
+        error = "save state directory unreadable"; return {};
+    }
+    if (!S_ISDIR(directory.st_mode)) { error = "save state directory is linked or invalid"; return {}; }
+    std::map<std::string, Json> records;
+    if (!inspect_restore_tree(from, "", 0, [&](const std::string& source, const std::string& relative, const struct stat& metadata) {
+        const auto hash = restore_file_hash(source); if (hash.empty()) { error = "save state file unreadable"; return false; }
+        Json file = Json::object(); file.set("sha256", hash); file.set("mode", static_cast<std::int64_t>(metadata.st_mode & 07777));
+        file.set("uid", static_cast<std::int64_t>(metadata.st_uid)); file.set("gid", static_cast<std::int64_t>(metadata.st_gid)); records.emplace(relative, file); return true;
+    }, error)) return {};
+    struct stat after{};
+    if (::fstatat(parent.fd, parent.leaf.c_str(), &after, AT_SYMLINK_NOFOLLOW) != 0 || after.st_ino != directory.st_ino || after.st_dev != directory.st_dev) { error = "save state directory changed"; return {}; }
+    Json entries = Json::object(); for (const auto& [name, value] : records) entries.set(name, value);
+    const auto text = entries.dump(); Sha256 hash; hash.add(text.data(), text.size()); return hash.hex();
 }
 
 bool restore_write_journal(const std::string& path, const Json& value, std::string& error) {

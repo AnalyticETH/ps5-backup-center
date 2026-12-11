@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "sqlite3.h"
@@ -275,9 +276,62 @@ void database_tests() {
     check(!restore_database_apply("/database/savedata.db", "PPSA00001", before, malformed, error), "missing database fields rejected");
     check(restore_database_rows("/database/savedata.db", "PPSA00001", current, error) && current.dump() == before.dump(), "invalid replacements leave database intact");
 }
+void schema_tests() {
+    for (const std::string shape : {"delete_trigger", "insert_trigger", "update_trigger", "mixed_trigger", "incoming_fk", "outgoing_fk", "unrelated_trigger", "unrelated_fk"}) {
+        const auto path = "/schema/" + shape + ".db";
+        check(pbc::fs::mkdirs(pbc::fs::host("/schema")), "schema fixture directory");
+        const bool mixed = shape == "mixed_trigger" || shape == "outgoing_fk";
+        const std::string table = mixed ? "SaveData" : "savedata";
+        std::string sql = "CREATE TABLE unrelated(id INTEGER PRIMARY KEY,value INTEGER);INSERT INTO unrelated VALUES(1,0);";
+        sql += "CREATE TABLE " + table + "(id INTEGER PRIMARY KEY,title_id TEXT,dir_name TEXT,owner INTEGER" +
+            (shape == "outgoing_fk" ? ",FOREIGN KEY(owner) REFERENCES unrelated(id) ON DELETE CASCADE" : "") + ");";
+        sql += "INSERT INTO " + table + " VALUES(1,'PPSA00001','slot',1);INSERT INTO " + table + " VALUES(2,'PPSA00002','slot',1);";
+        if (shape.find("trigger") != std::string::npos) {
+            const auto event = shape == "insert_trigger" ? "INSERT" : shape == "update_trigger" ? "UPDATE" : "DELETE";
+            sql += "CREATE TRIGGER side_effect AFTER " + std::string(event) + " ON " + (shape == "unrelated_trigger" ? "unrelated" : table) + " BEGIN UPDATE unrelated SET value=value+1; END;";
+        }
+        if (shape == "incoming_fk" || shape == "unrelated_fk") {
+            sql += "CREATE TABLE dependent(owner INTEGER REFERENCES " + std::string(shape == "incoming_fk" ? "SAVEDATA" : "unrelated") + "(id) ON DELETE CASCADE);INSERT INTO dependent VALUES(1);";
+        }
+        sqlite3* db = nullptr;
+        check(sqlite3_open(pbc::fs::host(path).c_str(), &db) == SQLITE_OK && sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "schema side-effect fixture");
+        sqlite3_close(db);
+        std::string error; Json before, unrelated;
+        check(restore_database_rows(path, "PPSA00001", before, error) && restore_database_rows(path, "PPSA00002", unrelated, error), "read schema fixture rows");
+        const auto hash = restore_file_hash(path);
+        const bool supported = shape == "unrelated_trigger" || shape == "unrelated_fk";
+        check(restore_database_preflight(path, error) == supported, "preflight rejects savedata side effects regardless of identifier case");
+        check(restore_database_apply(path, "PPSA00001", before, before, error) == supported, "row replacement cannot bypass schema side-effect rejection");
+        Json current;
+        check(restore_database_rows(path, "PPSA00002", current, error) && current.dump() == unrelated.dump(), "unrelated title rows survive schema preflight and commit checks");
+        if (!supported) check(hash == restore_file_hash(path), "rejected schemas leave every database byte unchanged");
+    }
+    write("/schema/corrupt.db", "not a SQLite database"); std::string error;
+    check(!restore_database_preflight("/schema/corrupt.db", error), "unreadable database integrity cannot pass preflight");
+}
+void receiving_state_tests() {
+    const std::string database = "/system_data/savedata_prospero/00000001/db/user/savedata.db";
+    std::string error;
+    check(restore_database_snapshot("/database/savedata.db", database, error), "receiving-state database fixture");
+    const std::string image = "/user/home/00000001/savedata_prospero/PPSA00001/sdimg_slot";
+    write(image, "encrypted fixture");
+    write("/user/home/00000001/savedata_prospero_meta/user/PPSA00001/slot_icon0.png", "metadata");
+    Json before, after;
+    check(restore_save_state("00000001", "PPSA00001", false, before, error), "capture receiving content and exact database rows");
+    sqlite3* db = nullptr;
+    check(sqlite3_open(pbc::fs::host(database).c_str(), &db) == SQLITE_OK, "open receiving-state database");
+    check(sqlite3_exec(db, "UPDATE savedata SET detail='changed after safety backup' WHERE title_id='PPSA00001'", nullptr, nullptr, nullptr) == SQLITE_OK, "simulate receiving database change"); sqlite3_close(db);
+    check(restore_save_state("00000001", "PPSA00001", false, after, error) && before["images"].as_string() == after["images"].as_string() && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "unchanged content cannot hide changed database registration");
+    before = after;
+    check(::chmod(pbc::fs::host(image).c_str(), 0400) == 0 && restore_save_state("00000001", "PPSA00001", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "receiving permission changes invalidate a reviewed state");
+    check(restore_save_state("00000001", "PPSA00009", false, before, error) && before["images"].as_string() == "absent" && before["database"].size() == 0, "empty destination has explicit absence evidence");
+    write("/user/home/00000001/savedata_prospero/PPSA00009/sdimg_new", "new local save");
+    check(restore_save_state("00000001", "PPSA00009", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "new receiving data invalidates an absence snapshot");
+    check(!restore_workspace("/", std::numeric_limits<std::uint64_t>::max(), error), "workspace accounting rejects overflow before copying");
+}
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
-    selection(); transactions(); recovery_copy_races(); recovery_entry_identity(); copies(); database_tests();
+    selection(); transactions(); recovery_copy_races(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests();
     std::cout << "restore transaction regression tests passed\n";
 }

@@ -27,6 +27,9 @@ bool restore_copy_verified(const std::string& from, const std::string& to, std::
                            const std::string& expected_hash = {});
 std::string restore_file_hash(const std::string& path);
 bool restore_snapshot_tree(const std::string& from, const std::string& to, Json& files, std::string& error);
+bool restore_tree_bytes(const std::string& from, std::uint64_t& bytes, std::string& error);
+bool restore_workspace(const std::string& state_dir, std::uint64_t bytes, std::string& error);
+std::string restore_tree_signature(const std::string& from, std::string& error);
 bool restore_write_journal(const std::string& path, const Json& value, std::string& error);
 bool restore_read_journal(const std::string& path, Json& value, std::string& error);
 bool restore_rename_preserved(const std::string& from, const std::string& to, std::string& error);
