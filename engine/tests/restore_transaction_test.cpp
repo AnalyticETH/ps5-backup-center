@@ -208,6 +208,23 @@ void recovery_copy_races() {
     check(!snapshot.recover(guards, error) && corrupted && read("/recovery-snapshot/live/save") == "after", "copied snapshot must still match the journal hash after initial checks");
     check(restore_recovery_status("/recovery-snapshot")["incoming_paused"].as_bool(), "snapshot verification failure cannot replay automatically");
 }
+void metadata_conflicts() {
+    for (const bool existed : {false, true}) for (const bool after_commit : {false, true}) {
+        if (!existed && !after_commit) continue;
+        const auto root = std::string("/attribute-conflicts/") + (existed ? "existing-" : "new-") + (after_commit ? "recover" : "commit");
+        const auto target = root + "/live/save";
+        if (existed) { write(target, "before"); check(::chmod(pbc::fs::host(target).c_str(), 0644) == 0, "initial receiving permission"); }
+        write(root + "/stage/save", "after"); std::string error;
+        RestoreTransaction transaction(root + "/transaction"); check(transaction.prepare({{target, root + "/stage/save"}}, error), "prepare permission conflict");
+        RestoreGuards guards; guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
+        if (after_commit) check(!transaction.commit(guards, error) && read(target) == "after", "leave uncertain restore before later permission change");
+        check(::chmod(pbc::fs::host(target).c_str(), 0600) == 0, "simulate later permission-only receiving change");
+        RestoreTransaction restarted(root + "/transaction"); check(restarted.load(error), "reload permission conflict across restart"); guards.verify = [] { return true; };
+        check(!(after_commit ? restarted.recover(guards, error) : restarted.commit(guards, error)), "same file bytes cannot authorize overwriting later permissions");
+        struct stat metadata{}; check(::lstat(pbc::fs::host(target).c_str(), &metadata) == 0 && (metadata.st_mode & 0777) == 0600 && read(target) == (after_commit ? "after" : "before"), "preserve later permissions and contents without a live replacement");
+    }
+
+}
 void recovery_entry_identity() {
     std::string error;
     write("/same-leaf/staged/a", "first image"); write("/same-leaf/staged/b", "second image");
@@ -366,6 +383,6 @@ void identity_tests() {
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
-    selection(); transactions(); recovery_copy_races(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests(); identity_tests();
+    selection(); transactions(); recovery_copy_races(); metadata_conflicts(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests(); identity_tests();
     std::cout << "restore transaction regression tests passed\n";
 }
