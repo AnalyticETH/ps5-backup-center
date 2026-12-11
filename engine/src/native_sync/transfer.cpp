@@ -54,12 +54,14 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
     if (!pull) {
         if (!ops.archive(row, "source", token, source, error) || source["console_id"].as_string() != console ||
             !archive_shape(source, row, false) || !ops.verify_archive(source, error)) {
-            if (error.empty()) error = "source archive verification failed"; return false;
+            if (error.empty()) error = "source archive verification failed";
+            return false;
         }
         if (action == "publish") {
             Json shared;
             if (!ops.publish_archive(source, token, shared, error) || shared["console_id"].as_string() != console || !archive_shape(shared, row, false) || !ops.verify_archive(shared, error)) {
-                if (error.empty()) error = "depot upload verification failed"; return false;
+                if (error.empty()) error = "depot upload verification failed";
+                return false;
             }
             journal.set("source_private", source); source = shared;
         } else if (!archive_member(depot.snapshot()["profiles"], row["depot"]["archive"], row["profile_id"].as_string()) || !ops.verify_archive(row["depot"]["archive"], error)) return false;
@@ -70,14 +72,16 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
             source["platform"].as_string() != row["platform"].as_string() || source["title_id"].as_string() != row["title_id"].as_string() ||
             !ops.verify_archive(source, error)) { if (error.empty()) error = "incoming archive invalid"; return false; }
         if (!ops.archive(row, "receiving-safety", token, safety, error) || safety["console_id"].as_string() != console || !archive_shape(safety, row, true) || !ops.verify_archive(safety, error)) {
-            if (error.empty()) error = "receiving safety archive verification failed"; return false;
+            if (error.empty()) error = "receiving safety archive verification failed";
+            return false;
         }
         if (!ops.idle() || !ops.window() || !ops.preflight(row, source, error)) return false;
     }
     // Preparation can take minutes. Re-inspect, then compare the full reviewed revision.
     Json refreshed;
     if (!ops.inspect(refreshed, error) || !plan_matches(reviewed, make_plan(console, depot.snapshot(), refreshed, preferences, decisions, ops.window()))) {
-        if (error.empty()) error = "save changed after archive preparation"; return false;
+        if (error.empty()) error = "save changed after archive preparation";
+        return false;
     }
     journal.set("row", row); journal.set("source", source); journal.set("receiving_safety", safety); journal.set("state", "prepared");
     if (!ops.journal(journal, error) || !ops.idle() || (pull && !ops.window())) return false;
