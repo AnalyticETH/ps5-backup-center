@@ -13,6 +13,7 @@ pbc::Engine* engine_roots[1] = {};
 pbc::store::FtpConfig connected_config;
 unsigned connections = 0;
 bool connection_fails = false;
+unsigned image_inspections = 0;
 std::function<void()> during_connection;
 void check(bool ok, const char* why) { if (!ok) { std::cerr << why << '\n'; std::exit(1); } }
 void write(const std::string& path, const std::string& value) {
@@ -35,6 +36,7 @@ std::unique_ptr<Store> smb(const FtpConfig& config, std::string& error) {
 }  // namespace store
 namespace saves {
 Json inspect_images(const std::vector<std::string>& paths, std::string&, const std::atomic<bool>*, const backup::ProgressFn&) {
+    ++image_inspections;
     Json images = Json::array();
     for (const auto& path : paths) {
         Json image = Json::object(); image.set("name", std::string(fs::basename(path))); image.set("fingerprint", restore_file_hash(path));
@@ -259,6 +261,25 @@ void run_case(const std::string& host_root, bool ps4, bool zero, const std::stri
     const auto source = plan(observed, false, false);
     check(healthy ? source["action"].as_string() == "publish" : source["blocker"].as_string() == "source_ownership_or_database_unverified",
         "unverified registration permits private backup but cannot publish as a healthy source");
+    if (healthy) {
+        const auto inspect = [&] {
+            Json current;
+            check((engine->*access(InspectAccess{}))(Json::object(), current, stop, error), "repeat production native inspection"); return current;
+        };
+        const auto previous_inspections = image_inspections; inspect();
+        check(image_inspections == previous_inspections, "supported matching cache avoids remounting unchanged save images");
+        const std::string path = "/state/native-sync/content-cache.json";
+        const auto key = std::string("00000001:") + (ps4 ? "PS4:" : "PS5:") + fixture.title;
+        Json cached; check(pbc::saves::restore_read_journal(path, cached, error), "read production inspection cache");
+        for (const Json& version : std::vector<Json>{Json(), false, true, "2", 0, 3, 2.5, 2.9, 1e100}) {
+            auto unsupported = cached, entry = cached[key]; entry.set("version", version); unsupported.set(key, entry);
+            check(pbc::saves::restore_write_journal(path, unsupported, error), "write unsupported cache version fixture");
+            const auto before = image_inspections; const auto refreshed = inspect();
+            check(image_inspections == before + 1 && refreshed["saves"][0]["ownership_verified"].as_bool() &&
+                  refreshed["saves"][0]["fingerprint"].as_string() == save["fingerprint"].as_string(), "unsupported cache versions trigger fresh inspection and retain valid save eligibility");
+            Json rebuilt; check(pbc::saves::restore_read_journal(path, rebuilt, error) && rebuilt[key]["version"].as_number(-1) == 2, "fresh inspection replaces unsupported cache metadata");
+        }
+    }
 }
 }  // namespace
 

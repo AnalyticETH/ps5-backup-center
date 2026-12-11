@@ -122,7 +122,7 @@ bool inspect_archive(store::Store& storage, const Json& reference, const std::at
     }
     saves::SaveSource selected;
     if (reference["absent"].as_bool()) {
-        if (manifest["format"].as_string() != "pbc-native-absence" || manifest["version"].as_int() != 1 ||
+        if (manifest["format"].as_string() != "pbc-native-absence" || manifest["version"].as_number(-1) != 1 ||
             manifest["user_id"].as_string() != reference["source_user_id"].as_string() || manifest["title_id"].as_string() != reference["title_id"].as_string() ||
             manifest["platform"].as_string() != reference["platform"].as_string() || !manifest["database_rows"].is_array() || manifest["database_rows"].size() != 0) {
             error = "absence archive does not prove the selected receiving save was absent"; return false;

@@ -230,6 +230,24 @@ void reconciliation_clock_rollback() {
     check(test.status()["last_reconciliation"].as_int() == 10, "wall time is display evidence and cannot stall reconciliation"); test.controller->stop();
 }
 
+void unsupported_state_versions() {
+    unsigned cases = 0;
+    for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
+        Lifecycle test("state-version-" + std::to_string(cases++)); std::string error;
+        auto state = Json::object(), config = Json::object(); config.set("enabled", true); config.set("remote_id", "smb-old"); config.set("depot_root", test.root);
+        state.set("version", version); state.set("config", config);
+        const auto path = test.directory + "/native-sync/state.json";
+        check(pbc::saves::restore_write_journal(path, state, error), "persist unsupported controller state fixture");
+        test.controller = std::make_unique<Controller>(test.directory, c1, test.hooks());
+        const bool started = test.controller->start(error);
+        if (started) test.controller->stop();
+        check(!started, "unsupported controller state versions cannot resume background work");
+        Json retained;
+        check(pbc::saves::restore_read_journal(path, retained, error) && retained.dump() == state.dump(), "rejected controller state remains available for reviewed recovery");
+        check(test.configured == 0 && test.inspections == 0 && test.reconciled == 0 && test.restores == 0, "unsupported state cannot invoke configuration, transfer or reconciliation callbacks");
+    }
+}
+
 void queued_command_restart() {
     Lifecycle test("queued-restart"); std::string error;
     Depot depot(*test.backend, test.root); check(depot.initialize(error) && depot.acquire(token1, c1, 1, error), "seed interrupted ownership for restart");
@@ -509,7 +527,7 @@ void stale_preferences_do_not_replace_newer_choices() {
 
 int main(int argc, char** argv) {
     check(argc == 2, "lifecycle fixture root required"); pbc::fs::set_host_root(argv[1]); check(pbc::fs::mkdirs(pbc::fs::host("/")), "lifecycle fixture directory");
-    blocked_inspection_session(); accepted_command_reconciliation(); interrupted_reconciliation(); destination_isolation(); stalled_game_observation(); reconciliation_clock_rollback(); queued_command_restart(); destination_entry_reconfiguration(); private_archive_move_preserves_depot_floor();
+    blocked_inspection_session(); accepted_command_reconciliation(); interrupted_reconciliation(); destination_isolation(); stalled_game_observation(); reconciliation_clock_rollback(); unsupported_state_versions(); queued_command_restart(); destination_entry_reconfiguration(); private_archive_move_preserves_depot_floor();
     stale_profile_confirmation_after_rollback(); reconciliation_preserves_generation_floor();
     failed_inspection_preserves_generation_floor(false); failed_inspection_preserves_generation_floor(true);
     for (const auto& operation : {"start", "profiles", "inventory"}) acquisition_observation_preserves_generation_floor(operation);

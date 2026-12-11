@@ -233,6 +233,19 @@ void archives() {
     check(verify_archive(*storage, absent, stop, error) && copy_archive(*storage, absent, "/archives/absence-copy", stop, copied, error) &&
           verify_archive(*storage, copied, stop, error), "protecting an absence safety archive preserves verification and immutable copy");
     check(storage->read_small("/archives/absence-copy/protected", regular_text) && regular_text == protection, "absence safety copy retains the protection marker");
+    unsigned unsupported_absences = 0;
+    const auto publish_absence = [&] {
+        write("/archives/absence/manifest.json", absence.dump()); write("/archives/absence/complete", digest(absence.dump()) + "\n");
+        absent.set("archive_sha256", digest(absence.dump()));
+    };
+    for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
+        absence.set("version", version); publish_absence();
+        const auto destination = "/archives/unsupported-absence-" + std::to_string(unsupported_absences++);
+        check(!verify_archive(*storage, absent, stop, error) && !copy_archive(*storage, absent, destination, stop, copied, error) &&
+              !pbc::fs::exists(pbc::fs::host(destination)), "unsupported absence schema cannot prove a receiving safety snapshot or create an archive copy");
+    }
+    absence.set("version", 1); publish_absence();
+    check(verify_archive(*storage, absent, stop, error), "supported absence schema remains independently verifiable after rejection");
     write("/archives/absence/lecture.json", lecture_text);
     check(!verify_archive(*storage, absent, stop, error), "inspection sidecars remain limited to PBCK save-image archives");
     check(storage->remove("/archives/absence/lecture.json"), "remove invalid absence inspection sidecar");

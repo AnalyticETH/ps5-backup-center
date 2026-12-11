@@ -274,7 +274,7 @@ bool Engine::native_sync_inspect(const Json&, Json& result, const std::atomic<bo
                 const bool state_known = saves::restore_save_state(account.user_id, title.name, ps4, before_state, state_error);
                 const auto key = account.user_id + std::string(":") + platform + ":" + title.name;
                 Json version;
-                if (detail.empty() && !raw.empty() && cached[key]["raw"].as_string() == raw && cached[key]["version"].as_int() == 2) version = cached[key]["images"];
+                if (detail.empty() && !raw.empty() && cached[key]["raw"].as_string() == raw && cached[key]["version"].as_number(-1) == 2) version = cached[key]["images"];
                 else if (detail.empty()) version = saves::inspect_images(images, detail, &stop);
                 if (!detail.empty() || version.size() != images.size() || raw_signature(directory, detail) != raw) { uncertain(platform, title.name, detail.empty() ? "save changed during inspection" : detail); continue; }
                 Json item = Json::object(); item.set("user_id", account.user_id); item.set("platform", platform); item.set("title_id", title.name);

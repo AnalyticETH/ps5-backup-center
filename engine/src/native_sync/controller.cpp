@@ -100,7 +100,7 @@ bool Controller::start(std::string& error) {
     struct stat st{};
     const std::string path = fs::join(dir_, "state.json");
     if (::lstat(fs::host(path).c_str(), &st) == 0) {
-        if (!saves::restore_read_journal(path, state_, error) || state_["version"].as_int() != 1 || !state_["config"].is_object()) return false;
+        if (!saves::restore_read_journal(path, state_, error) || state_["version"].as_number(-1) != 1 || !state_["config"].is_object()) return false;
         config_ = state_["config"];
     } else if (errno != ENOENT) { error = "native-sync state unreadable"; return false; }
     runtime_.load(state_["runtime"]); game_ = Json(); game_seen_ = {}; ++game_epoch_; window_id_.clear(); reconcile_after_ = {};
