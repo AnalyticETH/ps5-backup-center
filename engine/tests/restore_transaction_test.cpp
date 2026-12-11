@@ -122,6 +122,41 @@ void transactions() {
         check(restarted.recover(guards, err) && !db_installed && read(root + "/live/a") == "before", "reconcile both sides of database commit uncertainty");
     }
 }
+void journal_versions() {
+    const std::vector<std::string> versions = {"1", "1.0", "1.5", "1.999", "2", "0", "-1", "\"1\"", "true", "null", "missing"};
+    for (const bool recovering : {false, true}) for (std::size_t i = 0; i < versions.size(); ++i) {
+        const auto state = "/journal-versions/" + std::string(recovering ? "recover-" : "commit-") + std::to_string(i);
+        const auto directory = state + "/restore-transactions/transaction", target = state + "/live/save";
+        write(target, "before"); write(state + "/stage/save", "after");
+        std::string error; RestoreTransaction transaction(directory);
+        check(transaction.prepare({{target, state + "/stage/save"}}, error), "prepare versioned production journal");
+        RestoreGuards guards; guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
+        if (recovering) check(!transaction.commit(guards, error) && read(target) == "after", "leave a versioned journal requiring recovery");
+        guards.verify = [] { return true; };
+        std::string encoded = transaction.journal().dump();
+        const std::string header = "\"version\":1,";
+        const auto at = encoded.find(header); check(at != std::string::npos, "locate production version header");
+        encoded.replace(at, header.size(), versions[i] == "missing" ? "" : "\"version\":" + versions[i] + ",");
+        write(directory + "/transaction.json", encoded);
+        RestoreTransaction restarted(directory);
+        const bool supported = i < 2;
+        const bool loaded = restarted.load(error);
+        check(loaded == supported, "only exact numeric version one journals may authorize commit or recovery");
+        const Json status = restore_recovery_status(state);
+        check(status["incoming_paused"].as_bool() == !supported &&
+              status["reconciliation_required"].as_bool() == (!supported || recovering), "unsupported journal versions require review and pause incoming saves");
+        check(restore_incoming_allowed(state, error) == (supported && !recovering), "prepared unsupported schemas cannot bypass the incoming gate");
+        if (supported) {
+            check(recovering ? restarted.recover(guards, error) : restarted.commit(guards, error), "supported version one journals retain commit and recovery behavior");
+            check(read(target) == (recovering ? "before" : "after"), "supported journal performs the requested guarded transition");
+        } else {
+            check(read(target) == (recovering ? "after" : "before") && read(directory + "/transaction.json") == encoded,
+                  "rejected versions preserve live bytes and the journal for review");
+            check(read(directory + "/before/0") == "before" && read(directory + "/prepared/0") == "after",
+                  "rejected versions preserve receiving snapshots and prepared files");
+        }
+    }
+}
 void recovery_copy_races() {
     for (const bool existed : {true, false}) for (const std::string change : {"content", "identity", "removed", "linked"}) {
         const std::string state = "/recovery-races/" + std::string(existed ? "existing-" : "new-") + change;
@@ -349,6 +384,6 @@ void receiving_state_tests() {
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
-    selection(); transactions(); recovery_copy_races(); metadata_conflicts(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests();
+    selection(); transactions(); journal_versions(); recovery_copy_races(); metadata_conflicts(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests();
     std::cout << "restore transaction regression tests passed\n";
 }

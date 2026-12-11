@@ -337,7 +337,7 @@ bool RestoreTransaction::persist(std::string& error) {
 
 bool RestoreTransaction::load(std::string& error) {
     if (!absolute_path(dir_) || !restore_read_journal(fs::join(dir_, "transaction.json"), journal_, error) ||
-        journal_["format"].as_string() != "pbc-save-restore" || journal_["version"].as_int() != 1 || !journal_["files"].is_array()) {
+        journal_["format"].as_string() != "pbc-save-restore" || journal_["version"].as_number(-1) != 1 || !journal_["files"].is_array()) {
         error = "invalid restore transaction journal"; return false;
     }
     const std::set<std::string> states = {"prepared", "committing", "verified", "recovering", "recovered"};
