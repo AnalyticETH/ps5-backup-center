@@ -51,6 +51,7 @@ typedef struct {
     const char *dir_name;
     const char *stage_root;      /* optional prepared files/database, no live install */
     int strict_owner;            /* refuse ownership fallbacks before installing */
+    int allow_confirmed_zero;    /* internal validated test-profile path only */
 } gc_finish_options;
 
 typedef struct {
@@ -78,6 +79,7 @@ typedef struct {
     uint64_t account_id;
     uint32_t user_id;
     int owner_fields_known;
+    int owner_parameters_valid;
     int sfo_ok;                 /* param.sfo lisible */
     int sfo_zeroed;
     int from_blob;              /* lu dans le bloc PS5PARAM */

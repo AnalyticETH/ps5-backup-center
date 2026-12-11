@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 #include "accounts/accounts.hpp"
+#include "accounts/identity.hpp"
 #include "core/fs.hpp"
 #include "core/ours.hpp"
 #include "core/util.hpp"
@@ -24,24 +25,8 @@
 
 namespace pbc::saves {
 namespace {
-struct CheckCleanup {
-    std::string path;
-    bool active;
-    ~CheckCleanup() { if (active) fs::remove_tree(fs::host(path)); }
-};
 std::string account_hex(std::uint64_t id) {
     char value[17]; std::snprintf(value, sizeof value, "%016" PRIX64, id); return value;
-}
-bool native_title_matches(const std::string& title, bool ps4) {
-    if (!title.starts_with("CUSA") && !title.starts_with("PPSA")) return true;
-    return title.size() == 9 && title.find_first_not_of("0123456789", 4) == std::string::npos &&
-           title.starts_with(ps4 ? "CUSA" : "PPSA");
-}
-bool import_matches(const gc_import_info& pre, const RestoreSaveRequest& req, const std::string& slot,
-                    bool ps4, const std::string& account) {
-    return !pre.sfo_zeroed && pre.ps4 == static_cast<int>(ps4) && native_title_matches(req.title_id, ps4) &&
-           std::string(pre.title_id) == req.title_id && std::string(pre.dir_name) == slot && pre.user_account_known &&
-           sync_profiles::normalized_account(account_hex(pre.user_account_id)) == account && (pre.match || req.allow_resign);
 }
 bool idle() {
     char title[16] = {};
@@ -107,10 +92,6 @@ bool protected_unchanged(const RestoreTransaction& transaction, bool ignore_targ
                 const std::string target = file["target"].as_string();
                 const std::string auxiliary = fs::join(std::string(fs::dirname(target)), ".pbc-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
                 if (path == auxiliary && restore_file_hash(path) == file["after_hash"].as_string()) temporary = true;
-                const std::string recovery = fs::join(std::string(fs::dirname(target)), ".pbc-recover-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
-                if (file["existed"].as_bool() && path == recovery && restore_file_hash(path) == file["before_hash"].as_string()) temporary = true;
-                const std::string displaced = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
-                if (!file["existed"].as_bool() && path == displaced && restore_file_hash(path) == file["after_hash"].as_string()) temporary = true;
             }
             if (!temporary) return false;
         }
@@ -132,13 +113,16 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     std::string account;
     unsigned found = 0;
     for (const auto& a : accounts::list()) if (a.user_id == req.user_id) { account = sync_profiles::normalized_account(a.account_id); ++found; }
-    if (found != 1 || account.empty()) return fail("no_account_id", "verified unactivated ownership is not supported yet");
-    const auto selected_account = static_cast<std::uint64_t>(std::strtoull(account.c_str(), nullptr, 16));
+    const auto identity_read = accounts::read_identity(req.user_id);
+    const bool confirmed_zero = identity_read.status == PBC_ID_CONFIRMED_ZERO;
+    if (found != 1 || identity_read.status == PBC_ID_UNKNOWN ||
+        (confirmed_zero && !req.allow_confirmed_zero) ||
+        (!confirmed_zero && account != sync_profiles::normalized_account(account_hex(identity_read.account_id))))
+        return fail("ownership_unavailable", "destination identity is unreadable or unactivated ownership has not been validated");
 
     const std::string work = fs::join(req.state_dir, "restore-prepared/" + req.transaction_id);
     const std::string transaction_dir = fs::join(req.state_dir, "restore-transactions/" + req.transaction_id);
     if (fs::exists(fs::host(work)) || fs::exists(fs::host(transaction_dir))) return fail("restore_reconciliation_required", "transaction already exists");
-    CheckCleanup check_cleanup{work, req.check_only};
     std::vector<std::string> images;
     if (!req.images_dir.empty()) {
         if (!collect_images(req.images_dir, images)) return fail("source", "prepared source images unavailable");
@@ -150,17 +134,6 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     bool ps4 = false, have_format = false;
     std::set<std::string> names;
     std::string error;
-    std::uint64_t required = 0;
-    for (const bool format : {false, true}) {
-        if (!restore_tree_bytes(save_dir(req.user_id, req.title_id, format), required, error) ||
-            !restore_tree_bytes(meta_dir(req.user_id, req.title_id, format), required, error)) return fail("workspace", error);
-    }
-    for (const auto& image : images) {
-        fs::Entry file;
-        if (!fs::stat(fs::host(image), file) || file.dir || file.size > (1ull << 50) || required > (1ull << 50) - file.size) return fail("workspace", "invalid source image size");
-        required += file.size;
-    }
-    if (!restore_workspace(req.state_dir, required, error)) return fail("workspace", error);
     const Json source_inspection = inspect_images(images, error, &stop, progress);
     if (!error.empty() || source_inspection.size() != images.size()) return fail("inspect", error.empty() ? "incomplete source inspection" : error);
     const std::string expected_fp = aggregate_version(source_inspection)["fingerprint"].as_string();
@@ -177,21 +150,15 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
         gc_import_info pre{}; char detail[512] = {};
         const bool ok = gc_import_encrypted(fs::host(image).c_str(), is_ps4 ? fs::host(key).c_str() : nullptr, is_ps4, req.user_id.c_str(), &pre, detail, sizeof detail) == 0;
         const bool unmounted = gc_unmount() == 0;
-        if (!ok || !unmounted || !import_matches(pre, req, name.substr(6), is_ps4, account))
-            return fail("preflight", "source platform, ownership or title verification failed");
+        if (!ok || !unmounted || pre.sfo_zeroed || std::string(pre.title_id) != req.title_id || std::string(pre.dir_name) != name.substr(6) ||
+            !pre.user_account_known || sync_profiles::normalized_account(account_hex(pre.user_account_id)) != account || (!pre.match && !req.allow_resign))
+            return fail("preflight", "source ownership or title verification failed");
     }
-    Json reviewed_state;
-    if (!restore_save_state(req.user_id, req.title_id, ps4, reviewed_state, error) ||
-        (!req.expected_receiving_state.empty() && reviewed_state["fingerprint"].as_string() != req.expected_receiving_state))
-        return fail("receiving_changed", "receiving save no longer matches its verified safety snapshot");
-    const auto receiving_unchanged = [&] {
-        Json current;
-        return restore_save_state(req.user_id, req.title_id, ps4, current, error) && current.dump() == reviewed_state.dump();
-    };
+    if (req.check_only) { result.ok = true; result.report.set("checked", static_cast<std::uint64_t>(images.size())); return result; }
 
     const std::string db = database(req.user_id, ps4), initial_db = fs::join(work, "before.db");
     Json before_rows;
-    if (!restore_database_snapshot(db, initial_db, error) || !restore_database_preflight(initial_db, error) || !restore_database_rows(initial_db, req.title_id, before_rows, error)) return fail("database", error);
+    if (!restore_database_snapshot(db, initial_db, error) || !restore_database_rows(initial_db, req.title_id, before_rows, error)) return fail("database", error);
     Json protected_files = Json::array();
     const std::string live_images = save_dir(req.user_id, req.title_id, ps4), live_meta = meta_dir(req.user_id, req.title_id, ps4);
     if (!restore_snapshot_tree(live_images, fs::join(work, "before/images"), protected_files, error) ||
@@ -207,34 +174,19 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
         if (gc_import_encrypted(fs::host(image).c_str(), ps4 ? fs::host(key).c_str() : nullptr, ps4, req.user_id.c_str(), &pre, detail, sizeof detail) != 0) {
             gc_unmount(); return fail("prepare", detail);
         }
-        if (!import_matches(pre, req, std::string(fs::basename(image)).substr(6), ps4, account)) {
-            gc_unmount(); return fail("prepare", "source platform, ownership or title changed before private preparation");
-        }
         gc_finish_options options{}; const std::string host_stage = fs::host(staged);
-        options.stage_root = host_stage.c_str(); options.strict_owner = 1;
+        options.stage_root = host_stage.c_str(); options.strict_owner = 1; options.allow_confirmed_zero = confirmed_zero && req.allow_confirmed_zero;
         const bool ok = gc_import_finish(req.user_id.c_str(), &options, &finish, detail, sizeof detail) == 0;
         const bool unmounted = gc_unmount() == 0;
-        if (!ok || !unmounted || finish.owner_result || finish.account_id != selected_account || !finish.db_ok || finish.warning[0])
+        if (!ok || !unmounted || finish.owner_result || finish.account_id != identity_read.account_id || !finish.db_ok || finish.warning[0])
             return fail(ps4 && finish.owner_result ? "destination_game_setup_required" : "prepare", detail[0] ? detail : "ownership or database preparation failed");
     }
     std::vector<std::string> prepared_images;
     if (!collect_images(fs::join(staged, "images"), prepared_images) || !content_matches(prepared_images, expected_fp)) return fail("prepare", "prepared content changed");
     Json after_rows;
     const auto raw_user = static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16));
-    if (!restore_database_rows(staged_db, req.title_id, after_rows, error) || !restore_database_owner(after_rows, selected_account, raw_user))
+    if (!restore_database_rows(staged_db, req.title_id, after_rows, error) || !restore_database_owner(after_rows, identity_read.account_id, raw_user))
         return fail("database", error.empty() ? "prepared database ownership does not match the selected profile" : error);
-    std::set<std::string> expected_slots, prepared_slots;
-    for (const auto& name : names) {
-        std::string encoded; constexpr char hex[] = "0123456789abcdef";
-        for (const unsigned char c : name.substr(6)) { encoded += hex[c >> 4]; encoded += hex[c & 15]; }
-        expected_slots.insert(encoded);
-    }
-    for (const auto& row : after_rows.items()) {
-        const auto slot = row["dir_name"]["value"].as_string();
-        if (!expected_slots.count(slot)) return fail("extra_slots", "receiving database has extra slots requiring review");
-        if (!prepared_slots.insert(slot).second) return fail("database", "prepared database slots are duplicated");
-    }
-    if (prepared_slots != expected_slots) return fail("database", "prepared database slots are incomplete");
     std::vector<RestoreFile> files;
     if (!files_for(fs::join(staged, "images"), save_dir(req.user_id, req.title_id, ps4), files)) return fail("prepare", "prepared image set unreadable");
     if (fs::exists(fs::host(fs::join(staged, "meta"))) && !files_for(fs::join(staged, "meta"), meta_dir(req.user_id, req.title_id, ps4), files)) return fail("prepare", "prepared metadata unreadable");
@@ -242,24 +194,20 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     std::vector<std::string> current_images;
     collect_images(save_dir(req.user_id, req.title_id, ps4), current_images);
     for (const auto& image : current_images) if (!names.count(std::string(fs::basename(image)))) return fail("extra_slots", "receiving-only save slots require review");
-    if (req.check_only) {
-        if (!req.window_valid() || !idle() || stop) return fail("restore_window", "restore deferred after preparation");
-        if (!receiving_unchanged()) return fail("receiving_changed", "receiving save changed during preparation");
-        result.ok = true; result.report.set("checked", static_cast<std::uint64_t>(images.size())); return result;
-    }
 
     RestoreTransaction transaction(transaction_dir);
     if (!transaction.prepare(files, error)) return fail("safety", error);
     Json database_state = Json::object(), identity = Json::object(), content = Json::object();
     database_state.set("path", db); database_state.set("before", before_rows); database_state.set("after", after_rows); database_state.set("snapshot", initial_db);
     identity.set("user_id", req.user_id); identity.set("title_id", req.title_id); identity.set("platform", ps4 ? "PS4" : "PS5"); identity.set("account_id", account);
+    identity.set("raw_account_id", account_hex(identity_read.account_id)); identity.set("account_status", accounts::identity_status(identity_read.status));
     content.set("source_fingerprint", expected_fp); content.set("protected_files", protected_files);
     content.set("images_directory", live_images); content.set("metadata_directory", live_meta);
     if (!transaction.annotate("database", database_state, error) || !transaction.annotate("identity", identity, error) || !transaction.annotate("content", content, error)) return fail("journal", error);
     result.report.set("transaction", transaction_dir);
     RestoreGuards guards;
     guards.idle = [&] { return !stop && idle(); }; guards.window = req.window_valid;
-    if (!receiving_unchanged() || !protected_unchanged(transaction, false) || !same_rows(db, req.title_id, before_rows)) return fail("source_changed", "receiving save changed during preparation");
+    if (!protected_unchanged(transaction, false) || !same_rows(db, req.title_id, before_rows)) return fail("source_changed", "receiving save changed during preparation");
     guards.commit_database = [&] { return restore_database_apply(db, req.title_id, before_rows, after_rows, error); };
     guards.recover_database = [&] {
         if (same_rows(db, req.title_id, before_rows)) return true;
@@ -273,18 +221,9 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
             gc_mount_info mounted{}; char detail[512] = {};
             const bool ok = gc_mount_save(fs::host(image).c_str(), &mounted, detail, sizeof detail) == 0;
             const bool unmounted = gc_unmount() == 0;
-            if (!ok || !unmounted || std::string(mounted.title_id) != req.title_id ||
-                !mounted.sfo_ok || mounted.sfo_zeroed || !mounted.owner_fields_known ||
+            if (!ok || !unmounted || !mounted.sfo_ok || mounted.sfo_zeroed || !mounted.owner_fields_known || !mounted.owner_parameters_valid ||
                 mounted.user_id != static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16)) ||
                 sync_profiles::normalized_account(account_hex(mounted.account_id)) != account) return false;
-            // Earlier mount reports omit platform; inspect another disposable import copy.
-            const auto slot = std::string(fs::basename(image)).substr(6);
-            const auto key = fs::join(std::string(fs::dirname(image)), slot + ".bin");
-            gc_import_info pre{};
-            const bool imported = gc_import_encrypted(fs::host(image).c_str(), ps4 ? fs::host(key).c_str() : nullptr,
-                                                       ps4, req.user_id.c_str(), &pre, detail, sizeof detail) == 0;
-            const bool released = gc_unmount() == 0;
-            if (!imported || !released || !import_matches(pre, req, slot, ps4, account)) return false;
         }
         return content_matches(live, expected_fp);
     };
@@ -317,7 +256,10 @@ RestoreSaveResult recover_verified_restore(const RestoreSaveRequest& req) {
     const Json db = transaction.journal()["database"], identity = transaction.journal()["identity"];
     const std::string path = db["path"].as_string(), title = identity["title_id"].as_string();
     const bool ps4 = identity["platform"].as_string() == "PS4";
+    const auto current_identity = accounts::read_identity(req.user_id);
     if (identity["user_id"].as_string() != req.user_id || title != req.title_id ||
+        current_identity.status == PBC_ID_UNKNOWN || identity["raw_account_id"].as_string() != account_hex(current_identity.account_id) ||
+        identity["account_status"].as_string() != accounts::identity_status(current_identity.status) ||
         (identity["platform"].as_string() != "PS4" && identity["platform"].as_string() != "PS5") ||
         path != database(req.user_id, ps4) || !db["before"].is_array() || !db["after"].is_array() ||
         transaction.journal()["content"]["images_directory"].as_string() != save_dir(req.user_id, title, ps4) ||

@@ -718,6 +718,7 @@ void Queue::run_one(Task& t) {
         req.transaction_id = t.id;
         if (t.request["recover_transaction"].as_bool()) req.transaction_id = t.request["transaction_id"].as_string();
         req.verified_transaction = t.request["verified_transaction"].as_bool();
+        req.allow_confirmed_zero = req.verified_transaction && t.request["allow_confirmed_zero"].as_bool();
         if (req.verified_transaction) {
             const std::string window = t.request["sync_window"].as_string();
             req.window_valid = [this, window] { return incoming_window_valid && incoming_window_valid(window); };

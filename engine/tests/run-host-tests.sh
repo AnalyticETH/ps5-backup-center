@@ -43,6 +43,7 @@ fi
     "$root/engine/src/saves/source_selection.cpp" \
     "$root/engine/src/saves/restore_database.cpp" \
     "$root/engine/src/saves/restore_state.cpp" \
+    "$root/engine/src/accounts/identity.cpp" "$root/engine/src/accounts/accounts.cpp" \
     "$root/engine/src/sync_profiles.cpp" \
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" \
     "$root/engine/src/core/json.cpp" \

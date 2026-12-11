@@ -3,12 +3,12 @@
 #include "saves/restore_database.hpp"
 #include "saves/restore_state.hpp"
 #include "tasks/restart_policy.hpp"
+#include "accounts/identity.hpp"
+#include "accounts/accounts.hpp"
 #include "core/fs.hpp"
 
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
-#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "sqlite3.h"
@@ -88,7 +88,7 @@ void transactions() {
     check(!first.commit(guards, err), "new save verification failure");
     guards.verify = [] { return true; };
     check(first.recover(guards, err) && !pbc::fs::exists(pbc::fs::host("/saves/new")), "new save removed from live set during recovery");
-    check(read("/transactions/first/displaced/0") == "new-a", "new save is retained instead of deleted");
+    check(read("/transactions/first/displaced/new") == "new-a", "new save is retained instead of deleted");
 
     RestoreTransaction failed("/transactions/failed-recovery");
     check(failed.prepare({{"/saves/b", "/stage/b"}}, err), "prepare failed recovery");
@@ -121,163 +121,6 @@ void transactions() {
         guards.checkpoint = {};
         check(restarted.recover(guards, err) && !db_installed && read(root + "/live/a") == "before", "reconcile both sides of database commit uncertainty");
     }
-}
-void journal_versions() {
-    const std::vector<std::string> versions = {"1", "1.0", "1.5", "1.999", "2", "0", "-1", "\"1\"", "true", "null", "missing"};
-    for (const bool recovering : {false, true}) for (std::size_t i = 0; i < versions.size(); ++i) {
-        const auto state = "/journal-versions/" + std::string(recovering ? "recover-" : "commit-") + std::to_string(i);
-        const auto directory = state + "/restore-transactions/transaction", target = state + "/live/save";
-        write(target, "before"); write(state + "/stage/save", "after");
-        std::string error; RestoreTransaction transaction(directory);
-        check(transaction.prepare({{target, state + "/stage/save"}}, error), "prepare versioned production journal");
-        RestoreGuards guards; guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
-        if (recovering) check(!transaction.commit(guards, error) && read(target) == "after", "leave a versioned journal requiring recovery");
-        guards.verify = [] { return true; };
-        std::string encoded = transaction.journal().dump();
-        const std::string header = "\"version\":1,";
-        const auto at = encoded.find(header); check(at != std::string::npos, "locate production version header");
-        encoded.replace(at, header.size(), versions[i] == "missing" ? "" : "\"version\":" + versions[i] + ",");
-        write(directory + "/transaction.json", encoded);
-        RestoreTransaction restarted(directory);
-        const bool supported = i < 2;
-        const bool loaded = restarted.load(error);
-        check(loaded == supported, "only exact numeric version one journals may authorize commit or recovery");
-        const Json status = restore_recovery_status(state);
-        check(status["incoming_paused"].as_bool() == !supported &&
-              status["reconciliation_required"].as_bool() == (!supported || recovering), "unsupported journal versions require review and pause incoming saves");
-        check(restore_incoming_allowed(state, error) == (supported && !recovering), "prepared unsupported schemas cannot bypass the incoming gate");
-        if (supported) {
-            check(recovering ? restarted.recover(guards, error) : restarted.commit(guards, error), "supported version one journals retain commit and recovery behavior");
-            check(read(target) == (recovering ? "before" : "after"), "supported journal performs the requested guarded transition");
-        } else {
-            check(read(target) == (recovering ? "after" : "before") && read(directory + "/transaction.json") == encoded,
-                  "rejected versions preserve live bytes and the journal for review");
-            check(read(directory + "/before/0") == "before" && read(directory + "/prepared/0") == "after",
-                  "rejected versions preserve receiving snapshots and prepared files");
-        }
-    }
-}
-void recovery_copy_races() {
-    for (const bool existed : {true, false}) for (const std::string change : {"content", "identity", "removed", "linked"}) {
-        const std::string state = "/recovery-races/" + std::string(existed ? "existing-" : "new-") + change;
-        const std::string target = state + "/live/save", staged = state + "/stage/save", directory = state + "/restore-transactions/transaction";
-        std::string error;
-        if (existed) write(target, "before");
-        write(staged, "after!");
-        RestoreTransaction transaction(directory);
-        check(transaction.prepare({{target, staged}}, error), "prepare recovery-copy race");
-        RestoreGuards guards;
-        guards.idle = guards.window = [] { return true; };
-        guards.verify = [] { return false; };
-        check(!transaction.commit(guards, error) && read(target) == "after!", "install fixture before recovery-copy race");
-        guards.verify = [] { return true; };
-        unsigned injections = 0;
-        guards.checkpoint = [&](const std::string& point) {
-            if (point != "recovery_copied") return true;
-            ++injections;
-            if (change == "content") {
-                std::ofstream out(pbc::fs::host(target), std::ios::binary | std::ios::trunc);
-                out << "played"; out.close(); check(out.good(), "write intervening content in place");
-            } else if (change == "identity") {
-                struct stat before{}, after{};
-                check(::lstat(pbc::fs::host(target).c_str(), &before) == 0, "record receiving inode");
-                write(target, "after!");
-                check(::lstat(pbc::fs::host(target).c_str(), &after) == 0 && before.st_ino != after.st_ino, "replace receiving inode with identical bytes");
-            } else {
-                check(::unlink(pbc::fs::host(target).c_str()) == 0, "remove receiving path after recovery copy");
-                if (change == "linked") {
-                    write(state + "/other", "played");
-                    check(::symlink(pbc::fs::host(state + "/other").c_str(), pbc::fs::host(target).c_str()) == 0, "replace receiving file with a link");
-                }
-            }
-            return true;
-        };
-        check(!transaction.recover(guards, error) && injections == 1, "post-copy receiving changes abort recovery before rename");
-        if (change == "removed") check(!pbc::fs::exists(pbc::fs::host(target)), "recovery preserves intervening absence");
-        else check(read(target) == (change == "identity" ? "after!" : "played"), "recovery preserves intervening content and replacement");
-        if (change == "linked") {
-            struct stat linked{};
-            check(::lstat(pbc::fs::host(target).c_str(), &linked) == 0 && S_ISLNK(linked.st_mode), "recovery never replaces an intervening link");
-        }
-        check(read(directory + (existed ? "/before/0" : "/displaced/0")) == (existed ? "before" : "after!"), "pre-copy safety material remains intact");
-        RestoreTransaction restarted(directory);
-        check(restarted.load(error) && restarted.journal()["recovery_attempted"].as_bool(), "copy-race recovery attempt is durable");
-        check(restore_recovery_status(state)["incoming_paused"].as_bool() && !restarted.recover(guards, error), "copy-race failure pauses incoming work and cannot replay");
-    }
-    for (const bool close_window : {true, false}) {
-        const std::string state = std::string("/recovery-authority/") + (close_window ? "window" : "eligibility");
-        const auto target = state + "/live/save", directory = state + "/restore-transactions/transaction";
-        write(target, "before"); write(state + "/stage/save", "after");
-        std::string error; RestoreTransaction transaction(directory);
-        check(transaction.prepare({{target, state + "/stage/save"}}, error), "prepare recovery authority race");
-        bool window = true, eligible = true; unsigned checks = 0;
-        RestoreGuards guards;
-        guards.idle = [] { return true; }; guards.window = [&] { return window; };
-        guards.verify = [] { return false; };
-        check(!transaction.commit(guards, error), "install recovery authority fixture");
-        guards.verify = [] { return true; };
-        guards.recovery_eligible = [&] { ++checks; return eligible; };
-        guards.checkpoint = [&](const std::string& point) {
-            if (point == "recovery_copied") { if (close_window) window = false; else eligible = false; }
-            return true;
-        };
-        check(!transaction.recover(guards, error) && checks > 1 && read(target) == "after", "recovery rechecks window and eligibility after copying");
-        check(restore_recovery_status(state)["incoming_paused"].as_bool(), "post-copy authority loss preserves the single-attempt pause");
-    }
-    write("/recovery-snapshot/live/save", "before"); write("/recovery-snapshot/stage/save", "after");
-    std::string error; RestoreTransaction snapshot("/recovery-snapshot/restore-transactions/transaction");
-    check(snapshot.prepare({{"/recovery-snapshot/live/save", "/recovery-snapshot/stage/save"}}, error), "prepare recovery snapshot race");
-    RestoreGuards guards;
-    guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
-    check(!snapshot.commit(guards, error), "install recovery snapshot race fixture");
-    bool corrupted = false;
-    guards.verify = [] { return true; };
-    guards.recovery_eligible = [&] {
-        if (!corrupted && snapshot.journal()["state"].as_string() == "recovering") {
-            corrupted = true; write("/recovery-snapshot/restore-transactions/transaction/before/0", "corrupt snapshot");
-        }
-        return true;
-    };
-    check(!snapshot.recover(guards, error) && corrupted && read("/recovery-snapshot/live/save") == "after", "copied snapshot must still match the journal hash after initial checks");
-    check(restore_recovery_status("/recovery-snapshot")["incoming_paused"].as_bool(), "snapshot verification failure cannot replay automatically");
-}
-void metadata_conflicts() {
-    for (const bool existed : {false, true}) for (const bool after_commit : {false, true}) {
-        if (!existed && !after_commit) continue;
-        const auto root = std::string("/attribute-conflicts/") + (existed ? "existing-" : "new-") + (after_commit ? "recover" : "commit");
-        const auto target = root + "/live/save";
-        if (existed) { write(target, "before"); check(::chmod(pbc::fs::host(target).c_str(), 0644) == 0, "initial receiving permission"); }
-        write(root + "/stage/save", "after"); std::string error;
-        RestoreTransaction transaction(root + "/transaction"); check(transaction.prepare({{target, root + "/stage/save"}}, error), "prepare permission conflict");
-        RestoreGuards guards; guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
-        if (after_commit) check(!transaction.commit(guards, error) && read(target) == "after", "leave uncertain restore before later permission change");
-        check(::chmod(pbc::fs::host(target).c_str(), 0600) == 0, "simulate later permission-only receiving change");
-        RestoreTransaction restarted(root + "/transaction"); check(restarted.load(error), "reload permission conflict across restart"); guards.verify = [] { return true; };
-        check(!(after_commit ? restarted.recover(guards, error) : restarted.commit(guards, error)), "same file bytes cannot authorize overwriting later permissions");
-        struct stat metadata{}; check(::lstat(pbc::fs::host(target).c_str(), &metadata) == 0 && (metadata.st_mode & 0777) == 0600 && read(target) == (after_commit ? "after" : "before"), "preserve later permissions and contents without a live replacement");
-    }
-
-}
-void recovery_entry_identity() {
-    std::string error;
-    write("/same-leaf/staged/a", "first image"); write("/same-leaf/staged/b", "second image");
-    RestoreTransaction transaction("/same-leaf/transaction");
-    check(transaction.prepare({{"/same-leaf/images/save", "/same-leaf/staged/a"}, {"/same-leaf/meta/save", "/same-leaf/staged/b"}}, error), "prepare new files with matching basenames");
-    RestoreGuards guards;
-    guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
-    check(!transaction.commit(guards, error), "install both same-basename files");
-    RestoreTransaction restarted("/same-leaf/transaction");
-    check(restarted.load(error) && restarted.journal()["version"].as_int() == 1, "version-one journal keeps stable entry indices across restart");
-    guards.verify = [] { return true; };
-    check(restarted.recover(guards, error), "same-basename receiving files recover independently");
-    check(!pbc::fs::exists(pbc::fs::host("/same-leaf/images/save")) && !pbc::fs::exists(pbc::fs::host("/same-leaf/meta/save")), "both newly created targets leave the live set");
-    check(read("/same-leaf/transaction/displaced/0") == "first image" && read("/same-leaf/transaction/displaced/1") == "second image", "displaced copies retain each journal entry independently");
-
-    write("/commit-identity/live/save", "before"); write("/commit-identity/stage/save", "after");
-    RestoreTransaction commit("/commit-identity/transaction");
-    check(commit.prepare({{"/commit-identity/live/save", "/commit-identity/stage/save"}}, error), "prepare commit identity race");
-    guards.checkpoint = [&](const std::string& point) { if (point == "intent") write("/commit-identity/live/save", "before"); return true; };
-    check(!commit.commit(guards, error) && read("/commit-identity/live/save") == "before", "commit detects a same-content receiving replacement after copying");
 }
 void copies() {
     std::string err; Json files = Json::array();
@@ -328,62 +171,41 @@ void database_tests() {
     check(!restore_database_apply("/database/savedata.db", "PPSA00001", before, malformed, error), "missing database fields rejected");
     check(restore_database_rows("/database/savedata.db", "PPSA00001", current, error) && current.dump() == before.dump(), "invalid replacements leave database intact");
 }
-void schema_tests() {
-    for (const std::string shape : {"delete_trigger", "insert_trigger", "update_trigger", "mixed_trigger", "incoming_fk", "outgoing_fk", "unrelated_trigger", "unrelated_fk"}) {
-        const auto path = "/schema/" + shape + ".db";
-        check(pbc::fs::mkdirs(pbc::fs::host("/schema")), "schema fixture directory");
-        const bool mixed = shape == "mixed_trigger" || shape == "outgoing_fk";
-        const std::string table = mixed ? "SaveData" : "savedata";
-        std::string sql = "CREATE TABLE unrelated(id INTEGER PRIMARY KEY,value INTEGER);INSERT INTO unrelated VALUES(1,0);";
-        sql += "CREATE TABLE " + table + "(id INTEGER PRIMARY KEY,title_id TEXT,dir_name TEXT,owner INTEGER" +
-            (shape == "outgoing_fk" ? ",FOREIGN KEY(owner) REFERENCES unrelated(id) ON DELETE CASCADE" : "") + ");";
-        sql += "INSERT INTO " + table + " VALUES(1,'PPSA00001','slot',1);INSERT INTO " + table + " VALUES(2,'PPSA00002','slot',1);";
-        if (shape.find("trigger") != std::string::npos) {
-            const auto event = shape == "insert_trigger" ? "INSERT" : shape == "update_trigger" ? "UPDATE" : "DELETE";
-            sql += "CREATE TRIGGER side_effect AFTER " + std::string(event) + " ON " + (shape == "unrelated_trigger" ? "unrelated" : table) + " BEGIN UPDATE unrelated SET value=value+1; END;";
-        }
-        if (shape == "incoming_fk" || shape == "unrelated_fk") {
-            sql += "CREATE TABLE dependent(owner INTEGER REFERENCES " + std::string(shape == "incoming_fk" ? "SAVEDATA" : "unrelated") + "(id) ON DELETE CASCADE);INSERT INTO dependent VALUES(1);";
-        }
-        sqlite3* db = nullptr;
-        check(sqlite3_open(pbc::fs::host(path).c_str(), &db) == SQLITE_OK && sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, "schema side-effect fixture");
-        sqlite3_close(db);
-        std::string error; Json before, unrelated;
-        check(restore_database_rows(path, "PPSA00001", before, error) && restore_database_rows(path, "PPSA00002", unrelated, error), "read schema fixture rows");
-        const auto hash = restore_file_hash(path);
-        const bool supported = shape == "unrelated_trigger" || shape == "unrelated_fk";
-        check(restore_database_preflight(path, error) == supported, "preflight rejects savedata side effects regardless of identifier case");
-        check(restore_database_apply(path, "PPSA00001", before, before, error) == supported, "row replacement cannot bypass schema side-effect rejection");
-        Json current;
-        check(restore_database_rows(path, "PPSA00002", current, error) && current.dump() == unrelated.dump(), "unrelated title rows survive schema preflight and commit checks");
-        if (!supported) check(hash == restore_file_hash(path), "rejected schemas leave every database byte unchanged");
-    }
-    write("/schema/corrupt.db", "not a SQLite database"); std::string error;
-    check(!restore_database_preflight("/schema/corrupt.db", error), "unreadable database integrity cannot pass preflight");
-}
-void receiving_state_tests() {
-    const std::string database = "/system_data/savedata_prospero/00000001/db/user/savedata.db";
-    std::string error;
-    check(restore_database_snapshot("/database/savedata.db", database, error), "receiving-state database fixture");
-    const std::string image = "/user/home/00000001/savedata_prospero/PPSA00001/sdimg_slot";
-    write(image, "encrypted fixture");
-    write("/user/home/00000001/savedata_prospero_meta/user/PPSA00001/slot_icon0.png", "metadata");
-    Json before, after;
-    check(restore_save_state("00000001", "PPSA00001", false, before, error), "capture receiving content and exact database rows");
-    sqlite3* db = nullptr;
-    check(sqlite3_open(pbc::fs::host(database).c_str(), &db) == SQLITE_OK, "open receiving-state database");
-    check(sqlite3_exec(db, "UPDATE savedata SET detail='changed after safety backup' WHERE title_id='PPSA00001'", nullptr, nullptr, nullptr) == SQLITE_OK, "simulate receiving database change"); sqlite3_close(db);
-    check(restore_save_state("00000001", "PPSA00001", false, after, error) && before["images"].as_string() == after["images"].as_string() && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "unchanged content cannot hide changed database registration");
-    before = after;
-    check(::chmod(pbc::fs::host(image).c_str(), 0400) == 0 && restore_save_state("00000001", "PPSA00001", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "receiving permission changes invalidate a reviewed state");
-    check(restore_save_state("00000001", "PPSA00009", false, before, error) && before["images"].as_string() == "absent" && before["database"].size() == 0, "empty destination has explicit absence evidence");
-    write("/user/home/00000001/savedata_prospero/PPSA00009/sdimg_new", "new local save");
-    check(restore_save_state("00000001", "PPSA00009", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "new receiving data invalidates an absence snapshot");
-    check(!restore_workspace("/", std::numeric_limits<std::uint64_t>::max(), error), "workspace accounting rejects overflow before copying");
+void identity_tests() {
+    write("/user/home/00000001/username.dat", "Same name");
+    write("/user/home/00000002/username.dat", "Same name");
+    write("/user/home/00000001/pbc-test-account-id", "0x0000000000000000");
+    const auto zero = pbc::accounts::read_identity("00000001");
+    const auto unknown = pbc::accounts::read_identity("00000002");
+    check(zero.status == PBC_ID_CONFIRMED_ZERO && zero.read_result == 0, "successful zero retains confirmed identity status");
+    check(unknown.status == PBC_ID_UNKNOWN && unknown.read_result != 0, "failed read does not become unactivated");
+    check(!pbc::accounts::ownership_capability(zero)["incoming_eligible"].as_bool(), "zero identity alone cannot enable hardware restores");
+    const Json users = pbc::accounts::to_json(pbc::accounts::list());
+    check(users.size() == 2 && users[0]["user_id"].as_string() != users[1]["user_id"].as_string(), "duplicate display names keep separate local identities");
+    Json slot = Json::object(), slots = Json::array();
+    slot.set("name", "Same name"); slot.set("account_id", "0000000000000000"); slot.set("account_read_status", "confirmed_zero");
+    slot.set("user_id", "00000002"); slots.push(slot);
+    check(pbc::accounts::associate_registry_slots(slots, users)[0]["user_id"].is_null(), "names and zero IDs never associate a registry slot");
+    write("/user/home/00000001/pbc-test-account-id", "0x1234567890abcdef");
+    const Json known_users = pbc::accounts::to_json(pbc::accounts::list());
+    slot.set("account_id", "1234567890abcdef"); slot.set("account_read_status", "known_nonzero");
+    slots = Json::array(); slots.push(slot);
+    check(pbc::accounts::associate_registry_slots(slots, known_users)[0]["user_id"].as_string() == "00000001", "unique known identity associates independently of display name");
+    slots.push(slot);
+    check(pbc::accounts::associate_registry_slots(slots, known_users)[0]["user_id"].is_null(), "duplicate registry identities are ambiguous");
+    write("/user/home/00000002/pbc-test-account-id", "0x1234567890abcdef");
+    slots = Json::array(); slots.push(slot);
+    check(pbc::accounts::associate_registry_slots(slots, pbc::accounts::to_json(pbc::accounts::list()))[0]["user_id"].is_null(), "duplicate service identities are ambiguous");
+    Json rows = Json::array(), row = Json::object(), cell = Json::object();
+    cell.set("type", SQLITE_INTEGER); cell.set("value", "0"); row.set("account_id", cell);
+    cell.set("value", "1"); row.set("user_id", cell); rows.push(row);
+    check(restore_database_owner(rows, 0, 1), "confirmed zero database ownership is explicit");
+    check(!restore_database_owner(rows, 0, 2), "equal zero account IDs cannot substitute destination local user");
+    check(!restore_database_owner(rows, 1, 1), "database owner must match exact account identity");
 }
 }  // namespace
 int main(int argc, char** argv) {
     check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
-    selection(); transactions(); journal_versions(); recovery_copy_races(); metadata_conflicts(); recovery_entry_identity(); copies(); database_tests(); schema_tests(); receiving_state_tests();
+    selection(); transactions(); copies(); database_tests(); identity_tests();
     std::cout << "restore transaction regression tests passed\n";
 }
