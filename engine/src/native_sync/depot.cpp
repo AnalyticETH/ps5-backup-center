@@ -13,7 +13,7 @@ namespace {
 std::string digest(const std::string& text) { Sha256 hash; hash.add(text.data(), text.size()); return hash.hex(); }
 bool token_valid(const std::string& token) { return token.size() == 32 && token.find_first_not_of("0123456789abcdef") == std::string::npos; }
 bool header(const Json& value) {
-    return value["format"].as_string() == "pbc-native-save-sync" && value["version"].as_int() == 1 &&
+    return value["format"].as_string() == "pbc-native-save-sync" && value["version"].as_number(-1) == 1 &&
            value["generation"].is_number() && value["generation"].as_int(-1) >= 0 && value["generation"].as_int() < 1000000000 &&
            value["profiles"].is_array() && value["inventories"].is_object() && value["saves"].is_object() && value["baselines"].is_object();
 }
@@ -50,7 +50,7 @@ bool Depot::read(Json& value, std::string& error) {
 bool Depot::owns(std::string& error) {
     std::string text; Json owner;
     if (token_.empty() || !storage_.read_small(fs::join(root_, ".owner-lock"), text, 4096) || !Json::parse(text, owner) ||
-        owner["version"].as_int() != 1 || owner["token"].as_string() != token_ || owner["console_id"].as_string() != console_) {
+        owner["version"].as_number(-1) != 1 || owner["token"].as_string() != token_ || owner["console_id"].as_string() != console_) {
         error = "native depot ownership uncertain; reconciliation required"; return false;
     }
     return true;

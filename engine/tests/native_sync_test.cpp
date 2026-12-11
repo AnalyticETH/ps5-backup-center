@@ -138,6 +138,22 @@ void bound_decisions() {
     auto invalid = save(b); invalid.set("ownership_verified", false); saves = Json::array(); saves.push(invalid); observed = local(b); observed.set("saves", saves);
     check(row(metadata(), observed)["blocker"].as_string() == "source_ownership_or_database_unverified", "unverified source cannot advance a baseline by publishing");
 }
+void fingerprint_versions() {
+    auto depot = metadata(); remote(depot, b); common(depot, a);
+    for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
+        auto observed = local(), invalid_save = save(a), entries = Json::array();
+        invalid_save.set("fingerprint_version", version); entries.push(invalid_save); observed.set("saves", entries);
+        check(row(depot, observed)["blocker"].as_string() == "inspection_uncertain", "unsupported local fingerprint versions cannot authorize sync");
+        auto invalid_depot = depot, saves = depot["saves"], incoming = saves[key];
+        incoming.set("fingerprint_version", version); saves.set(key, incoming); invalid_depot.set("saves", saves);
+        check(row(invalid_depot, local())["blocker"].as_string() == "inspection_uncertain", "unsupported depot fingerprint versions cannot authorize sync");
+        invalid_depot = depot;
+        auto baselines = depot["baselines"], own = baselines[c1], common_save = own[key];
+        common_save.set("fingerprint_version", version); own.set(key, common_save); baselines.set(c1, own); invalid_depot.set("baselines", baselines);
+        check(row(invalid_depot, local())["blocker"].as_string() == "baseline_incompatible", "unsupported baseline versions cannot choose a changed save");
+    }
+    check(row(depot, local())["action"].as_string() == "pull", "supported fingerprint versions retain the reviewed incoming path");
+}
 void ownership_repair_planning() {
     for (const char* failed : {"ownership_verified", "database_verified"}) for (const bool established : {false, true}) {
         auto depot = metadata(); remote(depot, a); if (established) common(depot, a);
@@ -207,6 +223,27 @@ public:
         std::lock_guard<std::mutex> guard(mutex); if (offline || fail_publish || !files.emplace(path, data).second) { error = "publication interrupted"; return false; } return true;
     }
 };
+void schema_versions() {
+    for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
+        MemoryStore store; Depot owner(store, "/versions"), contender(store, "/versions"); std::string error;
+        check(owner.initialize(error) && owner.acquire(token1, c1, 0, error), "acquire version fixture ownership");
+        auto unsupported = metadata(); unsupported.set("version", version);
+        const auto initial_files = store.files;
+        check(!owner.commit(unsupported, error) && store.files == initial_files, "unsupported depot schema cannot publish metadata");
+        auto record = parse(store.files.at("/versions/.owner-lock").c_str()); record.set("version", version);
+        store.files["/versions/.owner-lock"] = record.dump(); const auto invalid_owner_files = store.files;
+        check(!owner.commit(metadata(), error) && store.files == invalid_owner_files, "unsupported ownership schema cannot authorize publication");
+        check(!owner.release(error) && store.files == invalid_owner_files, "unsupported ownership schema cannot remove the owner lock");
+        check(!contender.adopt_reconciled(token1, c1, error) && !contender.acquire(token2, c2, 0, error) && store.files == invalid_owner_files,
+              "unsupported ownership cannot be adopted or stolen by another writer");
+        store.files = initial_files;
+        check(owner.commit(metadata(), error) && owner.release(error), "supported ownership and depot schema still publish and release");
+        auto generation = parse(store.files.at("/versions/generations/generation-0000000001.json").c_str()); generation.set("version", version);
+        store.files["/versions/generations/generation-0000000001.json"] = generation.dump(); const auto invalid_depot_files = store.files;
+        Json read;
+        check(!owner.read(read, error) && store.files == invalid_depot_files, "unsupported persisted depot schema fails without rewriting history");
+    }
+}
 void coordination() {
     MemoryStore store; Depot first(store, "/depot"), second(store, "/depot"); std::string error;
     check(first.initialize(error) && second.initialize(error), "initialize metadata store");
@@ -236,7 +273,7 @@ void coordination() {
     check(!first.read(read, error), "corrupt generation cannot become an empty valid depot");
 }
 void transfer() {
-    for (const bool repair : {false, true}) for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "ownership", "database", "journal", "bad_source_user", "bad_source_console", "safety_corrupt", "window_closed", "game_launched"}) {
+    for (const bool repair : {false, true}) for (const std::string failure : {"", "archive", "preflight", "restore", "inspection", "ownership", "database", "journal", "bad_source_user", "bad_source_console", "source_version", "safety_version", "installed_version", "safety_corrupt", "window_closed", "game_launched"}) {
         MemoryStore storage; Depot setup(storage, "/transfer"); std::string error;
         check(setup.initialize(error) && setup.acquire(token1, c1, 0, error), "transfer fixture owner");
         auto value = metadata(); remote(value, repair ? a : b); common(value, a);
@@ -244,6 +281,10 @@ void transfer() {
             auto saves = value["saves"], incoming = saves[key], ref = incoming["archive"];
             ref.set(failure == "bad_source_user" ? "source_user_id" : "console_id", failure == "bad_source_user" ? "00000009" : "wrong-console-01");
             incoming.set("archive", ref); saves.set(key, incoming); value.set("saves", saves);
+        }
+        if (failure == "source_version") {
+            auto saves = value["saves"], incoming = saves[key], ref = incoming["archive"];
+            ref.set("fingerprint_version", 1.5); incoming.set("archive", ref); saves.set(key, incoming); value.set("saves", saves);
         }
         check(setup.commit(value, error) && setup.release(error), "transfer fixture generation");
         Json snapshot; check(setup.read(snapshot, error), "transfer metadata read");
@@ -260,6 +301,7 @@ void transfer() {
         ops.inspect = [&](Json& out, std::string&) { calls.push_back("inspect"); out = observed; return !(failure == "inspection" && restored); };
         ops.archive = [&](const Json&, const std::string& role, const std::string&, Json& out, std::string&) {
             calls.push_back(role); out = archive(a);
+            if (failure == "safety_version") out.set("fingerprint_version", 1.5);
             if (failure == "window_closed") in_window = false;
             if (failure == "game_launched") { idle = false; observed.set("game_state", "running"); }
             return failure != "archive";
@@ -271,6 +313,10 @@ void transfer() {
             calls.push_back("restore"); restored = true; observed = local(repair ? a : b);
             if (failure == "ownership" || failure == "database") {
                 auto invalid = save(repair ? a : b); invalid.set(failure == "ownership" ? "ownership_verified" : "database_verified", false);
+                Json saves = Json::array(); saves.push(invalid); observed.set("saves", saves);
+            }
+            if (failure == "installed_version") {
+                auto invalid = save(repair ? a : b); invalid.set("fingerprint_version", 1.5);
                 Json saves = Json::array(); saves.push(invalid); observed.set("saves", saves);
             }
             return failure != "restore";
@@ -286,8 +332,8 @@ void transfer() {
             const auto safety_at = std::find(calls.begin(), calls.end(), "receiving-safety"), preflight_at = std::find(calls.begin(), calls.end(), "preflight"), restore_at = std::find(calls.begin(), calls.end(), "restore");
             check(safety_at < preflight_at && preflight_at < restore_at, "receiving backup and preflight precede every live restore and repair");
         } else check(final["generation"].as_int() == snapshot["generation"].as_int(), "failed transfer does not commit generation");
-        if (failure != "" && failure != "restore" && failure != "inspection" && failure != "ownership" && failure != "database") check(!restored, "failed prerequisite performs no live restore");
+        if (failure != "" && failure != "restore" && failure != "inspection" && failure != "ownership" && failure != "database" && failure != "installed_version") check(!restored, "failed prerequisite performs no live restore");
     }
 }
 }  // namespace
-int main() { planning(); ownership_repair_planning(); bound_decisions(); coordination(); transfer(); std::cout << "native SMB sync regression tests passed\n"; }
+int main() { planning(); fingerprint_versions(); ownership_repair_planning(); bound_decisions(); schema_versions(); coordination(); transfer(); std::cout << "native SMB sync regression tests passed\n"; }

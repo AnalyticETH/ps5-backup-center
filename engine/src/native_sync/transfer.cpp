@@ -11,7 +11,7 @@ bool archive_shape(const Json& archive, const Json& row, bool absent_allowed) {
         archive["source_user_id"].as_string() != row["user_id"].as_string() || archive["platform"].as_string() != row["platform"].as_string() ||
         archive["title_id"].as_string() != row["title_id"].as_string()) return false;
     if (archive["absent"].as_bool()) return absent_allowed && row["local"].is_null();
-    return archive["fingerprint_version"].as_int() == fingerprint_version &&
+    return archive["fingerprint_version"].as_number(-1) == fingerprint_version &&
            archive["fingerprint"].as_string() == row["local"]["fingerprint"].as_string();
 }
 bool archive_member(const Json& profiles, const Json& archive, const std::string& profile_id) {
@@ -67,7 +67,7 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
         } else if (!archive_member(depot.snapshot()["profiles"], row["depot"]["archive"], row["profile_id"].as_string()) || !ops.verify_archive(row["depot"]["archive"], error)) return false;
     } else {
         source = row["depot"]["archive"];
-        if (!archive_member(depot.snapshot()["profiles"], source, row["profile_id"].as_string()) || source["fingerprint_version"].as_int() != fingerprint_version ||
+        if (!archive_member(depot.snapshot()["profiles"], source, row["profile_id"].as_string()) || source["fingerprint_version"].as_number(-1) != fingerprint_version ||
             source["fingerprint"].as_string() != row["depot"]["fingerprint"].as_string() ||
             source["platform"].as_string() != row["platform"].as_string() || source["title_id"].as_string() != row["title_id"].as_string() ||
             !ops.verify_archive(source, error)) { if (error.empty()) error = "incoming archive invalid"; return false; }
@@ -94,7 +94,7 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
         for (const auto& save : installed["saves"].items()) if (save["user_id"].as_string() == row["user_id"].as_string() &&
             save["platform"].as_string() == row["platform"].as_string() && save["title_id"].as_string() == row["title_id"].as_string() &&
             save["inspection"].as_string() == "ok" && save["ownership_verified"].as_bool() && save["database_verified"].as_bool() &&
-            save["fingerprint_version"].as_int() == fingerprint_version && save["fingerprint"].as_string() == source["fingerprint"].as_string()) ++verified;
+            save["fingerprint_version"].as_number(-1) == fingerprint_version && save["fingerprint"].as_string() == source["fingerprint"].as_string()) ++verified;
         if (verified != 1) { error = "installed save ownership/database/content verification failed"; return false; }
         journal.set("state", "installed"); if (!ops.journal(journal, error)) return false;
     }

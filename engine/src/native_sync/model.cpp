@@ -45,7 +45,7 @@ bool complete_user(const Json& local, const std::string& user) {
     return false;
 }
 bool observation(const Json& value) {
-    if (value["inspection"].as_string() != "ok" || value["fingerprint_version"].as_int() != fingerprint_version ||
+    if (value["inspection"].as_string() != "ok" || value["fingerprint_version"].as_number(-1) != fingerprint_version ||
         !content_hash(value["fingerprint"].as_string()) || value["format"].as_string().empty() || !value["slots"].is_array() || !value["slots"].size()) return false;
     std::set<std::string> slots;
     for (const auto& slot : value["slots"].items()) if (slot.as_string().empty() || !slots.insert(slot.as_string()).second) return false;
@@ -154,7 +154,7 @@ Json make_plan(const std::string& console, const Json& depot, const Json& local,
         else if (save_key(profile, item["platform"].as_string(), item["title_id"].as_string()) != key || counts[key] > 1) blocker = "ambiguous_save_identity";
         else if (!complete_user(local, user) || (have_local && !observation(local_save)) || (have_remote && !observation(remote))) blocker = "inspection_uncertain";
         else if (have_local && have_remote && local_save["format"].as_string() != remote["format"].as_string()) blocker = "incompatible_format";
-        else if (!baseline.empty() && (!content_hash(baseline) || row["baseline"]["fingerprint_version"].as_int() != fingerprint_version)) blocker = "baseline_incompatible";
+        else if (!baseline.empty() && (!content_hash(baseline) || row["baseline"]["fingerprint_version"].as_number(-1) != fingerprint_version)) blocker = "baseline_incompatible";
         else if (!baseline.empty() && (!have_local || !have_remote)) blocker = "unexpected_disappearance";
         else if (have_local && have_remote && here == there) {
             if (local_save["ownership_verified"].as_bool() && local_save["database_verified"].as_bool()) action = here == baseline ? "none" : "confirm_baseline";
