@@ -21,7 +21,8 @@ for (const [id, name, users] of [['test-console-001', 'Living Room PS5', ['00000
 const prefs = { private_root: '/PS5Backups/console1', remote_id: 'synthetic-smb', decisions: {} };
 const plan = { console_id: status.console_id, generation: 3, revision: 'fixture-v1', rows: [
   { key: 'fixture-row-1', profile_id: 'profile-fixture-01', user_id: '00000001', title_id: 'PPSA00001', platform: 'PS5', action: 'publish', local: { title: 'Example Adventure', fingerprint: 'a'.repeat(64) }, depot: { fingerprint: 'b'.repeat(64), archive: { path: '/PS5Backups/native-save-sync/archives/example.pbck' } } },
-  { key: 'fixture-row-2', profile_id: 'profile-fixture-02', user_id: '00000002', title_id: 'CUSA00001', platform: 'PS4', action: 'blocked', pending_action: 'pull', blocker: 'platform_validation_required', message: 'Incoming saves await ownership, database and gameplay validation.', local: { title: 'Example PS4 Game', fingerprint: 'c'.repeat(64) }, depot: { fingerprint: 'd'.repeat(64) } }
+  { key: 'fixture-row-2', profile_id: 'profile-fixture-02', user_id: '00000002', title_id: 'CUSA00001', platform: 'PS4', action: 'blocked', pending_action: 'pull', blocker: 'platform_validation_required', message: 'Incoming saves await ownership, database and gameplay validation.', local: { title: 'Example PS4 Game', fingerprint: 'c'.repeat(64) }, depot: { fingerprint: 'd'.repeat(64) } },
+  { key: 'fixture-row-3', profile_id: 'profile-fixture-02', user_id: '00000002', title_id: 'PPSA00002', platform: 'PS5', action: 'blocked', repair_required: true, blocker: 'receiving_repair_review', message: 'Local ownership or database registration is not verified. Review repair from the NAS depot.', local: { title: 'Example Save Repair', fingerprint: 'e'.repeat(64), ownership_verified: false, database_verified: true }, depot: { fingerprint: 'e'.repeat(64), archive: { path: '/PS5Backups/native-save-sync/archives/repair.pbck' } } }
 ] };
 const html = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"><title>Native save sync fixture</title></head><body><main style="padding:30px"><h1>Native save sync fixture</h1><button data-native-open>Native save sync</button></main><div id="toast"></div><script>
 const state={token:'fixture-token',places:[{id:'synthetic-smb',protocol:'smb',label:'Authenticated test NAS'}]};
@@ -49,8 +50,21 @@ const server = http.createServer(async (req, res) => {
   }
   if (operation === 'start') {
     if (body.revision !== plan.revision) return respond({ error: 'Save plan changed; review again' }, 409);
-    status.message = 'Save upload complete; incoming validation remains pending'; status.runtime.pending_uploads = false;
-    plan.rows[0].action = 'none'; status.plan_revision = plan.revision = 'fixture-v2';
+    if (body.keys.includes('fixture-row-3')) {
+      status.message = 'Save repair complete; incoming validation remains pending'; plan.rows[2].action = 'none'; plan.rows[2].local.ownership_verified = true;
+      delete plan.rows[2].repair_required; status.plan_revision = plan.revision = 'fixture-repair-complete';
+    } else {
+      status.message = 'Save upload complete; incoming validation remains pending'; status.runtime.pending_uploads = false;
+      plan.rows[0].action = 'none'; status.plan_revision = plan.revision = 'fixture-v2';
+    }
+  }
+  if (operation === 'prefs' && body.decisions && body.decisions['fixture-row-3']) {
+    const repair = body.decisions['fixture-row-3'], row = plan.rows[2];
+    if (!repair.repair || repair.source !== 'depot' || repair.generation !== plan.generation || repair.local_fingerprint !== row.local.fingerprint || repair.depot_fingerprint !== row.depot.fingerprint) {
+      return respond({ error: 'Save repair changed; review again' }, 409);
+    }
+    prefs.decisions = body.decisions; row.action = 'pull'; delete row.blocker;
+    row.message = 'Repair local save ownership and registration'; status.plan_revision = plan.revision = 'fixture-repair-reviewed';
   }
   return respond({ accepted: true });
 });
@@ -111,6 +125,31 @@ try {
   await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('document.querySelector(".native-sync").textContent.includes("upload complete")');
   assert.deepEqual(posts.filter((request) => request.operation === 'start').at(-1).body.keys, ['fixture-row-1'], 'only explicitly selected eligible rows are sent');
   assert(!await evaluate('document.querySelector(".native-sync").textContent.includes("Sync ready")'), 'remaining validation blockers do not imply readiness');
+  assert(await evaluate('document.querySelectorAll("[data-native-row]")[2].disabled'), 'unverified equal content is blocked pending explicit repair review');
+  const repairPosts = posts.filter((request) => request.operation === 'prefs').length;
+  await evaluate('document.querySelector("[data-native-repair]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  assert(await evaluate('[...document.querySelectorAll(".modal")].at(-1).textContent.includes("00000002")'), 'repair review identifies the receiving profile');
+  assert.equal(posts.filter((request) => request.operation === 'prefs').length, repairPosts, 'opening repair review authorizes no mutation');
+  const repairGeneration = plan.generation;
+  plan.generation += 1; plan.rows[2].local.fingerprint = plan.rows[2].depot.fingerprint = 'f'.repeat(64);
+  status.plan_revision = plan.revision = 'fixture-repair-changed';
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('document.getElementById("toast").textContent.includes("repair changed")');
+  const staleRepair = posts.filter((request) => request.operation === 'prefs').at(-1).body.decisions['fixture-row-3'];
+  assert.deepEqual(staleRepair, { generation: repairGeneration, source: 'depot', repair: true, local_fingerprint: 'e'.repeat(64), depot_fingerprint: 'e'.repeat(64) }, 'repair confirmation cannot substitute a newer generation or either fingerprint');
+  await evaluate('document.querySelector("[data-native-refresh]").click()'); await delay(100);
+  await evaluate('document.querySelector("[data-native-repair]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('!document.querySelectorAll("[data-native-row]")[2].disabled');
+  assert(await evaluate('document.querySelector(".native-sync").textContent.includes("Repair local save ownership and registration")'), 'reviewed repair is labeled as a live repair');
+  await evaluate('document.querySelectorAll("[data-native-row]")[2].checked=true;document.querySelector("[data-native-start]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  assert(await evaluate('[...document.querySelectorAll(".modal")].at(-1).textContent.includes("Repair local save ownership and registration")'), 'final apply confirmation retains the repair intent');
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('document.querySelector(".native-sync").textContent.includes("repair complete")');
+  const appliedRepair = posts.filter((request) => request.operation === 'start').at(-1).body;
+  assert.deepEqual(appliedRepair.keys, ['fixture-row-3'], 'only the explicitly reviewed repair is applied');
+  assert.equal(appliedRepair.window_id, 'fixture-owned-window', 'repair uses the same explicit incoming-window authority as ordinary restores');
+  Object.assign(plan.rows[2], { action: 'blocked', blocker: 'receiving_identity_unreadable', repair_required: true, message: 'The destination profile identity is unreadable. Incoming repair is blocked.' });
+  status.plan_revision = plan.revision = 'fixture-identity-unknown';
+  await evaluate('document.querySelector("[data-native-refresh]").click()'); await until('document.querySelector(".native-sync").textContent.includes("identity is unreadable")');
+  assert(await evaluate('document.querySelectorAll("[data-native-row]")[2].disabled && !document.querySelector("[data-native-repair]")'), 'unknown identity offers no web repair action');
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }); await delay(100);
   assert(await evaluate('document.querySelector(".native-sync > .dialog").getBoundingClientRect().width <= innerWidth'), 'mobile dialog fits its viewport'); await screenshot('native-sync-mobile-fixture');
   await evaluate('document.querySelector("[data-native-map]").click()'); await until('!!document.querySelector("#native-first")');
@@ -120,7 +159,7 @@ try {
   await evaluate('document.querySelector("[data-native-dismiss]").click()'); await until('!document.querySelector(".native-sync")');
   for (let i = 0; !posts.some((request) => request.operation === 'window' && request.body.action === 'close') && i < 100; ++i) await delay(10);
   assert(posts.some((request) => request.operation === 'window' && request.body.action === 'close' && request.body.window_id === 'fixture-owned-window'), 'closing the flow revokes its recorded window');
-  console.log('native desktop/mobile UI tests passed: blockers, explicit windows, stale review, profile selection and close revocation');
+  console.log('native desktop/mobile UI tests passed: blockers, explicit repair, windows, stale review, profile selection and close revocation');
 } finally {
   if (socket) socket.close();
   if (target) await fetch(`http://127.0.0.1:${port}/json/close/${target.id}`, { signal: AbortSignal.timeout(3000) }).catch(() => {});

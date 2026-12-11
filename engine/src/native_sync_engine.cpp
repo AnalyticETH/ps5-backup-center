@@ -36,6 +36,14 @@ Json game_probe() {
 }
 bool idle() { return game_probe()["state"].as_string() == "idle"; }
 std::string digest(const std::string& text) { Sha256 hash; hash.add(text.data(), text.size()); return hash.hex(); }
+std::string destination_identity(const store::Remote& remote) {
+    auto host = remote.ftp.host;
+    for (auto& c : host) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    auto share = remote.ftp.root; const auto slash = share.find('/', 1); if (slash != std::string::npos) share.resize(slash);
+    Json identity = Json::object(); identity.set("type", "smb"); identity.set("host", host);
+    identity.set("port", remote.ftp.port ? remote.ftp.port : 445); identity.set("share", share);
+    return digest(identity.dump());
+}
 std::string save_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata/" : "/savedata_prospero/") + title; }
 std::string metadata_directory(const std::string& user, const std::string& title, bool ps4) { return "/user/home/" + user + (ps4 ? "/savedata_meta/user/" : "/savedata_prospero_meta/user/") + title; }
 std::string database_path(const std::string& user, bool ps4) { return std::string("/system_data/") + (ps4 ? "savedata/" : "savedata_prospero/") + user + "/db/user/savedata.db"; }
@@ -133,6 +141,10 @@ void Engine::native_sync_init() {
         return validated;
     };
     hooks.recovery_status = [this] { return saves::restore_recovery_status(dir_); };
+    hooks.destination_identity = [this](const Json& config) {
+        store::Remote remote;
+        return remotes_->find(config["remote_id"].as_string(), remote) && remote.type == "smb" ? destination_identity(remote) : std::string();
+    };
     hooks.configure = [this](Json& config, std::string& error) {
         store::Remote remote;
         if (!remotes_->find(config["remote_id"].as_string(), remote) || remote.type != "smb" || remote.ftp.user.empty() || remote.ftp.user == "anonymous" || remote.ftp.password.empty()) {
@@ -144,7 +156,7 @@ void Engine::native_sync_init() {
         if (!native_sync::archive_path(root + "/probe", share) || !native_sync::archive_path(depot + "/probe", share) || root == depot ||
             root.starts_with(depot + "/") || depot.starts_with(root + "/")) { error = "private archive and shared depot roots must be separate folders on the SMB share"; return false; }
         if (queue_->has_work() || parties_running_ || auto_running_) { error = "wait for existing transfers before handing saves to native sync"; return false; }
-        config.set("private_root", root); config.set("depot_root", depot);
+        config.set("private_root", root); config.set("depot_root", depot); config.set("destination_identity", destination_identity(remote));
         if (config["enabled"].as_bool()) {
             for (auto plan : plans_->list()) if (plan.place == remote.id && plan.keep != 0) {
                 plan.keep = 0; if (plans_->put(plan).empty()) { error = "cannot preserve unlimited archive retention"; return false; }
@@ -157,7 +169,15 @@ void Engine::native_sync_init() {
         }
         return true;
     };
-    hooks.storage = [this](const Json& config, std::string& error) { return remotes_->open(config["remote_id"].as_string(), error); };
+    hooks.storage = [this](const Json& config, std::string& error) -> std::unique_ptr<store::Store> {
+        store::Remote remote;
+        if (!remotes_->find(config["remote_id"].as_string(), remote) || remote.type != "smb" ||
+            (!config["destination_identity"].as_string().empty() && config["destination_identity"].as_string() != destination_identity(remote)) ||
+            remote.folder() != config["private_root"].as_string()) {
+            error = "native SMB destination changed; review and configure it again"; return nullptr;
+        }
+        return remotes_->open(remote.id, error);
+    };
     hooks.inspect = [this](const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error) { return native_sync_inspect(config, result, stop, error); };
     hooks.operations = [this](const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop) { return native_sync_operations(config, window, stop); };
     hooks.reconcile = [this](const Json& config, const Json& active, const std::function<bool()>& window, std::string& error) { return native_sync_reconcile(config, active, window, error); };

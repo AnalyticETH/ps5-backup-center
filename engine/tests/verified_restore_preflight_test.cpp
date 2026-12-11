@@ -64,8 +64,8 @@ void run_case(const std::string& failure, bool ps4, unsigned number, bool live =
     sql(pbc::fs::host(database), "CREATE TABLE savedata(id INTEGER PRIMARY KEY,title_id TEXT,dir_name TEXT,account_id INTEGER,user_id INTEGER);"
         "INSERT INTO savedata VALUES(1,'" + fixture.title + "','slot'," + owner + "," + raw_user + ");"
         "INSERT INTO savedata VALUES(2,'UNRELATED','other',9,9);");
-    if (failure == "extra_images") write(images + "/sdimg_extra", "receiving extra image");
-    if (failure == "extra_database") sql(pbc::fs::host(database), "INSERT INTO savedata VALUES(3,'" + fixture.title + "','extra'," + owner + "," + raw_user + ")");
+    if (failure == "extra_images" || failure == "replace_extra") write(images + "/sdimg_extra", "receiving extra image");
+    if (failure == "extra_database" || failure == "replace_extra") sql(pbc::fs::host(database), "INSERT INTO savedata VALUES(3,'" + fixture.title + "','extra'," + owner + "," + raw_user + ")");
     if (failure == "schema_trigger") sql(pbc::fs::host(database), "CREATE TRIGGER side_effect AFTER INSERT ON savedata BEGIN DELETE FROM savedata WHERE title_id='UNRELATED'; END");
     if (failure == "schema_foreign_key") sql(pbc::fs::host(database), "CREATE TABLE dependent(id INTEGER REFERENCES SAVEDATA(id) ON DELETE CASCADE); INSERT INTO dependent VALUES(1)");
     std::string error;
@@ -77,6 +77,7 @@ void run_case(const std::string& failure, bool ps4, unsigned number, bool live =
     request.state_dir = root + "/state"; request.transaction_id = "check"; request.check_only = !live;
     request.window_valid = [] { return fixture.window; };
     request.allow_confirmed_zero = failure == "confirmed_zero" || failure == "zero_database_user" || failure == "identity_unreadable";
+    request.replace_complete_set = failure == "replace_extra";
     if (failure == "stale_snapshot") request.expected_receiving_state = std::string(64, 'f');
     Json before_state;
     if (live) {
@@ -96,7 +97,7 @@ void run_case(const std::string& failure, bool ps4, unsigned number, bool live =
         check(transaction.load(error) && transaction.journal()["state"].as_string() == (failure.empty() ? "verified" : "recovered"), "live verification retains its terminal recovery journal");
         return;
     }
-    if (failure.empty() || failure == "confirmed_zero" || failure == "other_supported_title") {
+    if (failure.empty() || failure == "confirmed_zero" || failure == "replace_extra" || failure == "other_supported_title") {
         if (!result.ok) std::cerr << "unexpected preflight failure: " << failure << " " << result.code << " " << result.error << '\n';
         check(result.ok && fixture.finishes == fixture.sources && result.report["checked"].as_int() == fixture.sources, "check-only executes complete private preparation before success");
     } else {
@@ -134,6 +135,7 @@ extern "C" int gc_mount_save(const char*, gc_mount_info* out, char*, size_t) {
     check(fixture.live_operation, "check-only must not mount installed receiving files"); ++fixture.mounts; *out = {};
     out->sfo_ok = out->owner_fields_known = out->owner_parameters_valid = 1;
     out->account_id = fixture.account; out->user_id = static_cast<std::uint32_t>(std::strtoul(fixture.user.c_str(), nullptr, 16));
+    out->ps4 = fixture.failure == "final_platform" ? !fixture.source_ps4 : fixture.source_ps4;
     const auto title = fixture.failure == "final_title" ? fixture.source_ps4 ? "CUSA00002" : "PPSA00002" : fixture.title.c_str();
     std::snprintf(out->title_id, sizeof out->title_id, "%s", title); return 0;
 }
@@ -142,7 +144,6 @@ extern "C" int gc_import_encrypted(const char* image, const char*, int ps4, cons
     std::snprintf(out->title_id, sizeof out->title_id, "%s", fixture.title.c_str());
     const auto name = std::string(pbc::fs::basename(image)); std::snprintf(out->dir_name, sizeof out->dir_name, "%s", name.substr(6).c_str());
     out->user_account_known = out->match = 1; out->user_account_id = fixture.account; out->ps4 = fixture.source_ps4;
-    if (fixture.live_operation && fixture.finishes && fixture.failure == "final_platform") out->ps4 = !fixture.source_ps4;
     if (fixture.imports > fixture.sources) {
         if (fixture.failure == "second_format") out->ps4 = !fixture.source_ps4;
         if (fixture.failure == "second_title") std::snprintf(out->title_id, sizeof out->title_id, "%s", fixture.source_ps4 ? "CUSA00002" : "PPSA00002");
@@ -203,7 +204,7 @@ int main(int argc, char** argv) {
     check(argc == 2, "preflight host fixture root missing"); pbc::fs::set_host_root(argv[1]);
     unsigned number = 1;
     run_case("", false, number++); run_case("", true, number++); run_case("missing_template", true, number++);
-    for (const std::string failure : {"finish_owner", "finish_account", "finish_database", "database_owner", "database_user", "database_missing", "database_duplicate", "database_slot_alias", "prepared_content", "extra_images", "extra_database", "schema_trigger", "schema_foreign_key", "stale_snapshot", "receiving_change", "receiving_metadata_change", "receiving_database_change", "window_closed", "game_running", "game_unknown", "stopped", "confirmed_zero", "zero_not_allowed", "zero_database_user", "identity_unreadable"}) run_case(failure, false, number++);
+    for (const std::string failure : {"finish_owner", "finish_account", "finish_database", "database_owner", "database_user", "database_missing", "database_duplicate", "database_slot_alias", "prepared_content", "extra_images", "extra_database", "replace_extra", "schema_trigger", "schema_foreign_key", "stale_snapshot", "receiving_change", "receiving_metadata_change", "receiving_database_change", "window_closed", "game_running", "game_unknown", "stopped", "confirmed_zero", "zero_not_allowed", "zero_database_user", "identity_unreadable"}) run_case(failure, false, number++);
     run_case("database_slot_alias", true, number++);
     for (const bool ps4 : {false, true}) {
         for (const std::string failure : {"format_mismatch", "title_family", "malformed_title", "second_format", "second_title", "second_slot", "other_supported_title"}) run_case(failure, ps4, number++);

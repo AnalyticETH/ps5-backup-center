@@ -12,13 +12,12 @@ are not imported. Initial differences and dual changes require review; missing
 established data and uncertain inspection stop the row. Timestamps and play time
 do not select a winner. Incoming-only saves still need valid ownership capability.
 
-Source and replacement choices must name the current generation and both observed
-fingerprints. A previous choice cannot authorize a changed save. Equal semantic
-content cannot confirm a baseline or a ready state when local ownership or
-database registration fails verification. A known destination identity may use
-an explicit `source: "depot", repair: true` choice with the same generation and
-fingerprint bindings. Repair uses the ordinary incoming capability, idle/window,
-safety-copy, preflight and verification checks. Unknown identities remain blocked.
+Identical content cannot confirm a baseline or a ready state when local ownership
+or database registration fails verification. A known destination identity may
+receive an explicitly reviewed repair from the depot, bound to the current
+generation and both fingerprints. Repair uses the ordinary incoming path with
+platform validation, an idle sync window, safety copies, preflight and final
+verification. Unknown identities remain blocked; no automatic repair is inferred.
 
 `native_sync::TransferOps` is the platform boundary. The production transfer
 sequence verifies source/private and depot archives, verifies a receiving safety

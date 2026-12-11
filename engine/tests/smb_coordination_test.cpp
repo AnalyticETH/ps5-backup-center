@@ -64,6 +64,27 @@ int main() {
     check(pbc::native_sync::copy_archive(*first, reference, root + "/copied.pbck", stop, copied, error) &&
           pbc::native_sync::verify_archive(*second, copied, stop, error), "SMB archive copy and independent readback failed");
     check(!pbc::native_sync::copy_archive(*second, reference, root + "/copied.pbck", stop, copied, error), "SMB replaced completed archive history");
+    check(first->read_regular_small(archive + "/manifest.json", read, text.size(), stop) && read == text &&
+          !first->read_regular_small(archive, read, text.size(), stop) && read.empty(), "SMB bounded regular-file reads did not distinguish directories");
+    pbc::Json lecture = pbc::Json::object(), inspected = pbc::Json::array(), inspected_image = pbc::Json::object();
+    inspected_image.set("name", "sdimg_slot"); inspected_image.set("fingerprint", digest(data)); inspected.push(inspected_image);
+    lecture.set("format", "pbck-lecture"); lecture.set("version", 1); lecture.set("raw_signature", digest(data)); lecture.set("images", inspected);
+    const auto lecture_text = lecture.dump() + "\n";
+    const std::string protection = "protected by user\n";
+    for (unsigned markers = 1; markers <= 3; ++markers) {
+        if (markers == 2) check(first->remove(archive + "/lecture.json"), "SMB sidecar fixture reset failed");
+        if (markers & 1) check(first->write_small(archive + "/lecture.json", lecture_text), "SMB lecture fixture write failed");
+        if (markers & 2) check(first->write_small(archive + "/protected", protection), "SMB protection fixture write failed");
+        check(pbc::native_sync::verify_archive(*second, reference, stop, error) &&
+              pbc::native_sync::copy_archive(*first, reference, root + "/sidecars-" + std::to_string(markers) + ".pbck", stop, copied, error) &&
+              pbc::native_sync::verify_archive(*second, copied, stop, error), "SMB sidecar verification and copy failed");
+        if (markers & 1) check(second->read_small(copied["path"].as_string() + "/lecture.json", read) && read == lecture_text, "SMB copy changed inspection metadata");
+        if (markers & 2) check(second->read_small(copied["path"].as_string() + "/protected", read) && read == protection, "SMB copy changed protection metadata");
+    }
+    check(first->write_small(archive + "/lecture.json", "invalid") && !pbc::native_sync::verify_archive(*second, reference, stop, error), "SMB malformed inspection metadata was accepted");
+    check(first->remove(archive + "/lecture.json") && first->mkdirs(archive + "/lecture.json") &&
+          !pbc::native_sync::verify_archive(*second, reference, stop, error), "SMB directory-shaped inspection metadata was accepted");
+    check(first->remove(archive + "/lecture.json") && first->write_small(archive + "/lecture.json", lecture_text), "SMB inspection metadata fixture restoration failed");
     check(first->write_small(archive + "/data/" + image, "corrupt") && !pbc::native_sync::verify_archive(*second, reference, stop, error), "SMB corrupt archive was accepted");
     check(first->remove(root), "SMB integration fixture cleanup failed");
     std::cout << "authenticated SMB coordination, immutable history and verified archive-transfer tests passed\n";

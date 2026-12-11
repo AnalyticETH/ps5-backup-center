@@ -2,6 +2,7 @@
 // commencer ; SMB, WebDAV, cloud ensuite). Le moteur de sauvegarde ne connaît que cette interface.
 // Les chemins sont ceux de l'appareil : chemin console pour le disque local, chemin distant sinon.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -46,6 +47,8 @@ public:
     }
     // 64 Mio : le manifeste d'une sauvegarde complète (≈ 30 000 fichiers) dépasse 16 Mio.
     virtual bool read_small(const std::string& path, std::string& out, std::uint64_t limit = 64u << 20) = 0;
+    // A bounded snapshot of one regular file; implementations must reject links and special files on the opened handle.
+    virtual bool read_regular_small(const std::string&, std::string& out, std::uint64_t, const std::atomic<bool>&) { out.clear(); return false; }
     virtual bool write_small(const std::string& path, std::string_view data) = 0;  // atomique
     virtual bool stat(const std::string& path, fs::Entry& out) = 0;
     virtual bool list(const std::string& dir, std::vector<fs::Entry>& out) = 0;

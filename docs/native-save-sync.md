@@ -19,6 +19,11 @@ seconds, starting a game, reaching the 15-minute deadline, or restarting the
 engine revokes write eligibility. A heartbeat cannot reopen an expired window.
 Background checks only queue pulls, even while a window exists. The window
 cannot prevent a home-screen launch; every write also needs a known idle probe.
+An independent observer keeps checking game state while inspection, SMB or
+restore callbacks block the worker. A detected session, unknown state or stale
+observer revokes the old window. Work then waits for another 60 seconds of
+confirmed idle time; incoming work also needs a newly entered window. This
+polling does not provide a game-launch interlock.
 
 **Sync ready** means the checked NAS state has no unresolved rows. It never
 means an offline console has no unpublished session. Network failures show an
@@ -45,6 +50,12 @@ legacy automatic active-save sync. The controller loads before the task worker,
 so old queued retention requests cannot prune protected history on restart.
 All completed archives, receiving safety copies and old depot generations are
 retained indefinitely.
+Generation floors belong to their physical SMB endpoint and shared depot root,
+independently of the private archive folder. Cached private archives, reviewed
+source decisions and per-save settings belong to their destination/root scope.
+Switching destinations invalidates the preview and window. Returning to a
+previous destination restores its own state, including rollback detection;
+password changes do not create a new destination identity.
 
 TV and web settings can pause/resume work, change automatic publishing, follow
 individual saves, and permit validated slot replacement for an individual
@@ -109,14 +120,21 @@ cannot invoke native multi-profile operations.
 | `status` | GET | Persistent pending work, transactions, recovery state, readiness and last NAS check |
 
 Configuration commands are queued and return `accepted`; inspect persistent
-status for completion. Window IDs do not survive a restart. Readiness is false
+status for completion (`last_command_result` and `last_command_error`). Accepted
+commands remain durable and visible while an earlier transaction reconciles.
+Non-live configuration commands resume after restart; an interrupted live
+selection is cancelled and requires another reviewed plan and window.
+Window IDs do not survive a restart. Readiness is false
 when its window expires, including while the worker is busy.
 
 ## Verification limits
 
 `sh engine/tests/run-host-tests.sh` exercises production profile selection,
 planning, coordination, archive integrity, scheduling, controller transfers,
-restore journals and TV confirmation handling. Set `SANITIZE=1` for ASan/UBSan.
+restore journals and TV confirmation handling. Lifecycle regressions include
+blocked-worker game sessions, reconciliation timing, queued settings, stalled
+game probes, destination switching and durable rollback protection. Set
+`SANITIZE=1` for ASan/UBSan.
 `run-smb-integration.sh` tests production SMB coordination in an isolated
 generated-data folder using its documented `PBC_SMB_TEST_*` environment.
 

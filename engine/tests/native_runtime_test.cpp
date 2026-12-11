@@ -9,13 +9,44 @@
 #include <iostream>
 #include <limits>
 #include <semaphore>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
+#include <utility>
 
 using pbc::Json;
 using namespace pbc::native_sync;
 namespace {
 void check(bool ok, const char* why) { if (!ok) { std::cerr << why << '\n'; std::exit(1); } }
 std::string digest(const std::string& value) { pbc::Sha256 hash; hash.add(value.data(), value.size()); return hash.hex(); }
+class SidecarSwapStore final : public pbc::store::Store {
+public:
+    SidecarSwapStore(std::string path, std::string replacement) : path_(std::move(path)), replacement_(std::move(replacement)) {}
+    bool swapped = false;
+    std::string label() const override { return storage_->label(); }
+    bool mkdirs(const std::string& path) override { return storage_->mkdirs(path); }
+    std::unique_ptr<pbc::store::Writer> create(const std::string& path, std::string& error) override { return storage_->create(path, error); }
+    std::unique_ptr<pbc::store::Reader> open(const std::string& path, std::string& error) override { return storage_->open(path, error); }
+    bool read_small(const std::string& path, std::string& out, std::uint64_t limit) override { return storage_->read_small(path, out, limit); }
+    bool read_regular_small(const std::string& path, std::string& out, std::uint64_t limit, const std::atomic<bool>& stop) override {
+        if (replacement_ == "unsupported") return Store::read_regular_small(path, out, limit, stop);
+        if (!swapped && path == path_) {
+            swapped = true;
+            check(::unlink(pbc::fs::host(path).c_str()) == 0, "remove sidecar between inventory and open");
+            if (replacement_ == "fifo") check(::mkfifo(pbc::fs::host(path).c_str(), 0600) == 0, "replace inventoried sidecar with FIFO");
+            else check(::symlink(pbc::fs::host(replacement_).c_str(), pbc::fs::host(path).c_str()) == 0, "replace inventoried sidecar with link");
+        }
+        return storage_->read_regular_small(path, out, limit, stop);
+    }
+    bool write_small(const std::string& path, std::string_view text) override { return storage_->write_small(path, text); }
+    bool stat(const std::string& path, pbc::fs::Entry& entry) override { return storage_->stat(path, entry); }
+    bool list(const std::string& path, std::vector<pbc::fs::Entry>& entries) override { return storage_->list(path, entries); }
+    bool space(const std::string& path, pbc::fs::Space& space) override { return storage_->space(path, space); }
+    bool remove(const std::string& path) override { return storage_->remove(path); }
+private:
+    std::string path_, replacement_;
+    std::unique_ptr<pbc::store::Store> storage_ = pbc::store::local();
+};
 void scheduling() {
     Runtime runtime; runtime.load(Json());
     runtime.observe("unknown", "", 100); check(!runtime.due(1000, true), "unknown startup state never starts save work");
@@ -67,7 +98,10 @@ void controller() {
     current.request("POST", "prefs", body, error); check(!error.empty(), "preferences cannot forge ownership validation evidence"); error.clear();
     body = Json::object(); body.set("enabled", true); body.set("remote_id", "existing-smb-destination");
     current.request("POST", "prefs", body, error); check(error.empty(), "configure command accepted");
-    eventually([&] { std::string e; return current.enabled() && !current.request("GET", "status", Json(), e)["command_running"].as_bool(); });
+    eventually([&] {
+        std::string e; const auto status = current.request("GET", "status", Json(), e);
+        return current.enabled() && !status["command_running"].as_bool() && status["game"]["state"].as_string() == "idle";
+    });
     body = Json::object(); body.set("action", "enter");
     current.request("POST", "window", body, error); check(!error.empty(), "offline uncertainty acknowledgement is required"); error.clear();
     body.set("acknowledge_offline_uncertainty", true);
@@ -105,6 +139,100 @@ void archives() {
     Json copied;
     check(copy_archive(*storage, reference, "/archives/copied", stop, copied, error) && verify_archive(*storage, copied, stop, error), "depot copy preserves manifest and completion hashes");
     check(!copy_archive(*storage, reference, "/archives/copied", stop, copied, error), "copy refuses an existing completed archive");
+    Json lecture = Json::object(), inspected = Json::array(), inspected_image = Json::object();
+    inspected_image.set("name", "sdimg_slot"); inspected_image.set("fingerprint", digest(payload)); inspected.push(inspected_image);
+    lecture.set("format", "pbck-lecture"); lecture.set("version", 1); lecture.set("raw_signature", digest(payload)); lecture.set("images", inspected);
+    const auto lecture_text = lecture.dump() + "\n";
+    const std::string protection = "prot\xc3\xa9g\xc3\xa9" "e par l'utilisateur\n";
+    for (unsigned markers = 1; markers <= 3; ++markers) {
+        if (markers == 2) check(storage->remove("/archives/source/lecture.json"), "remove first sidecar fixture");
+        if (markers & 1) write("/archives/source/lecture.json", lecture_text);
+        if (markers & 2) write("/archives/source/protected", protection);
+        error.clear();
+        check(verify_archive(*storage, reference, stop, error), "standard PBCK sidecars do not change verified payload identity");
+        check(copy_archive(*storage, reference, "/archives/sidecars-" + std::to_string(markers), stop, copied, error) &&
+              verify_archive(*storage, copied, stop, error), "copy preserves each supported sidecar combination");
+        std::string text;
+        for (const auto& [name, contents] : {std::pair{"lecture.json", lecture_text}, std::pair{"protected", protection}}) {
+            const bool present = name == std::string("lecture.json") ? (markers & 1) : (markers & 2);
+            if (present) check(storage->read_small(pbc::fs::join(copied["path"].as_string(), name), text) && text == contents, "sidecars are copied byte for byte");
+        }
+        check(storage->read_small(pbc::fs::join(copied["path"].as_string(), "manifest.json"), text) && text == manifest.dump(), "sidecars never rewrite the manifest");
+    }
+    write("/archives/source/data/" + image, "corruption");
+    check(!verify_archive(*storage, reference, stop, error) && !copy_archive(*storage, reference, "/archives/corrupt-with-sidecars", stop, copied, error), "valid sidecars cannot hide payload corruption");
+    write("/archives/source/data/" + image, payload);
+    check(storage->remove("/archives/source/lecture.json") && storage->remove("/archives/source/protected"), "reset valid sidecar fixtures");
+    unsigned rejected = 0;
+    const auto reject_sidecar = [&](const std::string& name, const std::string& contents) {
+        write("/archives/source/" + name, contents); error.clear();
+        check(!verify_archive(*storage, reference, stop, error) &&
+              !copy_archive(*storage, reference, "/archives/rejected-sidecar-" + std::to_string(++rejected), stop, copied, error), "malformed or oversized sidecars fail verification and copy");
+        check(storage->remove("/archives/source/" + name), "remove rejected sidecar fixture");
+    };
+    reject_sidecar("lecture.json", "not JSON");
+    reject_sidecar("lecture.json", "{}");
+    auto invalid_lecture = lecture; invalid_lecture.set("version", 2); reject_sidecar("lecture.json", invalid_lecture.dump());
+    invalid_lecture = lecture; invalid_lecture.set("raw_signature", "unknown"); reject_sidecar("lecture.json", invalid_lecture.dump());
+    invalid_lecture = lecture; invalid_lecture.set("images", Json::array()); reject_sidecar("lecture.json", invalid_lecture.dump());
+    Json invalid_images = Json::array(); invalid_images.push(Json()); invalid_lecture.set("images", invalid_images); reject_sidecar("lecture.json", invalid_lecture.dump());
+    reject_sidecar("lecture.json", std::string((4u << 20) + 1, 'x'));
+    reject_sidecar("protected", std::string(4097, 'x'));
+    reject_sidecar("protected", std::string("bad\0marker", 10));
+    for (const auto& name : {"lecture.json", "protected", "unexpected-directory", "data/unexpected-directory"}) {
+        const auto path = pbc::fs::join("/archives/source", name);
+        check(storage->mkdirs(path), "directory-shaped sidecar fixture"); error.clear();
+        check(!verify_archive(*storage, reference, stop, error) &&
+              !copy_archive(*storage, reference, "/archives/rejected-directory-" + std::to_string(++rejected), stop, copied, error), "sidecar directories and unexpected empty directories remain rejected");
+        check(storage->remove(path), "remove rejected directory fixture");
+    }
+    for (const auto& name : {"unexpected", "data/lecture.json", "data/protected"}) reject_sidecar(name, lecture_text);
+    write("/archives/lecture-source", lecture_text);
+    check(::symlink(pbc::fs::host("/archives/lecture-source").c_str(), pbc::fs::host("/archives/source/lecture.json").c_str()) == 0, "linked sidecar fixture");
+    check(!verify_archive(*storage, reference, stop, error), "sidecars cannot be symbolic links");
+    check(::unlink(pbc::fs::host("/archives/source/lecture.json").c_str()) == 0, "remove linked sidecar fixture");
+    check(::mkfifo(pbc::fs::host("/archives/source/protected").c_str(), 0600) == 0, "nonregular sidecar fixture");
+    check(!verify_archive(*storage, reference, stop, error), "sidecars cannot be FIFOs");
+    check(::unlink(pbc::fs::host("/archives/source/protected").c_str()) == 0, "remove nonregular sidecar fixture");
+    for (const auto& replacement : {std::string("fifo"), std::string("/archives/lecture-source")}) for (const bool copy : {false, true}) {
+        const auto path = "/archives/source/lecture.json";
+        write(path, lecture_text); SidecarSwapStore swapped(path, replacement); error.clear();
+        check(!(copy ? copy_archive(swapped, reference, "/archives/rejected-race-" + std::to_string(++rejected), stop, copied, error) :
+                       verify_archive(swapped, reference, stop, error)) && swapped.swapped, "sidecar type changes between inventory and open fail without following or blocking");
+        check(::unlink(pbc::fs::host(path).c_str()) == 0, "remove raced sidecar fixture");
+    }
+    write("/archives/source/protected", protection); SidecarSwapStore unsupported("", "unsupported");
+    check(!verify_archive(unsupported, reference, stop, error), "stores without atomic regular-file reads fail closed for sidecars");
+    check(storage->remove("/archives/source/protected"), "remove unsupported-store marker fixture");
+    std::string regular_text = "discard on failure";
+    stop = true;
+    check(!storage->read_regular_small("/archives/lecture-source", regular_text, 4u << 20, stop) && regular_text.empty(), "regular-file reads honor cancellation without returning partial data");
+    stop = false;
+    check(!storage->read_regular_small("/archives/lecture-source", regular_text, lecture_text.size() - 1, stop) && regular_text.empty(), "regular-file reads enforce their bound on the opened file");
+    check(storage->read_regular_small("/archives/lecture-source", regular_text, lecture_text.size(), stop) && regular_text == lecture_text, "bounded regular-file reads preserve exact bytes at the limit");
+    write("/archives/source/protected", "");
+    check(verify_archive(*storage, reference, stop, error) && copy_archive(*storage, reference, "/archives/empty-protection", stop, copied, error), "empty regular protection markers retain their presence-only meaning");
+    check(storage->remove("/archives/source/protected"), "remove empty marker fixture");
+    for (unsigned markers = 1; markers <= 3; ++markers) {
+        auto retained = reference; retained.set("path", "/archives/sidecars-" + std::to_string(markers));
+        check(verify_archive(*storage, retained, stop, error), "all completed sidecar archives remain retained and independently verifiable");
+    }
+    Json absence = Json::object(), absence_files = Json::array(), database_file = Json::object();
+    const std::string database = "consistent synthetic database";
+    absence.set("format", "pbc-native-absence"); absence.set("version", 1); absence.set("user_id", "00000001");
+    absence.set("title_id", "PPSA00001"); absence.set("platform", "PS5"); absence.set("database_rows", Json::array());
+    database_file.set("path", "savedata.db"); database_file.set("size", static_cast<std::uint64_t>(database.size())); database_file.set("sha256", digest(database)); absence_files.push(database_file); absence.set("files", absence_files);
+    write("/archives/absence/savedata.db", database); write("/archives/absence/manifest.json", absence.dump()); write("/archives/absence/complete", digest(absence.dump()) + "\n");
+    auto absent = reference; absent.set("absent", true); absent.set("path", "/archives/absence"); absent.set("archive_sha256", digest(absence.dump()));
+    write("/archives/absence/protected", protection);
+    check(verify_archive(*storage, absent, stop, error) && copy_archive(*storage, absent, "/archives/absence-copy", stop, copied, error) &&
+          verify_archive(*storage, copied, stop, error), "protecting an absence safety archive preserves verification and immutable copy");
+    check(storage->read_small("/archives/absence-copy/protected", regular_text) && regular_text == protection, "absence safety copy retains the protection marker");
+    write("/archives/absence/lecture.json", lecture_text);
+    check(!verify_archive(*storage, absent, stop, error), "inspection sidecars remain limited to PBCK save-image archives");
+    check(storage->remove("/archives/absence/lecture.json"), "remove invalid absence inspection sidecar");
+    write("/archives/absence/savedata.db", "corruption");
+    check(!verify_archive(*storage, absent, stop, error), "protection markers never mask corruption in absence safety payloads");
     write("/archives/source/data/" + image, "corruption");
     check(!verify_archive(*storage, reference, stop, error), "corrupt archive fails before any platform restore");
     write("/archives/source/data/" + image, payload); write("/archives/source/complete", "complete\n");

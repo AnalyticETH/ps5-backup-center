@@ -6,8 +6,10 @@
 #include "store/smb.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 #include "core/fs.hpp"
@@ -16,6 +18,7 @@
 extern "C" {
 #include <smb2/smb2.h>
 #include <smb2/libsmb2.h>
+#include <smb2/libsmb2-raw.h>
 }
 
 namespace pbc::store {
@@ -174,6 +177,73 @@ public:
             if (out.size() > limit) return false;
         }
         return true;
+    }
+
+    bool read_regular_small(const std::string& path, std::string& out, std::uint64_t limit, const std::atomic<bool>& stop) override {
+        out.clear();
+        if (stop) return false;
+        // Isolate the cancellable CREATE from other readers. Require the server's
+        // no-reparse open and read-only sharing; never fall back to following links.
+        Smb isolated(cfg_); std::string error;
+        if (!isolated.open(error) || stop) return false;
+        struct OpenState {
+            bool finished = false;
+            int status = -1;
+            std::uint32_t attributes = 0;
+            smb2_file_id id{};
+        } opened;
+        const auto abandon = [&] {
+            smb2_destroy_context(isolated.ctx_); isolated.ctx_ = nullptr; isolated.connected_ = false;
+        };
+        struct smb2_create_request request{};
+        request.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
+        request.desired_access = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES | SMB2_FILE_READ_EA;
+        request.share_access = SMB2_FILE_SHARE_READ;
+        request.create_disposition = SMB2_FILE_OPEN;
+        request.create_options = SMB2_FILE_NON_DIRECTORY_FILE | SMB2_FILE_OPEN_REPARSE_POINT;
+        const auto relative = isolated.to_rel(path); request.name = relative.c_str();
+        auto* pending = smb2_cmd_create_async(isolated.ctx_, &request,
+            [](struct smb2_context*, int status, void* data, void* opaque) {
+                auto& result = *static_cast<OpenState*>(opaque);
+                result.status = status; result.finished = true;
+                if (status == 0 && data) {
+                    const auto& reply = *static_cast<struct smb2_create_reply*>(data);
+                    result.attributes = reply.file_attributes; std::memcpy(result.id, reply.file_id, SMB2_FD_SIZE);
+                } else result.status = -1;
+            }, &opened);
+        if (!pending) return false;
+        smb2_queue_pdu(isolated.ctx_, pending);
+        while (!opened.finished) {
+            if (stop) { abandon(); return false; }
+            struct pollfd descriptor{}; descriptor.fd = smb2_get_fd(isolated.ctx_); descriptor.events = smb2_which_events(isolated.ctx_);
+            const int ready = ::poll(&descriptor, 1, 100);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0 || smb2_service(isolated.ctx_, descriptor.revents) < 0) { abandon(); return false; }
+        }
+        const std::uint32_t forbidden = SMB2_FILE_ATTRIBUTE_DIRECTORY | SMB2_FILE_ATTRIBUTE_REPARSE_POINT | 0x00000040u;  // FILE_ATTRIBUTE_DEVICE
+        if (opened.status != 0 || (opened.attributes & forbidden) || stop) return false;
+        auto* handle = smb2_fh_from_file_id(isolated.ctx_, &opened.id);
+        if (!handle) return false;
+        const auto regular = [](const struct smb2_stat_64& info) { return info.smb2_type == SMB2_TYPE_FILE && !(info.smb2_attributes & forbidden); };
+        struct smb2_stat_64 before{}, after{};
+        bool ok = smb2_fstat(isolated.ctx_, handle, &before) == 0 && regular(before) && before.smb2_size <= limit;
+        char buffer[65536];
+        const auto chunk = std::min<std::uint32_t>(sizeof buffer, smb2_get_max_read_size(isolated.ctx_));
+        if (!chunk) ok = false;
+        while (ok) {
+            if (stop) { ok = false; break; }
+            const int n = smb2_read(isolated.ctx_, handle, reinterpret_cast<std::uint8_t*>(buffer), chunk);
+            if (n < 0 || (n > 0 && static_cast<std::uint64_t>(n) > limit - out.size())) { ok = false; break; }
+            if (!n) break;
+            out.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (stop) ok = false;
+        if (ok) ok = smb2_fstat(isolated.ctx_, handle, &after) == 0 && regular(after) && before.smb2_size == after.smb2_size &&
+                     after.smb2_size == out.size() && before.smb2_mtime == after.smb2_mtime && before.smb2_mtime_nsec == after.smb2_mtime_nsec &&
+                     before.smb2_ctime == after.smb2_ctime && before.smb2_ctime_nsec == after.smb2_ctime_nsec;
+        if (smb2_close(isolated.ctx_, handle) != 0 || stop) ok = false;
+        if (!ok) out.clear();
+        return ok;
     }
 
     bool write_small(const std::string& path, std::string_view data) override {

@@ -168,10 +168,23 @@ void Ui::native_sync_row() {
         Json body = Json::object(), keys = Json::array(); keys.push(row["key"]); body.set("keys", keys); body.set("revision", native_sync_plan_["revision"]);
         body.set("generation", native_sync_plan_["generation"]); body.set("window_id", native_sync_window_);
         open_actions(tr("Apply reviewed saves"), {{tr("Apply selected saves"), [this, body] { native_sync_post("start", body); }}, {tr("Cancel"), [] {}}});
-        popup_note_ = tr("Verified receiving safety copies are created before any live write. Keep this window open and wait before launching a game.");
+        popup_note_ = row["repair_required"].as_bool() ? std::string(tr("Repair local save ownership and registration from the NAS copy.")) + " " : "";
+        popup_note_ += tr("Verified receiving safety copies are created before any live write. Keep this window open and wait before launching a game.");
         return;
     }
     const auto blocker = row["blocker"].as_string();
+    if (blocker == "receiving_repair_review") {
+        const auto generation = native_sync_plan_["generation"];
+        open_actions(tr("Review save repair"), {{tr("Use NAS copy to repair"), [this, row, generation] {
+            Json decision = Json::object(), decisions = native_sync_prefs_["decisions"], body = Json::object(); if (!decisions.is_object()) decisions = Json::object();
+            decision.set("source", "depot"); decision.set("repair", true); decision.set("generation", generation);
+            decision.set("local_fingerprint", row["local"]["fingerprint"]); decision.set("depot_fingerprint", row["depot"]["fingerprint"]);
+            decisions.set(row["key"].as_string(), decision); body.set("decisions", decisions);
+            native_sync_post("prefs", body, [this] { native_sync_prefs_ = Json(); native_sync_load(true); });
+        }}, {tr("Cancel"), [] {}}});
+        popup_note_ = tr("Local ownership or database registration is not verified. Repair uses the NAS copy after safety backups and compatibility checks. Both versions are retained.");
+        return;
+    }
     if (blocker != "both_changed" && blocker != "initial_difference_review" && blocker != "extra_slots_review") { toast(row["message"].as_string()); return; }
     std::vector<std::pair<std::string, std::function<void()>>> choices;
     const auto generation = native_sync_plan_["generation"];
@@ -225,10 +238,10 @@ void Ui::native_sync_draw(Surface& s) {
     s.text(font_, x, 607, "This PS5: " + row["local"]["fingerprint"].as_string(), small, color::text, w);
     s.text(font_, x, 650, "NAS depot: " + row["depot"]["fingerprint"].as_string(), small, color::text, w);
     s.text(font_, x, 693, "Destination profile: " + row["user_id"].as_string() + " / " + row["platform"].as_string() + " / " + row["title_id"].as_string(), small, color::text, w);
-    s.text(font_, x, 736, "Source: " + std::string(row["action"].as_string() == "pull" || row["pending_action"].as_string() == "pull" ? "NAS depot / " + row["depot"]["archive"]["source_user_id"].as_string() : "This PS5"), small, color::text, w);
+    s.text(font_, x, 736, "Source: " + std::string(row["repair_required"].as_bool() || row["action"].as_string() == "pull" || row["pending_action"].as_string() == "pull" ? "NAS depot / " + row["depot"]["archive"]["source_user_id"].as_string() : "This PS5"), small, color::text, w);
     s.text(font_, x, 779, "Source archive: " + row["depot"]["archive"]["path"].as_string(), small, color::muted, w);
     s.text(font_, x, 822, "Receiving safety archive: " + native_sync_prefs_["private_root"].as_string(), small, color::muted, w);
-    s.text(font_, x, 865, tr(row["replace_complete_set"].as_bool() ? "Replace complete receiving save set" : row["action"].as_string() == "pull" ? "Install incoming save" : "No live write") + std::string(" / ") + tr("Generation") + ": " + std::to_string(native_sync_plan_["generation"].as_int()), small, color::text, w);
+    s.text(font_, x, 865, tr(row["replace_complete_set"].as_bool() ? "Replace complete receiving save set" : row["action"].as_string() == "pull" ? row["repair_required"].as_bool() ? "Repair local save ownership and registration" : "Install incoming save" : "No live write") + std::string(" / ") + tr("Generation") + ": " + std::to_string(native_sync_plan_["generation"].as_int()), small, color::text, w);
     s.text(font_, x, 907, tr("Both pre-transfer backups are retained indefinitely"), small, color::muted, w);
     draw_footer(s, {{0, tr("Review selected save")}, {2, tr("Menu")}, {1, tr("Back")}});
 }

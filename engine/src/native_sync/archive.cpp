@@ -1,5 +1,6 @@
 #include "native_sync/archive.hpp"
 
+#include <map>
 #include <set>
 
 #include "core/fs.hpp"
@@ -36,17 +37,45 @@ bool file_hash(store::Store& storage, const std::string& path, const std::string
     if (total != size || hash.hex() != expected) { error = "archive hash or size verification failed"; return false; }
     return true;
 }
-bool tree(store::Store& storage, const std::string& root, const std::string& prefix, std::set<std::string>& names, unsigned depth, std::string& error) {
+bool tree(store::Store& storage, const std::string& root, const std::string& prefix, std::set<std::string>& names,
+          std::set<std::string>& directories, unsigned depth, std::string& error) {
     std::vector<fs::Entry> entries;
     if (depth > 10 || !storage.list(fs::join(root, prefix), entries)) { error = "archive directory unreadable"; return false; }
     for (const auto& entry : entries) {
         if (!saves::valid_save_component(entry.name)) { error = "invalid archive entry"; return false; }
         const auto path = prefix.empty() ? entry.name : fs::join(prefix, entry.name);
-        if (entry.dir) { if (!tree(storage, root, path, names, depth + 1, error)) return false; }
+        if (entry.dir) {
+            if (prefix.empty() && (entry.name == "lecture.json" || entry.name == "protected")) { error = "archive sidecar is a directory"; return false; }
+            if (!directories.insert(path).second || !tree(storage, root, path, names, directories, depth + 1, error)) return false;
+        }
         else if (!names.insert(path).second) { error = "duplicate archive entry"; return false; }
     }
     return true;
 }
+bool read_sidecar(store::Store& storage, const std::string& root, const std::string& name, std::string& text,
+                  const std::atomic<bool>& stop, std::string& error) {
+    const auto path = fs::join(root, name);
+    const std::uint64_t limit = name == "lecture.json" ? 4u << 20 : 4096;
+    if (stop || !storage.read_regular_small(path, text, limit, stop) || text.size() > limit || stop) {
+        error = "archive sidecar is unreadable, oversized or not a regular file"; return false;
+    }
+    if (name == "lecture.json") {
+        Json value;
+        if (!Json::parse(text, value) || value["format"].as_string() != "pbck-lecture" || value["version"].as_number(-1) != 1 ||
+            !content_hash(value["raw_signature"].as_string()) || !value["images"].is_array() || !value["images"].size()) {
+            error = "invalid archive inspection sidecar"; return false;
+        }
+        for (const auto& image : value["images"].items()) if (!image.is_object()) { error = "invalid archive inspection image metadata"; return false; }
+    } else for (const unsigned char character : text) if ((character < 32 && character != '\t' && character != '\r' && character != '\n') || character == 127) {
+        error = "invalid archive protection marker"; return false;
+    }
+    return true;
+}
+struct ArchiveInventory {
+    std::set<std::string> files;
+    std::map<std::string, std::string> sidecars;
+    std::string manifest, completion;
+};
 bool copy_file(store::Store& storage, const std::string& from, const std::string& to, const std::atomic<bool>& stop, std::string& error) {
     auto source = storage.open(from, error); auto destination = storage.create(to, error);
     if (!source || !destination) return false;
@@ -80,7 +109,9 @@ bool archive_bytes(store::Store& storage, const Json& reference, std::uint64_t& 
     }
     return true;
 }
-bool verify_archive(store::Store& storage, const Json& reference, const std::atomic<bool>& stop, std::string& error) {
+namespace {
+bool inspect_archive(store::Store& storage, const Json& reference, const std::atomic<bool>& stop,
+                     ArchiveInventory& inventory, std::string& error) {
     const auto path = reference["path"].as_string();
     std::string text, completion; Json manifest; fs::Entry complete;
     if (!sync_profiles::valid_user(reference["source_user_id"].as_string()) || !opaque_id(reference["console_id"].as_string()) ||
@@ -119,19 +150,37 @@ bool verify_archive(store::Store& storage, const Json& reference, const std::ato
         }
         if (!images || !content_hash(reference["fingerprint"].as_string()) || reference["fingerprint_version"].as_number(-1) != fingerprint_version) { error = "archive has no complete selected save images"; return false; }
     }
-    std::set<std::string> actual;
-    if (!tree(storage, path, "", actual, 0, error) || actual != expected) { if (error.empty()) error = "archive contains missing or unexpected files"; return false; }
+    std::set<std::string> actual, directories, expected_directories;
+    if (!tree(storage, path, "", actual, directories, 0, error)) return false;
+    // Standard PBCK UI metadata is optional and never evidence of payload integrity.
+    for (const char* name : {"lecture.json", "protected"}) if (!expected.count(name) &&
+        (name == std::string("protected") || !reference["absent"].as_bool()) && actual.erase(name)) {
+        std::string sidecar;
+        if (!read_sidecar(storage, path, name, sidecar, stop, error)) return false;
+        inventory.sidecars.emplace(name, std::move(sidecar));
+    }
+    for (const auto& name : expected) for (auto slash = name.find('/'); slash != std::string::npos; slash = name.find('/', slash + 1))
+        expected_directories.insert(name.substr(0, slash));
+    if (actual != expected || directories != expected_directories) { error = "archive contains missing or unexpected files or directories"; return false; }
+    inventory.files = std::move(expected); inventory.manifest = std::move(text); inventory.completion = std::move(completion);
     return true;
+}
+}  // namespace
+
+bool verify_archive(store::Store& storage, const Json& reference, const std::atomic<bool>& stop, std::string& error) {
+    ArchiveInventory inventory;
+    return inspect_archive(storage, reference, stop, inventory, error);
 }
 bool copy_archive(store::Store& storage, const Json& source, const std::string& destination,
                   const std::atomic<bool>& stop, Json& result, std::string& error) {
-    if (!verify_archive(storage, source, stop, error)) return false;
+    ArchiveInventory inventory;
+    if (!inspect_archive(storage, source, stop, inventory, error)) return false;
     const auto parent = std::string(fs::dirname(destination));
     std::vector<fs::Entry> siblings;
     if (!storage.mkdirs(parent) || !storage.list(parent, siblings)) { error = "depot archive parent unavailable"; return false; }
     for (const auto& sibling : siblings) if (sibling.name == fs::basename(destination)) { error = "depot archive already exists; immutable history preserved"; return false; }
-    std::string text; Json manifest;
-    if (!storage.read_small(fs::join(source["path"].as_string(), "manifest.json"), text, 16u << 20) || digest(text) != source["archive_sha256"].as_string() || !Json::parse(text, manifest)) return false;
+    Json manifest;
+    if (!Json::parse(inventory.manifest, manifest)) return false;
     std::uint64_t bytes = 0;
     for (const auto& file : manifest["files"].items()) {
         const auto size = file["size"].as_int(-1);
@@ -141,14 +190,16 @@ bool copy_archive(store::Store& storage, const Json& source, const std::string& 
     fs::Space space;
     if (!storage.space(parent, space) || space.free < bytes + (1ull << 30)) { error = "insufficient or unknown depot archive space"; return false; }
     if (!storage.mkdirs(destination)) return false;
-    std::set<std::string> names;
-    if (!tree(storage, source["path"].as_string(), "", names, 0, error)) return false;
-    names.erase("complete");
-    for (const auto& name : names) {
+    inventory.files.erase("complete"); inventory.files.erase("manifest.json");
+    for (const auto& name : inventory.files) {
         if (!storage.mkdirs(std::string(fs::dirname(fs::join(destination, name)))) ||
             !copy_file(storage, fs::join(source["path"].as_string(), name), fs::join(destination, name), stop, error)) return false;
     }
-    if (!copy_file(storage, fs::join(source["path"].as_string(), "complete"), fs::join(destination, "complete"), stop, error)) { error = "depot archive completion marker failed"; return false; }
+    if (stop || !storage.write_small(fs::join(destination, "manifest.json"), inventory.manifest)) { error = "depot archive manifest copy failed"; return false; }
+    for (const auto& [name, sidecar] : inventory.sidecars) if (stop || !storage.write_small(fs::join(destination, name), sidecar)) {
+        error = "depot archive sidecar copy failed"; return false;
+    }
+    if (stop || !storage.write_small(fs::join(destination, "complete"), inventory.completion)) { error = "depot archive completion marker failed"; return false; }
     result = source; result.set("path", destination);
     return verify_archive(storage, result, stop, error);
 }
