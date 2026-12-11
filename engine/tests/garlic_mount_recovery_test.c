@@ -76,9 +76,9 @@ static int test_setuid(uid_t uid) { (void)uid; return 0; }
 static void test_sync(void) {}
 
 uint64_t kernel_get_ucred_authid(pid_t pid) { (void)pid; return 0; }
-void kernel_get_ucred_caps(pid_t pid, void* caps) { (void)pid; memset(caps, 0, 16); }
-void kernel_set_ucred_authid(pid_t pid, uint64_t authid) { (void)pid; (void)authid; }
-void kernel_set_ucred_caps(pid_t pid, const void* caps) { (void)pid; (void)caps; }
+int kernel_get_ucred_caps(pid_t pid, uint8_t* caps) { (void)pid; memset(caps, 0, 16); return 0; }
+int kernel_set_ucred_authid(pid_t pid, uint64_t authid) { (void)pid; (void)authid; return 0; }
+int kernel_set_ucred_caps(pid_t pid, const uint8_t* caps) { (void)pid; (void)caps; return 0; }
 int sceFsInitUmountSaveDataOpt(UmountOpt* opt) { (void)opt; return 0; }
 int sceFsUmountSaveData(UmountOpt* opt, const char* path, int handle, int ignore) {
     (void)opt; (void)handle; (void)ignore; ++unmounts;
@@ -98,8 +98,6 @@ int sceFsTransactionSaveDataReadParam(const char* path, void* buf, uint32_t size
 int sceFsTransactionSaveDataWriteParam(const char* path, const void* buf, uint32_t size) { (void)path; (void)buf; (void)size; return -1; }
 int sceRegMgrGetBin(int key, void* data, size_t size) { (void)key; (void)data; (void)size; return -1; }
 int sceRegMgrGetStr(int key, char* data, size_t size) { (void)key; (void)data; (void)size; return -1; }
-int sceUserServiceInitialize(const void* options) { (void)options; return 0; }
-int sceUserServiceGetNpAccountId(int user, uint64_t* account) { (void)user; *account = 0; return -1; }
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 0; }
 void sceLncUtilGetAppTitleId(unsigned int id, char* title) { (void)id; title[0] = 0; }
 #if defined(TEST_ACCOUNT_IDENTITY)

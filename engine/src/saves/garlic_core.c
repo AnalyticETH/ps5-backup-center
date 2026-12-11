@@ -1366,7 +1366,8 @@ out:
 int gc_unmount(void) {
     pthread_mutex_lock(&g_mtx);
     creds_save();
-    int ret = unmount_save();
+    int ret = init_once();
+    if (ret == 0) ret = unmount_save();
     if (ret == 0) remove_import_tmp();
     creds_restore();
     pthread_mutex_unlock(&g_mtx);

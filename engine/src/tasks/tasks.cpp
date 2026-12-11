@@ -143,8 +143,15 @@ bool Queue::load() {
         t.progress.bytes_total = static_cast<std::uint64_t>(p["bytes_total"].as_int());
         t.progress.files_done = static_cast<unsigned>(p["files_done"].as_int());
         t.progress.files_total = static_cast<unsigned>(p["files_total"].as_int());
-        if (t.state == State::running || (t.type == Type::restore_save && interrupted_restore(t.request, t.started, to_string(t.state)))) {
-            if (t.type == Type::restore_save && restore_requires_reconciliation(t.request)) {
+        const bool before_write = t.type == Type::restore_save && restore_no_live_write(t.request, t.report, to_string(t.state), t.code);
+        if (before_write) t.report.set("no_live_write", true);
+        const bool interrupted = t.type == Type::restore_save && interrupted_restore(t.request, t.started, to_string(t.state), t.report, t.code);
+        if (interrupted && !t.request["verified_transaction"].as_bool()) {
+            const auto state_dir = t.request["state_dir"].as_string(); std::string error;
+            if (state_dir.empty() || state_dir.front() != '/' || !saves::restore_pause_incoming(state_dir, t.id, "interrupted legacy restore requires reviewed recovery", error)) return false;
+        }
+        if (t.state == State::running || interrupted) {
+            if (t.type == Type::restore_save && restore_requires_reconciliation(t.request) && !before_write) {
                 t.state = State::paused;
                 t.code = "restore_reconciliation_required";
                 t.error = "interrupted save restore: inspect recovery state before another write";
@@ -275,8 +282,9 @@ bool Queue::resume(const std::string& id) {
     std::lock_guard<std::mutex> l(mu_);
     Task* t = find(id);
     if (!t || (t->state != State::paused && t->state != State::failed)) return false;
-    if (t->type == Type::restore_save && (interrupted_restore(t->request, t->started, to_string(t->state)) ||
-        t->code == "restore_reconciliation_required" || t->report["requires_recovery"].as_bool())) return false;
+    if (t->type == Type::restore_save && (interrupted_restore(t->request, t->started, to_string(t->state), t->report, t->code) ||
+        (t->code == "restore_reconciliation_required" && !restore_no_live_write(t->request, t->report, to_string(t->state), t->code)) ||
+        t->report["requires_recovery"].as_bool())) return false;
     t->state = State::queued;
     t->error.clear();
     save(*t);
@@ -408,6 +416,11 @@ void Queue::worker() {
             t->state = State::running;
             if (!t->started) t->started = now_unix();
             t->error.clear();
+            if (t->type == Type::restore_save) {
+                // A previous harmless refusal cannot prove that this new attempt made no writes.
+                t->report.set("no_live_write", false);
+                t->code.clear();
+            }
             if (!save(*t)) {
                 t->state = State::paused;
                 t->code = "task_journal_failed";
@@ -669,6 +682,7 @@ void Queue::run_one(Task& t) {
         else if (interrupt_) t.state = State::running;
         else { t.state = State::failed; t.error = r.error; }
     } else if (t.type == Type::restore_save) {
+        t.report = Json::object(); t.report.set("no_live_write", true);
         if (!t.request["check_only"].as_bool() && !t.request["recover_transaction"].as_bool() &&
             !saves::restore_incoming_allowed(t.request["state_dir"].as_string(), t.error)) {
             t.state = State::failed; t.code = "restore_reconciliation_required"; return;

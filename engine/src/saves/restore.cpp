@@ -10,6 +10,7 @@
 #include "saves/source_selection.hpp"
 #include "saves/verified_restore.hpp"
 #include "saves/operations.hpp"
+#include "saves/restore_state.hpp"
 #include "sqlite3.h"
 
 namespace pbc::saves {
@@ -53,7 +54,11 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     std::lock_guard<std::recursive_mutex> operation(operation_mutex());
     if (req.verified_transaction) return verified_restore_save(req, progress, stop);
     RestoreSaveResult res;
+    res.report.set("no_live_write", true);
     auto fail = [&](const std::string& code, const std::string& msg) { res.code = code; res.error = msg; log("restore-save failed code=%s %s", code.c_str(), msg.c_str()); return res; };
+    std::string gate_error;
+    if (!req.check_only && !restore_incoming_allowed(req.state_dir, gate_error))
+        return fail("restore_reconciliation_required", gate_error);
     gc_set_log(garlic_log);
     char err[512] = {0};
 
@@ -171,6 +176,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
             }
         }
         gc_finish_info fin{};
+        res.report.set("no_live_write", false);
         if (gc_import_finish(req.user_id.c_str(), nullptr, &fin, err, sizeof err) != 0 || fin.sfo_zeroed) {
             gc_unmount();
             return fail("finish", i.name + " : import non terminé (" + err + ")");

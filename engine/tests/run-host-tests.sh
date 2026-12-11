@@ -5,6 +5,8 @@ build_dir=$(mktemp -d "${TMPDIR:-/tmp}/pbc-sync-tests.XXXXXX")
 trap 'rm -rf -- "$build_dir"' EXIT HUP INT TERM
 
 sanitizers=""
+link_gc="-Wl,--gc-sections"
+if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi
 if [ "${SANITIZE:-0}" = 1 ]; then
     sanitizers="-fsanitize=address,undefined -fno-omit-frame-pointer"
 fi
@@ -16,6 +18,24 @@ fi
     -o "$build_dir/sync_profiles_test"
 "$build_dir/sync_profiles_test"
 "${CC:-cc}" -std=c11 -c "$root/engine/third_party/self_update_sha256.c" -o "$build_dir/sha256.o"
+"${CC:-cc}" -std=c11 -O1 -g $sanitizers -w -pthread \
+    -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_DEPRECATED -DSQLITE_DQS=0 \
+    -c "$root/engine/third_party/sqlite/sqlite3.c" -o "$build_dir/sqlite3.o"
+"${CC:-cc}" -std=c11 -g $sanitizers -pthread \
+    -I"$root/engine/tests/ps5_stubs" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/garlic_mount_recovery_test.c" "$build_dir/sqlite3.o" -lm \
+    -o "$build_dir/garlic_mount_recovery_test"
+"$build_dir/garlic_mount_recovery_test"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/legacy_restore_safety_test.cpp" "$root/engine/src/tasks/tasks.cpp" \
+    "$root/engine/src/saves/restore_transaction.cpp" "$root/engine/src/saves/restore_state.cpp" \
+    "$root/engine/src/saves/source_selection.cpp" "$root/engine/src/sync_profiles.cpp" \
+    "$root/engine/src/model/model.cpp" "$root/engine/src/store/local.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -o "$build_dir/legacy_restore_safety_test"
+"$build_dir/legacy_restore_safety_test" "$build_dir/legacy-safety-console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
     "$root/engine/tests/restore_transaction_test.cpp" \
@@ -26,7 +46,7 @@ fi
     "$root/engine/src/sync_profiles.cpp" \
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" \
     "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -lsqlite3 \
+    "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -pthread \
     -o "$build_dir/restore_transaction_test"
 "$build_dir/restore_transaction_test" "$build_dir/console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
@@ -37,11 +57,9 @@ fi
     "$root/engine/src/accounts/accounts.cpp" \
     "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/verified_restore_preflight_test"
+    "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -pthread -o "$build_dir/verified_restore_preflight_test"
 "$build_dir/verified_restore_preflight_test" "$build_dir/preflight-console"
 
-link_gc="-Wl,--gc-sections"
-if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
     -ffunction-sections -fdata-sections $link_gc \
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
