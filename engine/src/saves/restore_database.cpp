@@ -179,6 +179,7 @@ bool restore_database_owner(const Json& value, std::uint64_t account, std::uint3
     }
     return true;
 }
+
 bool restore_save_state(const std::string& user, const std::string& title, bool ps4, Json& state, std::string& error) {
     if (!sync_profiles::valid_user(user) || !valid_save_component(title)) { error = "invalid save state identity"; return false; }
     const auto database = std::string("/system_data/") + (ps4 ? "savedata/" : "savedata_prospero/") + user + "/db/user/savedata.db";

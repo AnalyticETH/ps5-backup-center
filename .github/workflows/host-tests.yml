@@ -5,6 +5,7 @@ permissions:
 jobs:
   sync-profiles:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: SQLite headers and library for restore recovery tests
@@ -15,3 +16,14 @@ jobs:
         env:
           SANITIZE: "1"
         run: sh engine/tests/run-host-tests.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native sync desktop and mobile browser flows
+        env:
+          PBC_UI_SCREENSHOTS: ${{ runner.temp }}/native-sync-ui
+        run: node engine/tests/native_web_test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-sync-web-fixtures
+          path: ${{ runner.temp }}/native-sync-ui

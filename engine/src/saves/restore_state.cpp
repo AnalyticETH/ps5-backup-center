@@ -33,7 +33,7 @@ Json restore_recovery_status(const std::string& state_dir) {
             }
             const Json& journal = transaction.journal();
             const std::string state = journal["state"].as_string();
-            if (state == "verified" || state == "recovered" || state == "prepared") continue;
+            if (state == "verified" || state == "archived" || state == "recovered" || state == "prepared") continue;
             blocked = true;
             if (state == "recovering" || journal["recovery_attempted"].as_bool()) paused = true;
             row.set("state", state); row.set("identity", journal["identity"]); pending.push(row);

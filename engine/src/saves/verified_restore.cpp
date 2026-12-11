@@ -22,6 +22,7 @@
 #include "saves/restore_state.hpp"
 #include "saves/source_selection.hpp"
 #include "sync_profiles.hpp"
+#include "native_sync/model.hpp"
 
 namespace pbc::saves {
 namespace {
@@ -80,7 +81,7 @@ bool same_rows(const std::string& db, const std::string& title, const Json& expe
 bool content_matches(const std::vector<std::string>& paths, const std::string& expected) {
     std::string error;
     const Json images = inspect_images(paths, error);
-    return error.empty() && !images.items().empty() && aggregate_version(images)["fingerprint"].as_string() == expected;
+    return error.empty() && !images.items().empty() && native_sync::semantic_fingerprint(images) == expected;
 }
 bool protected_unchanged(const RestoreTransaction& transaction, bool ignore_targets) {
     const Json& journal = transaction.journal();
@@ -111,7 +112,9 @@ bool protected_unchanged(const RestoreTransaction& transaction, bool ignore_targ
                 const std::string recovery = fs::join(std::string(fs::dirname(target)), ".pbc-recover-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
                 if (file["existed"].as_bool() && path == recovery && restore_file_hash(path) == file["before_hash"].as_string()) temporary = true;
                 const std::string displaced = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(transaction.directory())) + "-" + std::string(fs::basename(target)));
-                if (!file["existed"].as_bool() && path == displaced && restore_file_hash(path) == file["after_hash"].as_string()) temporary = true;
+                const std::string displaced_hash = file["displace"].as_bool() ? file["before_hash"].as_string() :
+                                                   !file["existed"].as_bool() ? file["after_hash"].as_string() : "";
+                if (!displaced_hash.empty() && path == displaced && restore_file_hash(path) == displaced_hash) temporary = true;
             }
             if (!temporary) return false;
         }
@@ -168,7 +171,7 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     if (!restore_workspace(req.state_dir, required, error)) return fail("workspace", error);
     const Json source_inspection = inspect_images(images, error, &stop, progress);
     if (!error.empty() || source_inspection.size() != images.size()) return fail("inspect", error.empty() ? "incomplete source inspection" : error);
-    const std::string expected_fp = aggregate_version(source_inspection)["fingerprint"].as_string();
+    const std::string expected_fp = native_sync::semantic_fingerprint(source_inspection);
     if (expected_fp.empty()) return fail("inspect", "source content fingerprint unavailable");
 
     // All input images receive a non-writing compatibility check before preparation.
@@ -185,14 +188,11 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
         if (!ok || !unmounted || !import_matches(pre, req, name.substr(6), is_ps4, account))
             return fail("preflight", "source platform, ownership or title verification failed");
     }
+
     Json reviewed_state;
     if (!restore_save_state(req.user_id, req.title_id, ps4, reviewed_state, error) ||
-        (!req.expected_receiving_state.empty() && reviewed_state["fingerprint"].as_string() != req.expected_receiving_state))
+        ((!req.check_only || !req.expected_receiving_state.empty()) && reviewed_state["fingerprint"].as_string() != req.expected_receiving_state))
         return fail("receiving_changed", "receiving save no longer matches its verified safety snapshot");
-    const auto receiving_unchanged = [&] {
-        Json current;
-        return restore_save_state(req.user_id, req.title_id, ps4, current, error) && current.dump() == reviewed_state.dump();
-    };
 
     const std::string db = database(req.user_id, ps4), initial_db = fs::join(work, "before.db");
     Json before_rows;
@@ -228,28 +228,42 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     const auto raw_user = static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16));
     if (!restore_database_rows(staged_db, req.title_id, after_rows, error) || !restore_database_owner(after_rows, identity_read.account_id, raw_user))
         return fail("database", error.empty() ? "prepared database ownership does not match the selected profile" : error);
-    std::set<std::string> expected_slots, prepared_slots;
+    std::set<std::string> slots;
     for (const auto& name : names) {
         std::string encoded; constexpr char hex[] = "0123456789abcdef";
         for (const unsigned char c : name.substr(6)) { encoded += hex[c >> 4]; encoded += hex[c & 15]; }
-        expected_slots.insert(encoded);
+        slots.insert(encoded);
     }
-    for (const auto& row : after_rows.items()) {
-        const auto slot = row["dir_name"]["value"].as_string();
-        if (!expected_slots.count(slot)) return fail("extra_slots", "receiving database has extra slots requiring review");
-        if (!prepared_slots.insert(slot).second) return fail("database", "prepared database slots are duplicated");
+    Json selected_rows = Json::array(); std::set<std::string> prepared_slots;
+    for (const auto& row : after_rows.items()) if (slots.count(row["dir_name"]["value"].as_string())) {
+        if (!prepared_slots.insert(row["dir_name"]["value"].as_string()).second) return fail("database", "prepared database slots are duplicated");
+        selected_rows.push(row);
     }
-    if (prepared_slots != expected_slots) return fail("database", "prepared database slots are incomplete");
+    if (prepared_slots != slots) return fail("database", "prepared database slots are incomplete");
+    if (selected_rows.size() != after_rows.size()) {
+        if (!req.replace_complete_set) return fail("extra_slots", "receiving database has extra slots requiring reviewed replacement");
+        if (!restore_database_apply(staged_db, req.title_id, after_rows, selected_rows, error)) return fail("database", error);
+        after_rows = selected_rows;
+    }
     std::vector<RestoreFile> files;
     if (!files_for(fs::join(staged, "images"), save_dir(req.user_id, req.title_id, ps4), files)) return fail("prepare", "prepared image set unreadable");
     if (fs::exists(fs::host(fs::join(staged, "meta"))) && !files_for(fs::join(staged, "meta"), meta_dir(req.user_id, req.title_id, ps4), files)) return fail("prepare", "prepared metadata unreadable");
-    // Until complete-set replacement is explicitly approved, extra live slots block.
     std::vector<std::string> current_images;
     collect_images(save_dir(req.user_id, req.title_id, ps4), current_images);
-    for (const auto& image : current_images) if (!names.count(std::string(fs::basename(image)))) return fail("extra_slots", "receiving-only save slots require review");
+    for (const auto& image : current_images) if (!names.count(std::string(fs::basename(image)))) {
+        if (!req.replace_complete_set) return fail("extra_slots", "receiving-only save slots require review");
+        files.push_back({image, "", true});
+        const auto slot = std::string(fs::basename(image)).substr(6);
+        for (const auto& companion : {fs::join(live_images, slot + ".bin"), fs::join(live_images, "sdimg_sce_bu_" + slot), fs::join(live_images, "sce_bu_" + slot + ".bin"), fs::join(live_meta, slot + "_icon0.png")}) {
+            struct stat st{};
+            if (::lstat(fs::host(companion).c_str(), &st) == 0) files.push_back({companion, "", true});
+            else if (errno != ENOENT) return fail("safety", "receiving slot companion unreadable");
+        }
+    }
     if (req.check_only) {
         if (!req.window_valid() || !idle() || stop) return fail("restore_window", "restore deferred after preparation");
-        if (!receiving_unchanged()) return fail("receiving_changed", "receiving save changed during preparation");
+        Json current;
+        if (!restore_save_state(req.user_id, req.title_id, ps4, current, error) || current.dump() != reviewed_state.dump()) return fail("receiving_changed", "receiving save changed during preparation");
         result.ok = true; result.report.set("checked", static_cast<std::uint64_t>(images.size())); return result;
     }
 
@@ -265,7 +279,9 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
     result.report.set("transaction", transaction_dir);
     RestoreGuards guards;
     guards.idle = [&] { return !stop && idle(); }; guards.window = req.window_valid;
-    if (!receiving_unchanged() || !protected_unchanged(transaction, false) || !same_rows(db, req.title_id, before_rows)) return fail("source_changed", "receiving save changed during preparation");
+    Json current_state;
+    if (!restore_save_state(req.user_id, req.title_id, ps4, current_state, error) || current_state.dump() != reviewed_state.dump() ||
+        !protected_unchanged(transaction, false) || !same_rows(db, req.title_id, before_rows)) return fail("source_changed", "receiving save changed during preparation");
     guards.commit_database = [&] { return restore_database_apply(db, req.title_id, before_rows, after_rows, error); };
     guards.recover_database = [&] {
         if (same_rows(db, req.title_id, before_rows)) return true;
@@ -279,18 +295,10 @@ RestoreSaveResult verified_restore_save(const RestoreSaveRequest& req,
             gc_mount_info mounted{}; char detail[512] = {};
             const bool ok = gc_mount_save(fs::host(image).c_str(), &mounted, detail, sizeof detail) == 0;
             const bool unmounted = gc_unmount() == 0;
-            if (!ok || !unmounted || std::string(mounted.title_id) != req.title_id ||
+            if (!ok || !unmounted || mounted.ps4 != static_cast<int>(ps4) || std::string(mounted.title_id) != req.title_id ||
                 !mounted.sfo_ok || mounted.sfo_zeroed || !mounted.owner_fields_known || !mounted.owner_parameters_valid ||
                 mounted.user_id != static_cast<std::uint32_t>(std::strtoul(req.user_id.c_str(), nullptr, 16)) ||
                 sync_profiles::normalized_account(account_hex(mounted.account_id)) != account) return false;
-            // Earlier mount reports omit platform; inspect another disposable import copy.
-            const auto slot = std::string(fs::basename(image)).substr(6);
-            const auto key = fs::join(std::string(fs::dirname(image)), slot + ".bin");
-            gc_import_info pre{};
-            const bool imported = gc_import_encrypted(fs::host(image).c_str(), ps4 ? fs::host(key).c_str() : nullptr,
-                                                       ps4, req.user_id.c_str(), &pre, detail, sizeof detail) == 0;
-            const bool released = gc_unmount() == 0;
-            if (!imported || !released || !import_matches(pre, req, slot, ps4, account)) return false;
         }
         return content_matches(live, expected_fp);
     };

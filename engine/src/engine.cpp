@@ -509,7 +509,8 @@ bool Engine::start() {
         if (t.type == tasks::Type::import_switch && !t.request["check_only"].as_bool()) request_scan();
         // Rétention : garder les N dernières versions de cet élément sur ce disque (les versions protégées restent).
         // Rétention « garder N » d'un plan : sur le disque de la console comme sur le NAS et le nuage (règle 3).
-        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["keep"].as_int() > 0) {
+        if (t.type == tasks::Type::backup && t.state == tasks::State::done && t.request["keep"].as_int() > 0 &&
+            !(native_sync_ && native_sync_->protects_archive(t.request["remote"].as_string()))) {
             const std::string place = !t.request["remote"].as_string().empty() ? t.request["remote"].as_string() : t.request["disk_id"].as_string();
             if (!place.empty() && place.rfind("peer:", 0) != 0)
             {
@@ -577,6 +578,7 @@ bool Engine::start() {
             restored_note(key, r);
         }
     }
+    native_sync_init();
     queue_->start();
     fetcher_->set_enabled(settings_.covers_online);
     // Nouvelle jaquette téléchargée : on la pose sur l'élément et l'affichage se met à jour.
@@ -630,6 +632,7 @@ bool Engine::start() {
 
 void Engine::stop() {
     if (quit_.exchange(true)) return;
+    if (native_sync_) native_sync_->stop();
     notify::set_filter(nullptr);
     writer_->stop();
     if (fetcher_) fetcher_->stop();
@@ -5173,6 +5176,7 @@ Json Engine::plans_json() {
 
 std::string Engine::save_plan(const Json& body, std::string& error) {
     plans::Plan p = plans::Plan::from_json(body);
+    if (native_sync_ && native_sync_->protects_archive(p.place)) p.keep = 0;
     if (p.name.empty()) { error = "donnez un nom au plan"; return ""; }
     if (body["kind"].as_string() == "maintenance" && p.kind.empty()) { error = "automatisation inconnue (reboot, update_self, update_peers)"; return ""; }
     p.tries = p.stage = 0;

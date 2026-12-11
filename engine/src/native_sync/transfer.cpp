@@ -36,9 +36,10 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
     std::lock_guard<std::recursive_mutex> operation(saves::operation_mutex());
     result = Json::object();
     if (!ops.idle || !ops.window || !ops.inspect || !ops.archive || !ops.verify_archive || !ops.publish_archive ||
-        !ops.preflight || !ops.restore || !ops.journal || !ops.idle()) { error = "native transfer operations unavailable or game state uncertain"; return false; }
+        !ops.preflight || !ops.restore || !ops.recover_verification_failure || !ops.journal || !ops.idle()) { error = "native transfer operations unavailable or game state uncertain"; return false; }
     Json journal = Json::object(); journal.set("version", 1); journal.set("owner_token", token); journal.set("console_id", console);
     journal.set("selected_key", selected_key); journal.set("plan_revision", reviewed["revision"]); journal.set("state", "acquiring");
+    journal.set("expected_generation", reviewed["generation"]);
     if (!ops.journal(journal, error) || !depot.acquire(token, console, reviewed["generation"].as_int(-1), error)) return false;
     Json current;
     if (!ops.inspect(current, error)) return false;
@@ -75,7 +76,8 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
             if (error.empty()) error = "receiving safety archive verification failed";
             return false;
         }
-        if (!ops.idle() || !ops.window() || !ops.preflight(row, source, error)) return false;
+        if (!ops.idle() || !ops.window()) { error = "incoming window closed or game state changed before preflight"; return false; }
+        if (!ops.preflight(row, source, error)) { if (error.empty()) error = "incoming compatibility check failed"; return false; }
     }
     // Preparation can take minutes. Re-inspect, then compare the full reviewed revision.
     Json refreshed;
@@ -84,18 +86,25 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
         return false;
     }
     journal.set("row", row); journal.set("source", source); journal.set("receiving_safety", safety); journal.set("state", "prepared");
-    if (!ops.journal(journal, error) || !ops.idle() || (pull && !ops.window())) return false;
+    if (!ops.journal(journal, error)) return false;
+    if (!ops.idle() || (pull && !ops.window())) { error = "game state changed or sync window closed before commit"; return false; }
     if (pull) {
         journal.set("state", "restoring"); if (!ops.journal(journal, error)) return false;
         if (!ops.restore(row, source, safety, token, error)) return false;
         Json installed;
-        if (!ops.idle() || !ops.window() || !ops.inspect(installed, error)) return false;
+        if (!ops.idle() || !ops.window() || !ops.inspect(installed, error)) {
+            if (error.empty()) error = "post-install inspection is unavailable; recovery waits for an idle sync window";
+            std::string recovery_error; ops.recover_verification_failure(row, token, recovery_error); return false;
+        }
         unsigned verified = 0;
         for (const auto& save : installed["saves"].items()) if (save["user_id"].as_string() == row["user_id"].as_string() &&
             save["platform"].as_string() == row["platform"].as_string() && save["title_id"].as_string() == row["title_id"].as_string() &&
             save["inspection"].as_string() == "ok" && save["ownership_verified"].as_bool() && save["database_verified"].as_bool() &&
             save["fingerprint_version"].as_number(-1) == fingerprint_version && save["fingerprint"].as_string() == source["fingerprint"].as_string()) ++verified;
-        if (verified != 1) { error = "installed save ownership/database/content verification failed"; return false; }
+        if (verified != 1) {
+            error = "installed save ownership/database/content verification failed";
+            std::string recovery_error; ops.recover_verification_failure(row, token, recovery_error); return false;
+        }
         journal.set("state", "installed"); if (!ops.journal(journal, error)) return false;
     }
     Json metadata = depot.snapshot();
@@ -108,6 +117,7 @@ bool execute_row(Depot& depot, const std::string& console, const std::string& to
     // ever-growing copy of the entire history in each new metadata document.
     Json history = Json::array();
     Json record = journal; record.set("action", action); record.set("state", "verified"); history.push(record); metadata.set("history", history);
+    if (!ops.idle() || (pull && !ops.window())) { error = "game state changed or sync window closed before metadata commit"; return false; }
     if (!depot.commit(metadata, error)) return false;
     journal.set("state", "completed"); journal.set("generation", depot.snapshot()["generation"]);
     if (!ops.journal(journal, error) || !depot.release(error)) return false;

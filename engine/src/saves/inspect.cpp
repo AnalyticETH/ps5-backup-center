@@ -301,6 +301,8 @@ bool parse_param(const std::string& d, ParamInfo& out) {
         else if (key == "MAINTITLE" || (key == "TITLE" && out.main_title.empty())) out.main_title = str;
         else if (key == "SUBTITLE") out.subtitle = str;
         else if (key == "DETAIL") out.detail = str;
+        else if (key == "FORMAT") out.format = str;
+        else if (key == "APP_VER") out.app_version = str;
         else if (key == "ACCOUNT_ID" && len >= 8) out.account_id = static_cast<std::uint64_t>(u32(v)) | static_cast<std::uint64_t>(u32(v + 4)) << 32;
         // PARAMS (1024 o) : 0x04 utilisateur, 0x08 HMAC, 0x2C jeu… 0x68 horodatage de l'enregistrement (Garlic,
         // build_sfo : « 0x68 timestamp », écrit avec l'heure courante comme le fait la console).
@@ -509,12 +511,18 @@ Json inspect_images(const std::vector<std::string>& image_paths, std::string& er
         if (!read_ok) { error = name + " : lecture des fichiers impossible"; return Json::array(); }
         Json img = Json::object();
         img.set("name", name);
+        img.set("owner_fields_known", mi.owner_fields_known != 0);
+        img.set("owner_parameters_valid", mi.owner_parameters_valid != 0);
+        img.set("platform", mi.ps4 ? "PS4" : "PS5");
+        img.set("owner_user_id", static_cast<std::uint64_t>(mi.user_id));
+        char owner_id[17]; std::snprintf(owner_id, sizeof owner_id, "%016" PRIx64, mi.account_id); img.set("owner_account_id", owner_id);
         img.set("reader_v", static_cast<std::int64_t>(kReaderVersion));
         if (survey_names.size()) img.set("survey", survey_names);
         img.set("title_id", p.title_id.empty() ? std::string(mi.title_id) : p.title_id);
         img.set("main_title", p.main_title.empty() ? std::string(mi.main_title) : p.main_title);
         img.set("subtitle", p.subtitle);
         img.set("detail", p.detail);
+        img.set("save_format", p.format); img.set("app_version", p.app_version);
         // Même lecture que la base de la console : titre, sous-titre et détail ; pourcentage, niveau, temps de jeu.
         const std::string mt = img["main_title"].as_string();
         const std::string text = pbc::progress::text_of(mt, p.subtitle, p.detail);
@@ -672,6 +680,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
         std::uint64_t copied = 0;
         long n = 0;
         for (; ok && (n = in->read(buf, sizeof buf)) > 0;) {
+            if (static_cast<std::uint64_t>(n) > size - copied) { ok = false; break; }
             ok = std::fwrite(buf, 1, static_cast<std::size_t>(n), o) == static_cast<std::size_t>(n);
             copied += static_cast<std::uint64_t>(n);
             pg.bytes_done += static_cast<std::uint64_t>(n);

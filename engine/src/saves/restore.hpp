@@ -31,6 +31,8 @@ struct RestoreSaveRequest {
     std::function<bool()> window_valid;
     bool verified_transaction = false;
     bool allow_confirmed_zero = false;
+    bool replace_complete_set = false;
+    std::string expected_receiving_state;
 };
 
 struct RestoreSaveResult {

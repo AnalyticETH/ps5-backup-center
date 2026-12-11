@@ -182,12 +182,19 @@ bool restore_copy_verified(const std::string& from, const std::string& to, std::
     return ok;
 }
 
-bool restore_snapshot_tree(const std::string& from, const std::string& to, Json& files, std::string& error) {
+namespace {
+bool walk_tree(const std::string& from, const std::string& relative, unsigned depth,
+               const std::function<bool(const std::string&, const std::string&, const struct stat&)>& file,
+               std::string& error) {
+    if (depth > 32) { error = "save directory nesting limit exceeded"; return false; }
     Parent parent(from);
     const int fd = parent.fd < 0 ? -1 : ::openat(parent.fd, parent.leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     DIR* dir = fd < 0 ? nullptr : ::fdopendir(fd);
     if (!dir && fd >= 0) ::close(fd);
-    if (!dir) { if (errno == ENOENT) return true; error = "save directory unreadable"; return false; }
+    if (!dir) {
+        if (depth == 0 && errno == ENOENT) return true;
+        error = "save directory unreadable or changed"; return false;
+    }
     bool ok = true;
     for (;;) {
         errno = 0;
@@ -195,57 +202,32 @@ bool restore_snapshot_tree(const std::string& from, const std::string& to, Json&
         if (!ent) { if (errno) ok = false; break; }
         const std::string name = ent->d_name;
         if (name == "." || name == "..") continue;
-        const std::string source = fs::join(from, name), destination = fs::join(to, name);
+        const std::string source = fs::join(from, name), rel = relative.empty() ? name : fs::join(relative, name);
         struct stat st{};
-        if (::lstat(fs::host(source).c_str(), &st) != 0) { ok = false; break; }
-        if (S_ISDIR(st.st_mode)) ok = restore_snapshot_tree(source, destination, files, error);
-        else if (S_ISREG(st.st_mode)) {
-            ok = restore_copy_verified(source, destination, error);
-            if (ok) {
-                Json f = Json::object(); f.set("target", source); f.set("snapshot", destination);
-                f.set("sha256", restore_file_hash(destination)); files.push(f);
-            }
-        } else { error = "unsupported save file type"; ok = false; }
+        if (::fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
+        if (S_ISDIR(st.st_mode)) ok = walk_tree(source, rel, depth + 1, file, error);
+        else if (S_ISREG(st.st_mode)) ok = file(source, rel, st);
+        else { error = "unsupported save file type"; ok = false; }
         if (!ok) break;
     }
     if (::closedir(dir) != 0) ok = false;
     if (!ok && error.empty()) error = "save directory changed during snapshot";
     return ok;
 }
-
-namespace {
-bool inspect_restore_tree(const std::string& from, const std::string& relative, unsigned depth,
-                          const std::function<bool(const std::string&, const std::string&, const struct stat&)>& file,
-                          std::string& error) {
-    if (depth > 16) { error = "save directory nesting limit exceeded"; return false; }
-    Parent parent(from);
-    const int fd = parent.fd < 0 ? -1 : ::openat(parent.fd, parent.leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    DIR* dir = fd < 0 ? nullptr : ::fdopendir(fd);
-    if (!dir && fd >= 0) ::close(fd);
-    if (!dir) { if (errno == ENOENT) return true; error = "save directory unreadable"; return false; }
-    bool ok = true;
-    for (;;) {
-        errno = 0;
-        const dirent* entry = ::readdir(dir);
-        if (!entry) { if (errno) ok = false; break; }
-        const std::string name = entry->d_name;
-        if (name == "." || name == "..") continue;
-        const auto source = fs::join(from, name), rel = relative.empty() ? name : fs::join(relative, name);
-        struct stat st{};
-        if (::fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
-        if (S_ISDIR(st.st_mode)) ok = inspect_restore_tree(source, rel, depth + 1, file, error);
-        else if (S_ISREG(st.st_mode)) ok = file(source, rel, st);
-        else { error = "unsupported save file type"; ok = false; }
-        if (!ok) break;
-    }
-    if (::closedir(dir) != 0) ok = false;
-    if (!ok && error.empty()) error = "save directory changed during inspection";
-    return ok;
-}
 }  // namespace
 
+bool restore_snapshot_tree(const std::string& from, const std::string& to, Json& files, std::string& error) {
+    return walk_tree(from, "", 0, [&](const std::string& source, const std::string& relative, const struct stat& metadata) {
+        const auto destination = fs::join(to, relative);
+        if (!restore_copy_verified(source, destination, error)) return false;
+        Json file = Json::object(); file.set("target", source); file.set("snapshot", destination);
+        file.set("sha256", restore_file_hash(destination)); file.set("mode", static_cast<std::int64_t>(metadata.st_mode & 07777));
+        file.set("uid", static_cast<std::int64_t>(metadata.st_uid)); file.set("gid", static_cast<std::int64_t>(metadata.st_gid)); files.push(file); return true;
+    }, error);
+}
+
 bool restore_tree_bytes(const std::string& from, std::uint64_t& bytes, std::string& error) {
-    return inspect_restore_tree(from, "", 0, [&](const std::string&, const std::string&, const struct stat& metadata) {
+    return walk_tree(from, "", 0, [&](const std::string&, const std::string&, const struct stat& metadata) {
         if (metadata.st_size < 0 || bytes > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(metadata.st_size)) {
             error = "save snapshot size overflow"; return false;
         }
@@ -270,7 +252,7 @@ std::string restore_tree_signature(const std::string& from, std::string& error) 
     }
     if (!S_ISDIR(directory.st_mode)) { error = "save state directory is linked or invalid"; return {}; }
     std::map<std::string, Json> records;
-    if (!inspect_restore_tree(from, "", 0, [&](const std::string& source, const std::string& relative, const struct stat& metadata) {
+    if (!walk_tree(from, "", 0, [&](const std::string& source, const std::string& relative, const struct stat& metadata) {
         const auto hash = restore_file_hash(source); if (hash.empty()) { error = "save state file unreadable"; return false; }
         Json file = Json::object(); file.set("sha256", hash); file.set("mode", static_cast<std::int64_t>(metadata.st_mode & 07777));
         file.set("uid", static_cast<std::int64_t>(metadata.st_uid)); file.set("gid", static_cast<std::int64_t>(metadata.st_gid)); records.emplace(relative, file); return true;
@@ -340,7 +322,7 @@ bool RestoreTransaction::load(std::string& error) {
         journal_["format"].as_string() != "pbc-save-restore" || journal_["version"].as_number(-1) != 1 || !journal_["files"].is_array()) {
         error = "invalid restore transaction journal"; return false;
     }
-    const std::set<std::string> states = {"prepared", "committing", "verified", "recovering", "recovered"};
+    const std::set<std::string> states = {"prepared", "committing", "verified", "archived", "recovering", "recovered"};
     if (!states.count(journal_["state"].as_string()) || journal_["recovery_attempted"].type() != Json::Type::boolean || journal_["files"].size() == 0) {
         error = "invalid restore journal state"; return false;
     }
@@ -355,7 +337,11 @@ bool RestoreTransaction::load(std::string& error) {
         if (!absolute_path(e["target"].as_string()) || !targets.insert(e["target"].as_string()).second ||
             e["prepared"].as_string() != fs::join(dir_, "prepared/" + std::to_string(i)) ||
             e["before"].as_string() != fs::join(dir_, "before/" + std::to_string(i)) ||
-            e["existed"].type() != Json::Type::boolean || !hash_valid(e["after_hash"].as_string()) ||
+            e["existed"].type() != Json::Type::boolean ||
+            !e["mode"].is_number() || e["mode"].as_number(-1) < 0 || e["mode"].as_number() > 0777 ||
+            !e["uid"].is_number() || e["uid"].as_number(-1) < 0 || e["uid"].as_number() > 4294967295.0 ||
+            !e["gid"].is_number() || e["gid"].as_number(-1) < 0 || e["gid"].as_number() > 4294967295.0 ||
+            (e["displace"].as_bool() ? !e["existed"].as_bool() || !e["after_hash"].as_string().empty() : !hash_valid(e["after_hash"].as_string())) ||
             (e["phase"].as_string() != "prepared" && e["phase"].as_string() != "intent" && e["phase"].as_string() != "installed") ||
             (e["existed"].as_bool() && !hash_valid(e["before_hash"].as_string()))) {
             error = "invalid restore journal file entry"; return false;
@@ -370,24 +356,34 @@ bool RestoreTransaction::annotate(const std::string& key, const Json& value, std
     return persist(error);
 }
 
+bool RestoreTransaction::verification_failed(std::string& error) {
+    if (journal_["state"].as_string() != "verified" || journal_["recovery_attempted"].as_bool()) { error = "verified restore cannot enter another recovery attempt"; return false; }
+    journal_.set("state", "committing"); journal_.set("final_verification_failed", true); return persist(error);
+}
+bool RestoreTransaction::archive_receipts(const Json& receipts, std::string& error) {
+    if (journal_["state"].as_string() != "verified" || !hash_valid(receipts["source"]["archive_sha256"].as_string()) ||
+        !hash_valid(receipts["receiving_safety"]["archive_sha256"].as_string())) { error = "restore archive receipts are incomplete"; return false; }
+    journal_.set("archive_receipts", receipts); journal_.set("state", "archived"); return persist(error);
+}
+
 bool RestoreTransaction::prepare(const std::vector<RestoreFile>& files, std::string& error) {
     if (!absolute_path(dir_) || files.empty() || fs::exists(fs::host(dir_))) { error = "empty or existing restore transaction"; return false; }
     journal_ = Json::object(); journal_.set("format", "pbc-save-restore"); journal_.set("version", 1);
     journal_.set("state", "preparing"); journal_.set("recovery_attempted", false);
     Json entries = Json::array(); std::set<std::string> targets;
     for (const auto& f : files) {
-        if (!absolute_path(f.target) || !absolute_path(f.prepared) || !targets.insert(f.target).second || f.target == f.prepared) {
+        if (!absolute_path(f.target) || (!f.displace && !absolute_path(f.prepared)) || (f.displace && !f.prepared.empty()) || !targets.insert(f.target).second || f.target == f.prepared) {
             error = "invalid or duplicate restore target"; return false;
         }
         bool exists = false;
-        if (!regular_or_missing(f.target, exists)) { error = "restore target is not a regular file"; return false; }
+        if (!regular_or_missing(f.target, exists) || (f.displace && !exists)) { error = "restore target is not a regular file"; return false; }
         const std::string index = std::to_string(entries.size());
         const std::string staged = fs::join(dir_, "prepared/" + index), saved = fs::join(dir_, "before/" + index);
-        if (!restore_copy_verified(f.prepared, staged, error)) return false;
+        if (!f.displace && !restore_copy_verified(f.prepared, staged, error)) return false;
         if (exists && !restore_copy_verified(f.target, saved, error)) return false;
         Json e = Json::object(); e.set("target", f.target); e.set("prepared", staged); e.set("before", saved);
         e.set("existed", exists); e.set("before_hash", exists ? restore_file_hash(saved) : "");
-        e.set("after_hash", restore_file_hash(staged)); e.set("phase", "prepared");
+        e.set("after_hash", f.displace ? "" : restore_file_hash(staged)); e.set("phase", "prepared"); e.set("displace", f.displace);
         struct stat metadata{};
         if (exists && ::lstat(fs::host(f.target).c_str(), &metadata) != 0) { error = "target metadata unreadable"; return false; }
         e.set("mode", exists ? static_cast<int>(metadata.st_mode & 0777) : 0644);
@@ -407,7 +403,7 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         FileState receiving;
         if (!file_state(e["target"].as_string(), receiving) || !recorded_attributes(receiving, e) || receiving.exists != e["existed"].as_bool() ||
             (receiving.exists && receiving.hash != e["before_hash"].as_string()) ||
-            restore_file_hash(e["prepared"].as_string()) != e["after_hash"].as_string()) {
+            (!e["displace"].as_bool() && restore_file_hash(e["prepared"].as_string()) != e["after_hash"].as_string())) {
             error = "save changed after restore preparation"; return false;
         }
     }
@@ -421,7 +417,7 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         FileState receiving;
         if (!file_state(target, receiving) || !recorded_attributes(receiving, e) || receiving.exists != e["existed"].as_bool() ||
             (receiving.exists && receiving.hash != e["before_hash"].as_string())) { error = "receiving save changed before commit"; return false; }
-        if (!restore_copy_verified(e["prepared"].as_string(), temporary, error, e["after_hash"].as_string()) || !permissions(temporary, e)) return false;
+        if (!e["displace"].as_bool() && (!restore_copy_verified(e["prepared"].as_string(), temporary, error, e["after_hash"].as_string()) || !permissions(temporary, e))) return false;
         if (!e["existed"].as_bool()) {
             struct stat installed{};
             if (::lstat(fs::host(temporary).c_str(), &installed) != 0 || !S_ISREG(installed.st_mode)) { error = "new receiving metadata unreadable"; return false; }
@@ -433,7 +429,10 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         entries = std::move(updated); journal_.set("files", entries);
         if (!persist(error) || !checkpoint(guards, "intent")) { if (error.empty()) error = "restore interrupted"; return false; }
         if (!unchanged(target, receiving)) { error = "receiving save changed before commit"; return false; }
-        if (!guarded(guards) || !restore_rename_preserved(temporary, target, error)) {
+        const std::string displaced = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(dir_)) + "-" + std::string(fs::basename(target)));
+        bool displaced_exists = false;
+        if (e["displace"].as_bool() && (!regular_or_missing(displaced, displaced_exists) || displaced_exists)) { error = "displaced slot path already exists"; return false; }
+        if (!guarded(guards) || !(e["displace"].as_bool() ? restore_rename_preserved(target, displaced, error) : restore_rename_preserved(temporary, target, error))) {
             error = "restore commit failed"; return false;
         }
         e.set("phase", "installed"); updated = Json::array();
@@ -448,8 +447,11 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         journal_.set("database_phase", "installed"); if (!persist(error)) return false;
         if (!checkpoint(guards, "database_installed")) { error = "restore interrupted after database commit"; return false; }
     }
-    for (const auto& entry : entries.items())
-        if (restore_file_hash(entry["target"].as_string()) != entry["after_hash"].as_string()) { error = "installed file verification failed"; return false; }
+    for (const auto& entry : entries.items()) {
+        bool exists = false;
+        if (!regular_or_missing(entry["target"].as_string(), exists) || (entry["displace"].as_bool() ? exists :
+            restore_file_hash(entry["target"].as_string()) != entry["after_hash"].as_string())) { error = "installed file verification failed"; return false; }
+    }
     if (!guarded(guards) || !guards.verify || !guards.verify()) { error = "restore final verification failed"; return false; }
     journal_.set("state", "verified"); return persist(error);
 }
@@ -469,9 +471,15 @@ bool RestoreTransaction::recover(const RestoreGuards& guards, std::string& error
         FileState receiving;
         if (!file_state(e["target"].as_string(), receiving) || !recorded_attributes(receiving, e) ||
             (receiving.exists && receiving.hash != e["after_hash"].as_string() && receiving.hash != e["before_hash"].as_string()) ||
-            (!receiving.exists && e["existed"].as_bool()) ||
+            (!receiving.exists && e["existed"].as_bool() && !e["displace"].as_bool()) ||
             (e["existed"].as_bool() && restore_file_hash(e["before"].as_string()) != e["before_hash"].as_string())) {
             error = "receiving save changed: automatic recovery blocked"; return false;
+        }
+        if (e["displace"].as_bool() && !receiving.exists) {
+            const auto target = e["target"].as_string();
+            const auto displaced = fs::join(std::string(fs::dirname(target)), ".pbc-displaced-" + std::string(fs::basename(dir_)) + "-" + std::string(fs::basename(target)));
+            FileState saved;
+            if (!file_state(displaced, saved) || !saved.exists || !recorded_attributes(saved, e) || saved.hash != e["before_hash"].as_string()) { error = "displaced slot changed: automatic recovery blocked"; return false; }
         }
     }
     if (!eligible()) return false;

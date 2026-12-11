@@ -10,6 +10,7 @@ namespace pbc::saves {
 
 struct RestoreFile {
     std::string target, prepared;
+    bool displace = false;
 };
 
 // One serialized transaction per console. Callbacks also apply to recovery.
@@ -42,6 +43,8 @@ public:
     bool recover(const RestoreGuards& guards, std::string& error);
     bool load(std::string& error);
     bool annotate(const std::string& key, const Json& value, std::string& error);
+    bool verification_failed(std::string& error);
+    bool archive_receipts(const Json& receipts, std::string& error);
     const Json& journal() const { return journal_; }
     const std::string& directory() const { return dir_; }
 private:

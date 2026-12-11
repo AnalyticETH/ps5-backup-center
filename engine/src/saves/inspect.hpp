@@ -27,6 +27,7 @@ namespace pbc::saves {
 // Champs utiles d'un param.sfo (PSF) de sauvegarde.
 struct ParamInfo {
     std::string title_id, dir_name, main_title, subtitle, detail;
+    std::string format, app_version;
     std::uint64_t account_id = 0;
     std::int64_t save_time = 0;   // PARAMS + 0x68 (secondes Unix, écrit par la console à chaque enregistrement)
     std::int64_t user_param = -1; // SAVEDATA_LIST_PARAM (entier libre du jeu, -1 si absent)

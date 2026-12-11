@@ -14,6 +14,7 @@ struct TransferOps {
     std::function<bool(const Json&, const std::string&, Json&, std::string&)> publish_archive;
     std::function<bool(const Json&, const Json&, std::string&)> preflight;
     std::function<bool(const Json&, const Json&, const Json&, const std::string&, std::string&)> restore;
+    std::function<bool(const Json&, const std::string&, std::string&)> recover_verification_failure;
     std::function<bool(const Json&, std::string&)> journal;
 };
 

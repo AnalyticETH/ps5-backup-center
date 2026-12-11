@@ -7,6 +7,7 @@
 #include "accounts/accounts.hpp"
 #include "core/fs.hpp"
 #include "core/util.hpp"
+#include "core/ours.hpp"
 #include "saves/garlic_core.h"
 #include "saves/source_selection.hpp"
 #include "saves/verified_restore.hpp"
@@ -120,7 +121,9 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     std::set<std::string> titles;
     for (const auto& i : images) titles.insert(i.title_id);
     char running[16] = {0};
-    if (gc_running_title(running) && titles.count(running)) return fail("game_running", std::string("fermez d'abord le jeu ") + running);
+    const int game_state = gc_probe_running_title(running);
+    if (game_state < 0) return fail("game_unknown", "game state is unknown; save writes are blocked");
+    if (game_state > 0 && !is_ours(running)) return fail("game_running", std::string("fermez d'abord le jeu ") + running);
 
     // 4. Copie de sécurité des images déjà présentes sur la console (inutile en vérification seule).
     const std::string safety = fs::join(fs::join(req.state_dir, "restore-safety"), iso_time(now_unix()).substr(0, 19) + "-" + random_id(3));
@@ -143,6 +146,8 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
     bool any_resign = false;
     for (const auto& i : images) {
         if (stop) break;
+        const int current_game = gc_probe_running_title(running);
+        if (current_game < 0 || (current_game > 0 && !is_ours(running))) return fail("game_state_changed", "game state changed; further imports stopped");
         pr.current = i.title_id + "/" + i.name;
         if (progress) progress(pr);
         gc_import_info pre{};
@@ -182,6 +187,8 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
             }
         }
         gc_finish_info fin{};
+        const int before_write = gc_probe_running_title(running);
+        if (before_write < 0 || (before_write > 0 && !is_ours(running))) { gc_unmount(); return fail("game_state_changed", "game state changed before import"); }
         res.report.set("no_live_write", false);
         if (gc_import_finish(req.user_id.c_str(), nullptr, &fin, err, sizeof err) != 0 || fin.sfo_zeroed ||
             fin.owner_result || fin.account_id != selected_account || !fin.db_ok || fin.warning[0]) {
@@ -216,7 +223,7 @@ RestoreSaveResult restore_save(const RestoreSaveRequest& req, const backup::Prog
         const bool ok = gc_mount_save(fs::host(installed).c_str(), &mnt, err, sizeof err) == 0;
         const bool unmounted = gc_unmount() == 0;
         if (!ok || !unmounted || mnt.sfo_zeroed || !mnt.sfo_ok || !mnt.files || mnt.account_id != selected_account ||
-            !mnt.owner_fields_known || mnt.user_id != selected_user || !mnt.owner_parameters_valid)
+            !mnt.owner_fields_known || mnt.user_id != selected_user || !mnt.owner_parameters_valid || mnt.ps4 != static_cast<int>(i.ps4))
             return fail("verify", i.name + " : vérification au montage refusée" + (ok ? std::string() : " (" + std::string(err) + ")"));
         ids.insert(mnt.account_id);
         ++verified;
@@ -244,7 +251,8 @@ RestoreSaveResult delete_console_save(const std::string& state_dir, const std::s
     };
     if (!hexid(user_id, 8) || !tid_ok(title_id)) return fail("bad_request", "compte ou jeu invalide");
     char running[16] = {0};
-    if (gc_running_title(running) && title_id == running) return fail("game_running", std::string("fermez d'abord le jeu ") + running);
+    const int game = gc_probe_running_title(running);
+    if (game < 0 || (game > 0 && !is_ours(running))) return fail("game_running", "save writes require a confirmed idle console");
 
     const std::string home = fs::join("/user/home", user_id);
     // PS5 (savedata_prospero) ou PS4 (savedata) : celle qui a des fichiers.

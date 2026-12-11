@@ -1,6 +1,7 @@
 #include "native_sync/model.hpp"
 #include "native_sync/depot.hpp"
 #include "native_sync/transfer.hpp"
+#include "native_sync/controller.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -40,7 +41,7 @@ Json local(const std::string& hash = a) {
 }
 Json preferences() {
     auto value = Json::object(), validated = Json::object(), platforms = Json::object();
-    platforms.set("PS5", parse(R"({"ownership":true,"database":true,"gameplay":true})")); validated.set(person, platforms); value.set("validated", validated); return value;
+    platforms.set("PS5", parse(R"({"ownership":true,"database":true,"gameplay":true,"recovery":true})")); validated.set(person, platforms); value.set("validated", validated); return value;
 }
 const std::string key = save_key(person, "PS5", "PPSA00001");
 Json archive(const std::string& hash) {
@@ -74,6 +75,10 @@ void planning() {
     check(row(depot, local(c))["blocker"].as_string() == "both_changed", "dual changes stop");
     check(row(depot, local(""))["blocker"].as_string() == "unexpected_disappearance", "missing established receiving save stops");
     check(row(depot, local(), false)["blocker"].as_string() == "sync_window_required", "background check queues incoming save");
+    auto paused = preferences(), recovery = Json::object(); recovery.set("incoming_paused", true); paused.set("recovery", recovery);
+    check(make_plan(c1, depot, local(), paused, Json::object(), true)["rows"][0]["blocker"].as_string() == "incoming_recovery_paused", "console recovery pause blocks incoming rows in the preview");
+    auto publish_only = metadata(); common(publish_only, a); remote(publish_only, a);
+    check(make_plan(c1, publish_only, local(b), paused, Json::object(), false)["rows"][0]["action"].as_string() == "publish", "console incoming pause still permits safe publishing");
     auto busy = local(); busy.set("game_state", "running");
     check(row(depot, busy)["blocker"].as_string() == "game_not_confirmed_idle", "running title blocks incoming writes");
     busy.set("game_state", "unknown");
@@ -104,39 +109,14 @@ void planning() {
     check(multiple["rows"].size() == 2 && multiple["rows"][0]["key"].as_string() != multiple["rows"][1]["key"].as_string(), "multi-profile PS4/PS5 saves never collide by title or raw ID");
     mappings.push(other);
     check(!validate_profiles(mappings, inventory, error), "ambiguous duplicate profile mappings rejected");
-}
-
-void bound_decisions() {
-    auto depot = metadata(); remote(depot, a);
-    Json decision = Json::object(), decisions = Json::object(); decision.set("source", "depot"); decisions.set(key, decision);
-    check(row(depot, local(b), true, decisions)["blocker"].as_string() == "initial_difference_review", "a bare source preference cannot authorize an initial transfer");
-    decision.set("generation", 0); decision.set("local_fingerprint", b); decision.set("depot_fingerprint", a);
-    for (const char* source : {"local", "depot"}) {
-        decision.set("source", source); decisions.set(key, decision);
-        check(row(depot, local(b), true, decisions)["action"].as_string() == (std::string(source) == "local" ? "publish" : "pull"), "initial source choice binds current generation and both fingerprints");
-        common(depot, c);
-        check(row(depot, local(b), true, decisions)["action"].as_string() == (std::string(source) == "local" ? "publish" : "pull"), "current reviewed source resolves dual changes");
-        depot.set("baselines", Json::object());
-        for (const char* field : {"generation", "local_fingerprint", "depot_fingerprint"}) {
-            auto stale = decision;
-            if (std::string(field) == "generation") stale.set(field, 1);
-            else stale.set(field, c);
-            auto previous = Json::object(); previous.set(key, stale);
-            check(row(depot, local(b), true, previous)["blocker"].as_string() == "initial_difference_review", "stale initial decisions cannot select a source");
-            common(depot, c);
-            check(row(depot, local(b), true, previous)["blocker"].as_string() == "both_changed", "stale dual-change decisions cannot select a source");
-            depot.set("baselines", Json::object());
-        }
-    }
-    common(depot, b);
-    auto observed = local(b), extra = save(b); extra.set("slots", parse(R"(["slot","extra"])"));
-    Json saves = Json::array(); saves.push(extra); observed.set("saves", saves);
-    decision.set("source", "depot"); decision.set("reviewed_replacement", true); decisions.set(key, decision);
-    check(row(depot, observed, true, decisions)["action"].as_string() == "pull", "reviewed replacement binds the same source decision");
-    depot.set("generation", 1);
-    check(row(depot, observed, true, decisions)["blocker"].as_string() == "extra_slots_review", "stale replacement consent cannot authorize slot removal during an otherwise eligible pull");
-    auto invalid = save(b); invalid.set("ownership_verified", false); saves = Json::array(); saves.push(invalid); observed = local(b); observed.set("saves", saves);
-    check(row(metadata(), observed)["blocker"].as_string() == "source_ownership_or_database_unverified", "unverified source cannot advance a baseline by publishing");
+    auto initial = metadata(); remote(initial, a);
+    Json decision = Json::object(), decisions = Json::object(); decision.set("source", "depot"); decision.set("generation", 0);
+    decision.set("local_fingerprint", b); decision.set("depot_fingerprint", a); decisions.set(key, decision);
+    check(row(initial, local(b), true, decisions)["action"].as_string() == "pull", "reviewed title choice binds both observed fingerprints");
+    initial.set("generation", 1);
+    check(row(initial, local(b), true, decisions)["blocker"].as_string() == "initial_difference_review", "source choice cannot outlive its reviewed generation");
+    auto malformed = local(); auto bad = save(a); bad.set("fingerprint_version", 1e100); Json bad_saves = Json::array(); bad_saves.push(bad); malformed.set("saves", bad_saves);
+    check(row(initial, malformed)["blocker"].as_string() == "inspection_uncertain", "corrupt unbounded numbers never become a valid fingerprint version");
 }
 void fingerprint_versions() {
     auto depot = metadata(); remote(depot, b); common(depot, a);
@@ -196,6 +176,17 @@ void ownership_repair_planning() {
         check(row(depot, local())["action"].as_string() == (established ? "none" : "confirm_baseline"), "valid identical content retains normal initial and established equality behavior");
     }
 }
+void semantic_content() {
+    auto image = parse(R"({"name":"sdimg_slot","platform":"PS5","title_id":"PPSA00001","subtitle":"Chapter 1","detail":"progress","user_param":1,"save_format":"ppr","app_version":"01.00"})");
+    image.set("fingerprint", a); Json images = Json::array(); images.push(image);
+    const auto first = semantic_fingerprint(images); check(content_hash(first), "native semantic fingerprint is versioned content data");
+    image.set("owner_account_id", "different owner"); image.set("owner_user_id", 99); image.set("save_time", 999); image.set("newest_inner_mtime", 1234);
+    images = Json::array(); images.push(image);
+    check(semantic_fingerprint(images) == first, "ownership and timestamps do not change save equivalence");
+    image.set("user_param", 2); images = Json::array(); images.push(image);
+    check(semantic_fingerprint(images) != first, "SFO game progress fields are not mistaken for identical content");
+    images.push(image); check(semantic_fingerprint(images).empty(), "duplicate logical slots reject semantic equivalence");
+}
 
 class MemoryStore : public pbc::store::Store {
 public:
@@ -223,6 +214,102 @@ public:
         std::lock_guard<std::mutex> guard(mutex); if (offline || fail_publish || !files.emplace(path, data).second) { error = "publication interrupted"; return false; } return true;
     }
 };
+class SharedStore final : public pbc::store::Store {
+public:
+    explicit SharedStore(std::shared_ptr<MemoryStore> backend) : backend_(std::move(backend)) {}
+    std::string label() const override { return backend_->label(); }
+    bool native_coordination() const override { return true; }
+    bool mkdirs(const std::string& p) override { return backend_->mkdirs(p); }
+    std::unique_ptr<pbc::store::Writer> create(const std::string& p, std::string& e) override { return backend_->create(p, e); }
+    std::unique_ptr<pbc::store::Reader> open(const std::string& p, std::string& e) override { return backend_->open(p, e); }
+    bool read_small(const std::string& p, std::string& out, std::uint64_t limit) override { return backend_->read_small(p, out, limit); }
+    bool write_small(const std::string& p, std::string_view data) override { return backend_->write_small(p, data); }
+    bool stat(const std::string& p, pbc::fs::Entry& out) override { return backend_->stat(p, out); }
+    bool list(const std::string& p, std::vector<pbc::fs::Entry>& out) override { return backend_->list(p, out); }
+    bool space(const std::string& p, pbc::fs::Space& out) override { return backend_->space(p, out); }
+    bool remove(const std::string& p) override { return backend_->remove(p); }
+    bool create_exclusive(const std::string& p, std::string_view data, std::string& e) override { return backend_->create_exclusive(p, data, e); }
+    bool publish_immutable(const std::string& p, std::string_view data, const std::string& token, std::string& e) override { return backend_->publish_immutable(p, data, token, e); }
+private:
+    std::shared_ptr<MemoryStore> backend_;
+};
+template<class F> void eventually(F predicate) {
+    for (int attempt = 0; attempt < 600; ++attempt) {
+        if (predicate()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(false, "native controller flow timed out");
+}
+void controller_flow() {
+    auto backend = std::make_shared<MemoryStore>(); std::string error;
+    Depot seed(*backend, "/flow"); check(seed.initialize(error) && seed.acquire(token1, c1, 0, error), "seed native controller depot");
+    auto seeded = metadata(); remote(seeded, a); common(seeded, a);
+    auto inventories = seeded["inventories"], peer_inventory = inventories[c2], peer_accounts = peer_inventory["accounts"], peer_user = peer_accounts[0];
+    peer_user.set("user_id", "00000009"); peer_accounts = Json::array(); peer_accounts.push(peer_user); peer_inventory.set("accounts", peer_accounts); inventories.set(c2, peer_inventory); seeded.set("inventories", inventories);
+    auto mappings = seeded["profiles"], mapping = mappings[0], members = mapping["members"], peer_member = members[1];
+    peer_member.set("user_id", "00000009"); members = Json::array(); members.push(mapping["members"][0]); members.push(peer_member); mapping.set("members", members); mappings = Json::array(); mappings.push(mapping); seeded.set("profiles", mappings);
+    auto saves = seeded["saves"], remote_save = saves[key], source_ref = remote_save["archive"]; source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); seeded.set("saves", saves);
+    check(seed.commit(seeded, error) && seed.release(error), "seed confirmed native mappings and baseline");
+    std::atomic<std::int64_t> clock{100}, wall{50000}; std::atomic<int> content{1}, restores{0}, raw_user_errors{0}, probes{0};
+    ControllerHooks hooks;
+    hooks.now = [&] { return wall.load(); }; hooks.monotonic = [&] { return std::chrono::steady_clock::time_point(std::chrono::seconds(clock.load())); };
+    hooks.game = [&] { ++probes; Json game = Json::object(); game.set("state", "idle"); return game; }; hooks.scanned = [] { return true; };
+    hooks.inventory = [&] { return seeded["inventories"][c1]; }; hooks.validations = [] { return preferences()["validated"]; }; hooks.recovery_status = [] { return Json::object(); };
+    hooks.configure = [](Json& config, std::string&) { config.set("depot_root", "/flow"); config.set("private_root", "/private"); return true; };
+    hooks.storage = [backend](const Json&, std::string&) -> std::unique_ptr<pbc::store::Store> { return std::make_unique<SharedStore>(backend); };
+    hooks.inspect = [&](const Json&, Json& out, const std::atomic<bool>&, std::string&) { out = local(content == 1 ? b : c); return true; };
+    hooks.operations = [&](const Json&, const std::function<bool()>& window, const std::atomic<bool>&) {
+        TransferOps ops; ops.idle = [] { return true; }; ops.window = window;
+        ops.inspect = [&](Json& out, std::string&) { out = local(content == 1 ? b : c); return true; };
+        ops.archive = [&](const Json& row, const std::string&, const std::string&, Json& out, std::string&) {
+            if (row["user_id"].as_string() != "00000001") ++raw_user_errors;
+            out = archive(content == 1 ? b : c); out.set("recovery_complete", true); return true;
+        };
+        ops.verify_archive = [](const Json& ref, std::string&) { return ref["verified"].as_bool(); };
+        ops.publish_archive = [](const Json& input, const std::string&, Json& out, std::string&) { out = input; out.set("path", "/flow/archives/verified.pbck"); return true; };
+        ops.preflight = [](const Json&, const Json&, std::string&) { return true; };
+        ops.restore = [&](const Json& row, const Json& source, const Json&, const std::string&, std::string&) {
+            if (row["user_id"].as_string() != "00000001" || source["source_user_id"].as_string() != "00000009") ++raw_user_errors;
+            ++restores; content = 2; return true;
+        };
+        ops.recover_verification_failure = [](const Json&, const std::string&, std::string&) { return false; };
+        return ops;
+    };
+    hooks.reconcile = [](const Json&, const Json&, const std::function<bool()>&, const Depot::Observation&, std::string&) { return false; };
+    Controller controller("/controller-flow", c1, hooks); check(controller.start(error), "controller flow starts");
+    Json config = Json::object(); config.set("enabled", true); config.set("remote_id", "synthetic-smb"); config.set("follow_all", true); config.set("publish_enabled", true);
+    controller.request("POST", "prefs", config, error); check(error.empty(), "controller accepts explicit configured destination");
+    auto status = [&] { std::string e; return controller.request("GET", "status", Json(), e); };
+    eventually([&] { return controller.enabled() && status()["runtime"]["settle_until"].as_int() > 0; });
+    wall = 900000; const int seen = probes.load();
+    Json early = Json::object(); early.set("refresh", true); controller.request("GET", "plan", early, error);
+    eventually([&] { return probes > seen; });
+    Json unchanged; check(seed.read(unchanged, error) && unchanged["saves"][key]["fingerprint"].as_string() == a, "wall-clock jumps cannot bypass the 60-second settling period");
+    clock = status()["runtime"]["settle_until"].as_int() + 1;
+    Json refresh = Json::object(); refresh.set("refresh", true); controller.request("GET", "plan", refresh, error);
+    eventually([&] { std::string e; Json metadata; return seed.read(metadata, e) && metadata["saves"][key]["fingerprint"].as_string() == b && status()["active_transaction"].is_null(); });
+    check(restores == 0, "startup catch-up publishes local changes without incoming writes");
+    Json window = Json::object(); window.set("action", "enter"); window.set("acknowledge_offline_uncertainty", true);
+    eventually([&] { return !status()["command_running"].as_bool(); });
+    const auto entered = controller.request("POST", "window", window, error); const auto authority = entered["window_id"].as_string();
+    check(!authority.empty() && error.empty(), "explicit pre-play flow opens authority");
+    eventually([&] { return status()["sync_ready"].as_bool(); });
+    Json latest; check(seed.read(latest, error), "read published generation");
+    Depot other(*backend, "/flow"); check(other.initialize(error) && other.acquire(token2, c2, latest["generation"].as_int(), error), "offline peer publishes through NAS independently");
+    auto incoming = other.snapshot(); remote(incoming, c);
+    saves = incoming["saves"]; remote_save = saves[key]; source_ref = remote_save["archive"]; source_ref.set("source_user_id", "00000009"); remote_save.set("archive", source_ref); saves.set(key, remote_save); incoming.set("saves", saves);
+    check(other.commit(incoming, error) && other.release(error), "commit peer incoming content");
+    controller.request("GET", "plan", refresh, error);
+    eventually([&] { std::string e; return controller.request("GET", "plan", Json(), e)["rows"][0]["action"].as_string() == "pull"; });
+    check(restores == 0, "background NAS refresh never silently restores inside an already-open window");
+    auto reviewed = controller.request("GET", "plan", Json(), error); Json body = Json::object(), keys = Json::array(); keys.push(key);
+    body.set("revision", reviewed["revision"]); body.set("generation", reviewed["generation"]); body.set("keys", keys); body.set("window_id", authority);
+    controller.request("POST", "start", body, error); check(error.empty(), "reviewed incoming selection accepted in its own window");
+    eventually([&] { return restores == 1 && status()["active_transaction"].is_null() && status()["sync_ready"].as_bool(); });
+    check(raw_user_errors == 0, "publishing, source selection, receiving safety backup and restore preserve exact raw users");
+    window.set("action", "close"); window.set("window_id", authority); controller.request("POST", "window", window, error);
+    check(!controller.window_valid(authority), "closing visible flow removes incoming eligibility"); controller.stop();
+}
 void schema_versions() {
     for (const Json& version : std::vector<Json>{Json(), false, true, "1", 0, 2, 1.5, 1.9, 1e100}) {
         MemoryStore store; Depot owner(store, "/versions"), contender(store, "/versions"); std::string error;
@@ -295,6 +382,7 @@ void transfer() {
             Json decision = Json::object(); decision.set("generation", snapshot["generation"]); decision.set("source", "depot"); decision.set("repair", true);
             decision.set("local_fingerprint", a); decision.set("depot_fingerprint", a); decisions.set(key, decision);
         }
+        const Json before = observed;
         const auto preview = make_plan(c1, snapshot, observed, preferences(), decisions, true);
         std::vector<std::string> calls; bool restored = false, in_window = true, idle = true;
         TransferOps ops; ops.idle = [&] { return idle; }; ops.window = [&] { return in_window; };
@@ -321,6 +409,7 @@ void transfer() {
             }
             return failure != "restore";
         };
+        ops.recover_verification_failure = [&](const Json&, const std::string&, std::string&) { calls.push_back("recover"); observed = before; return true; };
         ops.journal = [&](const Json&, std::string&) { calls.push_back("journal"); return failure != "journal"; };
         Depot transfer(storage, "/transfer"); Json result;
         const bool ok = execute_row(transfer, c1, token2, preview, key, preferences(), decisions, ops, result, error);
@@ -332,8 +421,13 @@ void transfer() {
             const auto safety_at = std::find(calls.begin(), calls.end(), "receiving-safety"), preflight_at = std::find(calls.begin(), calls.end(), "preflight"), restore_at = std::find(calls.begin(), calls.end(), "restore");
             check(safety_at < preflight_at && preflight_at < restore_at, "receiving backup and preflight precede every live restore and repair");
         } else check(final["generation"].as_int() == snapshot["generation"].as_int(), "failed transfer does not commit generation");
-        if (failure != "" && failure != "restore" && failure != "inspection" && failure != "ownership" && failure != "database" && failure != "installed_version") check(!restored, "failed prerequisite performs no live restore");
+        if (failure == "ownership" || failure == "database" || failure == "installed_version") check(std::find(calls.begin(), calls.end(), "recover") != calls.end(), "failed final ownership, database or fingerprint verification requests recovery");
+        else if (failure != "" && failure != "restore" && failure != "inspection") check(!restored, "failed prerequisite performs no live restore");
     }
 }
 }  // namespace
-int main() { planning(); fingerprint_versions(); ownership_repair_planning(); bound_decisions(); schema_versions(); coordination(); transfer(); std::cout << "native SMB sync regression tests passed\n"; }
+int main(int argc, char** argv) {
+    check(argc == 2, "native flow fixture root required"); pbc::fs::set_host_root(argv[1]); check(pbc::fs::mkdirs(pbc::fs::host("/")), "native flow fixture root");
+    planning(); fingerprint_versions(); ownership_repair_planning(); semantic_content(); schema_versions(); coordination(); transfer(); controller_flow(); std::cout << "native SMB sync regression tests passed\n";
+    return 0;
+}

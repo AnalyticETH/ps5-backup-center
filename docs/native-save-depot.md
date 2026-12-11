@@ -25,8 +25,9 @@ sequence verifies source/private and depot archives, verifies a receiving safety
 archive, runs a non-installing compatibility check, revalidates the reviewed
 plan, restores, and verifies exact user ownership, database registration and
 semantic content. Only then does it advance a baseline. Every step also checks
-idle/window authority. Engine scheduling and matching TV/web controls are the
-next integration layer; the existing title-only API cannot submit these rows.
+idle/window authority. The opt-in controller, scheduling and matching TV/web
+controls are described in [Native save sync](native-save-sync.md); the existing
+title-only API cannot submit these rows.
 
 SMB coordination uses exclusive `SMB2_FILE_CREATE`, flushed and read back before
 use. One owner token serializes generation commits. An interrupted lock remains

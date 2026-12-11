@@ -242,6 +242,7 @@ std::string Queue::add_restore(const backup::RestoreRequest& req, const std::str
         for (const auto& x : req.force_newer) fn.push(x);
         r.set("force_newer", fn);
     }
+    if (req.legacy_manual_reviewed) r.set("legacy_manual_reviewed", true);
     t.request = r;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -265,10 +266,22 @@ bool Queue::pause(const std::string& id) {
     return true;
 }
 
-bool Queue::first_in_line(const std::string& id) {
+bool Queue::first_in_line(const std::string& id, bool locally_reviewed) {
     std::lock_guard<std::mutex> l(mu_);
     Task* t = find(id);
     if (!t || t->state != State::queued) return false;
+    // Priority is not a review action. A remote caller also cannot inherit an
+    // earlier local review merely by reordering the queued task.
+    if (!locally_reviewed) t->request.set("legacy_manual_reviewed", false);
+    std::string reason;
+    if (admit && !admit(*t, reason)) {
+        t->state = State::paused;
+        t->code = "native_sync_review_required";
+        t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(*t);
+        ++revision_;
+        return false;
+    }
     std::int64_t top = 0;
     for (const auto& x : tasks_) top = std::max(top, x.first);
     t->first = top + 1;
@@ -278,13 +291,25 @@ bool Queue::first_in_line(const std::string& id) {
     return true;
 }
 
-bool Queue::resume(const std::string& id) {
+bool Queue::resume(const std::string& id, bool locally_reviewed) {
     std::lock_guard<std::mutex> l(mu_);
     Task* t = find(id);
     if (!t || (t->state != State::paused && t->state != State::failed)) return false;
     if (t->type == Type::restore_save && (interrupted_restore(t->request, t->started, to_string(t->state), t->report, t->code) ||
         (t->code == "restore_reconciliation_required" && !restore_no_live_write(t->request, t->report, to_string(t->state), t->code)) ||
         t->report["requires_recovery"].as_bool())) return false;
+    // A local review authorizes this one requeue path only. A network caller
+    // must never inherit a marker written by an earlier local action.
+    t->request.set("legacy_manual_reviewed", locally_reviewed);
+    std::string reason;
+    if (admit && !admit(*t, reason)) {
+        t->state = State::paused;
+        t->code = "native_sync_review_required";
+        t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(*t);
+        ++revision_;
+        return false;
+    }
     t->state = State::queued;
     t->error.clear();
     save(*t);
@@ -386,6 +411,24 @@ bool Queue::get(const std::string& id, Task& out) const {
     return false;
 }
 
+std::size_t Queue::pause_unadmitted() {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!admit) return 0;
+    std::size_t paused = 0;
+    for (auto& task : tasks_) {
+        if (task.state != State::queued) continue;
+        std::string reason;
+        if (admit(task, reason)) continue;
+        task.state = State::paused;
+        task.code = "native_sync_review_required";
+        task.error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+        save(task);
+        ++paused;
+    }
+    if (paused) ++revision_;
+    return paused;
+}
+
 void Queue::start() {
     quit_ = false;
     thread_ = std::thread([this] { worker(); });
@@ -413,6 +456,15 @@ void Queue::worker() {
             if (quit_) return;
             Task* t = nullptr;  // la première en attente, sauf si une autre a été passée en premier (la plus récente gagne)
             for (auto& x : tasks_) if (x.state == State::queued && (!t || x.first > t->first)) t = &x;
+            std::string reason;
+            if (admit && !admit(*t, reason)) {
+                t->state = State::paused;
+                t->code = "native_sync_review_required";
+                t->error = reason.empty() ? "save restore requires review before native sync can continue" : reason;
+                save(*t);
+                ++revision_;
+                continue;
+            }
             t->state = State::running;
             if (!t->started) t->started = now_unix();
             t->error.clear();

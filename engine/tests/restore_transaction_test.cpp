@@ -123,6 +123,16 @@ void transactions() {
         guards.checkpoint = {};
         check(restarted.recover(guards, err) && !db_installed && read(root + "/live/a") == "before", "reconcile both sides of database commit uncertainty");
     }
+    guards.commit_database = {}; guards.recover_database = {}; guards.verify = [] { return true; };
+    write("/full-set/slot", "old slot"); write("/full-set/extra", "extra slot"); write("/full-stage/slot", "incoming slot");
+    RestoreTransaction full("/transactions/full-set");
+    check(full.prepare({{"/full-set/slot", "/full-stage/slot"}, {"/full-set/extra", "", true}}, err), "prepare reviewed complete-set replacement");
+    check(full.commit(guards, err) && !pbc::fs::exists(pbc::fs::host("/full-set/extra")), "extra slot moves out of live set only after journaled intent");
+    check(read("/full-set/.pbc-displaced-full-set-extra") == "extra slot", "displaced slot remains recoverable");
+    check(full.verification_failed(err) && full.recover(guards, err), "late verification failure gets one guarded recovery");
+    check(read("/full-set/extra") == "extra slot" && read("/full-set/slot") == "old slot", "recovery reinstates the complete receiving set");
+    check(!full.verification_failed(err) && !full.recover(guards, err), "late verification recovery cannot loop");
+    check(!restore_workspace("/", std::numeric_limits<std::uint64_t>::max(), err), "workspace overflow or exhaustion blocks before copying");
 }
 void journal_versions() {
     const std::vector<std::string> versions = {"1", "1.0", "1.5", "1.999", "2", "0", "-1", "\"1\"", "true", "null", "missing"};
@@ -258,7 +268,15 @@ void metadata_conflicts() {
         check(!(after_commit ? restarted.recover(guards, error) : restarted.commit(guards, error)), "same file bytes cannot authorize overwriting later permissions");
         struct stat metadata{}; check(::lstat(pbc::fs::host(target).c_str(), &metadata) == 0 && (metadata.st_mode & 0777) == 0600 && read(target) == (after_commit ? "after" : "before"), "preserve later permissions and contents without a live replacement");
     }
-
+    const std::string root = "/attribute-conflicts/displaced"; write(root + "/live/save", "before");
+    check(::chmod(pbc::fs::host(root + "/live/save").c_str(), 0644) == 0, "initial displaced permission");
+    std::string error; RestoreTransaction transaction(root + "/transaction");
+    check(transaction.prepare({{root + "/live/save", "", true}}, error), "prepare displaced permission conflict");
+    RestoreGuards guards; guards.idle = guards.window = [] { return true; }; guards.verify = [] { return false; };
+    check(!transaction.commit(guards, error), "retain displaced receiving file");
+    const auto displaced = root + "/live/.pbc-displaced-transaction-save";
+    check(::chmod(pbc::fs::host(displaced).c_str(), 0600) == 0, "later displaced permission change"); guards.verify = [] { return true; };
+    check(!transaction.recover(guards, error) && !pbc::fs::exists(pbc::fs::host(root + "/live/save")), "changed retained slot blocks recovery rather than recreating stale receiving state");
 }
 void recovery_entry_identity() {
     std::string error;
@@ -363,26 +381,6 @@ void schema_tests() {
     write("/schema/corrupt.db", "not a SQLite database"); std::string error;
     check(!restore_database_preflight("/schema/corrupt.db", error), "unreadable database integrity cannot pass preflight");
 }
-void receiving_state_tests() {
-    const std::string database = "/system_data/savedata_prospero/00000001/db/user/savedata.db";
-    std::string error;
-    check(restore_database_snapshot("/database/savedata.db", database, error), "receiving-state database fixture");
-    const std::string image = "/user/home/00000001/savedata_prospero/PPSA00001/sdimg_slot";
-    write(image, "encrypted fixture");
-    write("/user/home/00000001/savedata_prospero_meta/user/PPSA00001/slot_icon0.png", "metadata");
-    Json before, after;
-    check(restore_save_state("00000001", "PPSA00001", false, before, error), "capture receiving content and exact database rows");
-    sqlite3* db = nullptr;
-    check(sqlite3_open(pbc::fs::host(database).c_str(), &db) == SQLITE_OK, "open receiving-state database");
-    check(sqlite3_exec(db, "UPDATE savedata SET detail='changed after safety backup' WHERE title_id='PPSA00001'", nullptr, nullptr, nullptr) == SQLITE_OK, "simulate receiving database change"); sqlite3_close(db);
-    check(restore_save_state("00000001", "PPSA00001", false, after, error) && before["images"].as_string() == after["images"].as_string() && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "unchanged content cannot hide changed database registration");
-    before = after;
-    check(::chmod(pbc::fs::host(image).c_str(), 0400) == 0 && restore_save_state("00000001", "PPSA00001", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "receiving permission changes invalidate a reviewed state");
-    check(restore_save_state("00000001", "PPSA00009", false, before, error) && before["images"].as_string() == "absent" && before["database"].size() == 0, "empty destination has explicit absence evidence");
-    write("/user/home/00000001/savedata_prospero/PPSA00009/sdimg_new", "new local save");
-    check(restore_save_state("00000001", "PPSA00009", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "new receiving data invalidates an absence snapshot");
-    check(!restore_workspace("/", std::numeric_limits<std::uint64_t>::max(), error), "workspace accounting rejects overflow before copying");
-}
 void identity_tests() {
     write("/user/home/00000001/username.dat", "Same name");
     write("/user/home/00000002/username.dat", "Same name");
@@ -414,6 +412,22 @@ void identity_tests() {
     check(restore_database_owner(rows, 0, 1), "confirmed zero database ownership is explicit");
     check(!restore_database_owner(rows, 0, 2), "equal zero account IDs cannot substitute destination local user");
     check(!restore_database_owner(rows, 1, 1), "database owner must match exact account identity");
+}
+void receiving_state_tests() {
+    const std::string database = "/system_data/savedata_prospero/00000001/db/user/savedata.db";
+    std::string error;
+    check(restore_database_snapshot("/database/savedata.db", database, error), "receiving-state database fixture");
+    write("/user/home/00000001/savedata_prospero/PPSA00001/sdimg_slot", "encrypted fixture");
+    write("/user/home/00000001/savedata_prospero_meta/user/PPSA00001/slot_icon0.png", "metadata");
+    Json before, after;
+    check(restore_save_state("00000001", "PPSA00001", false, before, error), "capture receiving content and exact database rows");
+    sqlite3* db = nullptr;
+    check(sqlite3_open(pbc::fs::host(database).c_str(), &db) == SQLITE_OK, "open receiving-state database");
+    check(sqlite3_exec(db, "UPDATE savedata SET detail='changed after safety backup' WHERE title_id='PPSA00001'", nullptr, nullptr, nullptr) == SQLITE_OK, "simulate intervening receiving metadata change"); sqlite3_close(db);
+    check(restore_save_state("00000001", "PPSA00001", false, after, error) && before["images"].as_string() == after["images"].as_string() && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "unchanged save content cannot hide later database changes");
+    check(restore_save_state("00000001", "PPSA00009", false, before, error) && before["images"].as_string() == "absent" && before["database"].size() == 0, "empty destination has explicit absence evidence");
+    write("/user/home/00000001/savedata_prospero/PPSA00009/sdimg_new", "new local save");
+    check(restore_save_state("00000001", "PPSA00009", false, after, error) && before["fingerprint"].as_string() != after["fingerprint"].as_string(), "new receiving data invalidates an absence safety snapshot");
 }
 }  // namespace
 int main(int argc, char** argv) {

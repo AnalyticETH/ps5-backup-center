@@ -1329,6 +1329,7 @@ int gc_mount_save(const char *image_path, gc_mount_info *out, char *err, size_t 
     out->account_id = sfo_info.account_id;
     out->user_id = sfo_info.user_id;
     out->owner_fields_known = sfo_info.uid_offset != 0 && sfo_info.aid_offset != 0;
+    out->ps4 = is_ps4;
     out->owner_parameters_valid = out->owner_fields_known;
     if (is_ps4) {
         uint8_t parameters[1024];

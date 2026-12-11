@@ -18,6 +18,7 @@ done
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/libsmb2/include" \
     "$root/engine/tests/smb_coordination_test.cpp" "$root/engine/src/store/smb.cpp" \
     "$root/engine/src/native_sync/depot.cpp" "$root/engine/src/native_sync/model.cpp" \
+    "$root/engine/src/native_sync/archive.cpp" "$root/engine/src/saves/source_selection.cpp" \
     "$root/engine/src/sync_profiles.cpp" "$root/engine/src/core/json.cpp" \
     "$root/engine/src/core/util.cpp" "$root/engine/src/core/fs.cpp" \
     "$build_dir"/*.o -o "$build_dir/smb_coordination_test"

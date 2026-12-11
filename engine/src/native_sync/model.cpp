@@ -8,6 +8,24 @@
 #include "sync_profiles.hpp"
 
 namespace pbc::native_sync {
+const char* blocker_message(const std::string& blocker) {
+    if (blocker == "initial_difference_review") return "Existing copies differ. Choose a source for this title.";
+    if (blocker == "both_changed") return "Both copies changed. Both versions are preserved; choose a source.";
+    if (blocker == "extra_slots_review") return "Incoming copy omits receiving slots. Reviewed replacement is required.";
+    if (blocker == "platform_validation_required") return "Incoming saves await ownership, database and gameplay validation.";
+    if (blocker == "replacement_recovery_validation_required") return "Full-set replacement awaits recovery validation.";
+    if (blocker == "sync_window_required") return "Enter Sync before playing to apply this save.";
+    if (blocker == "incoming_recovery_paused") return "Incoming saves are paused for recovery. Verified backups remain preserved.";
+    if (blocker == "game_not_confirmed_idle") return "Close the game and wait for a confirmed idle state.";
+    if (blocker == "source_ownership_or_database_unverified") return "Private backup only. Source ownership or database is not verified.";
+    if (blocker == "receiving_repair_review") return "Local ownership or database registration is not verified. Review repair from the NAS depot.";
+    if (blocker == "receiving_identity_unreadable") return "The destination profile identity is unreadable. Incoming repair is blocked.";
+    if (blocker == "unexpected_disappearance") return "A previously confirmed save is missing. Review before syncing.";
+    if (blocker == "incompatible_format") return "The save formats are incompatible.";
+    if (blocker == "profile_mapping_uncertain" || blocker == "profile_unmapped_or_title_invalid") return "Confirm the correct profile pairing before syncing.";
+    if (blocker == "inspection_uncertain") return "This save could not be inspected. Incoming writes are blocked.";
+    return "Review this blocked save before syncing.";
+}
 namespace {
 std::string digest(const std::string& text) { Sha256 hash; hash.add(text.data(), text.size()); return hash.hex(); }
 bool endpoint_present(const Json& inventories, const std::string& console, const std::string& user) {
@@ -65,6 +83,20 @@ bool opaque_id(const std::string& id) {
     return id.size() >= 16 && id.size() <= 64 && id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == std::string::npos;
 }
 bool content_hash(const std::string& hash) { return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos; }
+std::string semantic_fingerprint(const Json& images) {
+    if (!images.is_array() || !images.size()) return {};
+    std::map<std::string, Json> sorted;
+    for (const auto& image : images.items()) {
+        const auto name = image["name"].as_string();
+        if (!name.starts_with("sdimg_") || !content_hash(image["fingerprint"].as_string()) || sorted.count(name)) return {};
+        Json semantic = Json::object();
+        for (const char* key : {"fingerprint", "platform", "title_id", "subtitle", "detail", "user_param", "save_format", "app_version"}) semantic.set(key, image[key]);
+        sorted.emplace(name, semantic);
+    }
+    Json record = Json::object(); record.set("version", fingerprint_version); Json entries = Json::object();
+    for (const auto& [name, content] : sorted) entries.set(name, content);
+    record.set("images", entries); return digest(record.dump());
+}
 std::string save_key(const std::string& profile, const std::string& platform, const std::string& title) {
     const bool valid_title = title.size() == 9 && title.find_first_not_of("0123456789", 4) == std::string::npos &&
                              ((platform == "PS4" && title.starts_with("CUSA")) || (platform == "PS5" && title.starts_with("PPSA")));
@@ -125,7 +157,7 @@ Json make_plan(const std::string& console, const Json& depot, const Json& local,
         const auto profile = profile_for(depot["profiles"], console, user);
         const auto key = save_key(profile, save["platform"].as_string(), save["title_id"].as_string());
         if (key.empty()) {
-            Json row = save; row.set("action", "blocked"); row.set("blocker", "profile_unmapped_or_title_invalid"); rows.push(row); continue;
+            Json row = save; row.set("action", "blocked"); row.set("blocker", "profile_unmapped_or_title_invalid"); row.set("message", blocker_message("profile_unmapped_or_title_invalid")); rows.push(row); continue;
         }
         observations[key] = save; ++counts[key];
     }
@@ -180,17 +212,33 @@ Json make_plan(const std::string& console, const Json& depot, const Json& local,
         else if (there != baseline) action = "pull";
         if (blocker.empty() && action == "pull") {
             const auto capability = preferences["validated"][profile][item["platform"].as_string()];
+            const bool trial = capability["trial_profile"].as_bool() && capability["official_prerelease"].as_bool();
+            const bool removal = have_local && omits_slots(local_save, remote);
+            const bool permission = preferences["replacement_permissions"][key].as_bool() && capability["full_set_titles"][item["title_id"].as_string()].as_bool();
+            const bool reviewed = reviewed_choice && decision["reviewed_replacement"].as_bool();
+            row.set("validation_mode", trial ? "fresh_profile_trial" : "validated_profile");
+            row.set("replace_complete_set", (removal && permission) || reviewed);
             if (preferences["recovery"]["incoming_paused"].as_bool() || preferences["recovery"]["reconciliation_required"].as_bool()) blocker = "incoming_recovery_paused";
-            else if (!capability["ownership"].as_bool() || !capability["database"].as_bool() || !capability["gameplay"].as_bool() ||
+            else if ((!trial && (!capability["ownership"].as_bool() || !capability["database"].as_bool() || !capability["gameplay"].as_bool())) ||
                 (capability.has("user_id") && capability["user_id"].as_string() != user)) blocker = "platform_validation_required";
-            else if (have_local && omits_slots(local_save, remote) && !preferences["replacement_permissions"][key].as_bool() && !(reviewed_choice && decision["reviewed_replacement"].as_bool())) blocker = "extra_slots_review";
+            else if (removal && !(capability["recovery"].as_bool() || trial)) blocker = "replacement_recovery_validation_required";
+            else if (removal && !permission && !reviewed) blocker = "extra_slots_review";
             else if (local["game_state"].as_string() != "idle") blocker = "game_not_confirmed_idle";
             else if (!window) blocker = "sync_window_required";
         }
         if (blocker.empty() && action == "publish" && local["game_state"].as_string() != "idle") blocker = "game_not_confirmed_idle";
         if (blocker.empty() && action == "publish" && (!local_save["ownership_verified"].as_bool() || !local_save["database_verified"].as_bool())) blocker = "source_ownership_or_database_unverified";
         if (!blocker.empty()) { row.set("pending_action", action); action = "blocked"; row.set("blocker", blocker); }
+        if (!blocker.empty()) row.set("message", blocker_message(blocker));
         row.set("action", action); rows.push(row);
+    }
+    for (const auto& profile : depot["profiles"].items()) {
+        const auto user = local_user(depot["profiles"], profile["id"].as_string(), console);
+        bool represented = false;
+        for (const auto& row : rows.items()) if (row["user_id"].as_string() == user) represented = true;
+        if (!user.empty() && !represented && !complete_user(local, user)) {
+            Json row = Json::object(); row.set("profile_id", profile["id"]); row.set("user_id", user); row.set("action", "blocked"); row.set("blocker", "inspection_uncertain"); row.set("message", blocker_message("inspection_uncertain")); rows.push(row);
+        }
     }
     result.set("rows", rows); result.set("revision", digest(result.dump()));
     return result;

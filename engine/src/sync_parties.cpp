@@ -145,6 +145,9 @@ Json Engine::parties_plan(const std::string& peer) {
 Json Engine::set_parties_prefs(const Json& body, std::string& error) {
     const std::string peer = body["peer"].as_string();
     if (peer.empty()) { error = "PS5 inconnue"; return Json(); }
+    if (native_sync_ && native_sync_->enabled() && body.has("auto") && body["auto"].as_string() != "off") {
+        error = "native save sync manages automatic saves; use Sync before playing"; return Json();
+    }
     Json p = sync_prefs(peer);
     const bool apps = body["section"].as_string() == "apps", emu = body["section"].as_string() == "emu";
     const char* list_key = apps ? "apps_games" : emu ? "emu_games" : "parties_games";  // une liste par section (parties, applis, émulateurs)
@@ -961,6 +964,7 @@ void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
 }
 
 void Engine::parties_auto_run(const std::string& why, const std::string& only_tid) {
+    if (native_sync_ && native_sync_->enabled()) return;
     OriginScope origin(why == "night" ? "auto:nuit" : "auto:fermeture");
     std::vector<std::string> targets;
     if (link_) {

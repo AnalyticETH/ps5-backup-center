@@ -80,6 +80,7 @@ typedef struct {
     uint32_t user_id;
     int owner_fields_known;
     int owner_parameters_valid;
+    int ps4;
     int sfo_ok;                 /* param.sfo lisible */
     int sfo_zeroed;
     int from_blob;              /* lu dans le bloc PS5PARAM */

@@ -14,7 +14,8 @@ std::string digest(const std::string& text) { Sha256 hash; hash.add(text.data(),
 bool token_valid(const std::string& token) { return token.size() == 32 && token.find_first_not_of("0123456789abcdef") == std::string::npos; }
 bool header(const Json& value) {
     return value["format"].as_string() == "pbc-native-save-sync" && value["version"].as_number(-1) == 1 &&
-           value["generation"].is_number() && value["generation"].as_int(-1) >= 0 && value["generation"].as_int() < 1000000000 &&
+           value["generation"].is_number() && value["generation"].as_number(-1) >= 0 && value["generation"].as_number() < 1000000000 &&
+           value["generation"].as_number() == static_cast<double>(value["generation"].as_int()) &&
            value["profiles"].is_array() && value["inventories"].is_object() && value["saves"].is_object() && value["baselines"].is_object();
 }
 std::string generation_file(std::int64_t generation) {
@@ -35,16 +36,26 @@ bool Depot::read(Json& value, std::string& error) {
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     std::int64_t next = 1;
     std::string previous = digest(value.dump());
+    const auto failed = [&](const char* message) {
+        error = message;
+        // Preserve verified history even when a later generation cannot be read.
+        if (observed_ && value["generation"].as_int() > 0) {
+            std::string observation_error;
+            if (!observed_(value, observation_error) && !observation_error.empty()) error = observation_error;
+        }
+        return false;
+    };
     for (const auto& file : files) {
         if (file.name.starts_with(".pending-")) continue;
-        if (file.dir || file.name != generation_file(next)) { error = "native depot generation gap or unknown metadata"; return false; }
+        if (file.dir || file.name != generation_file(next)) return failed("native depot generation gap or unknown metadata");
         std::string text; Json generation;
         if (!storage_.read_small(fs::join(fs::join(root_, "generations"), file.name), text, 16u << 20) ||
             !Json::parse(text, generation) || generation.dump() != text || !header(generation) || generation["generation"].as_int() != next ||
-            generation["previous_hash"].as_string() != previous) { error = "native depot metadata unreadable or chain invalid"; return false; }
+            generation["previous_hash"].as_string() != previous) return failed("native depot metadata unreadable or chain invalid");
         previous = digest(text); value = std::move(generation); ++next;
     }
-    return true;
+    // A rejected acquisition or commit can still observe newer durable history.
+    return !observed_ || observed_(value, error);
 }
 
 bool Depot::owns(std::string& error) {

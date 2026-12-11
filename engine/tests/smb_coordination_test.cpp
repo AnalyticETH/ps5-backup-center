@@ -1,6 +1,7 @@
 #include "store/smb.hpp"
 #include "native_sync/depot.hpp"
 #include "native_sync/model.hpp"
+#include "native_sync/archive.hpp"
 #include "core/fs.hpp"
 #include "core/util.hpp"
 
@@ -47,6 +48,23 @@ int main() {
     pbc::native_sync::Depot restarted(*second, root);
     check(!restarted.acquire(tb, "test-console-0002", 1, error), "SMB stole interrupted ownership");
     check(restarted.adopt_reconciled(ta, "test-console-0001", error) && restarted.release(error), "SMB original owner could not reconcile");
+    const auto digest = [](const std::string& text) { pbc::Sha256 hash; hash.add(text.data(), text.size()); return hash.hex(); };
+    const std::string archive = root + "/source.pbck", image = "save/ps5/00000001/PPSA00001/images/sdimg_slot";
+    check(first->mkdirs(archive + "/data/" + std::string(pbc::fs::dirname(image))) && first->write_small(archive + "/data/" + image, data), "SMB synthetic save fixture write failed");
+    pbc::Json manifest, reference;
+    check(pbc::Json::parse(R"({"format":"pbck","version":2,"item":{"title_id":"PPSA00001"},"components":[{"part":"save","meta":{"user_id":"00000001","format":"ps5-savedata"}}]})", manifest), "SMB manifest fixture invalid");
+    pbc::Json file = pbc::Json::object(), files = pbc::Json::array(); file.set("path", image); file.set("stored", "data/" + image);
+    file.set("sha256", digest(data)); file.set("size", static_cast<std::uint64_t>(data.size())); files.push(file); manifest.set("files", files);
+    const auto text = manifest.dump();
+    check(first->write_small(archive + "/manifest.json", text) && first->write_small(archive + "/complete", digest(text) + "\n"), "SMB archive completion publication failed");
+    reference = pbc::Json::object(); reference.set("path", archive); reference.set("console_id", "test-console-0001"); reference.set("source_user_id", "00000001");
+    reference.set("title_id", "PPSA00001"); reference.set("platform", "PS5"); reference.set("fingerprint_version", 1); reference.set("fingerprint", digest("synthetic content")); reference.set("archive_sha256", digest(text));
+    std::atomic<bool> stop{false}; std::uint64_t bytes = 0; pbc::Json copied;
+    check(pbc::native_sync::archive_bytes(*first, reference, bytes, error) && bytes == data.size(), "SMB archive size preflight failed");
+    check(pbc::native_sync::copy_archive(*first, reference, root + "/copied.pbck", stop, copied, error) &&
+          pbc::native_sync::verify_archive(*second, copied, stop, error), "SMB archive copy and independent readback failed");
+    check(!pbc::native_sync::copy_archive(*second, reference, root + "/copied.pbck", stop, copied, error), "SMB replaced completed archive history");
+    check(first->write_small(archive + "/data/" + image, "corrupt") && !pbc::native_sync::verify_archive(*second, reference, stop, error), "SMB corrupt archive was accepted");
     check(first->remove(root), "SMB integration fixture cleanup failed");
-    std::cout << "authenticated SMB exclusive-create, immutable-publication, contention and ownership-reconciliation tests passed\n";
+    std::cout << "authenticated SMB coordination, immutable history and verified archive-transfer tests passed\n";
 }

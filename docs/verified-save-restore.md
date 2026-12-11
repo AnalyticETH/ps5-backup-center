@@ -41,11 +41,12 @@ failed or interrupted recovery durably pauses incoming restores
 on the entire console. Safety material, both versions and recovery journals
 are retained. Backup work can continue.
 
-The future native controller must supply verified NAS safety copies, explicit
+The native controller must supply verified NAS safety copies, explicit
 window authority, profile mappings, reviewed plan revisions and platform
 validation capabilities. Existing title-only clients cannot opt into these
-capabilities. Receiving-only slots currently block this path; reviewed
-complete-set replacement is separate work.
+capabilities. Receiving-only slots block this path unless a reviewed choice or
+an individually validated profile/title permission authorizes complete-set
+replacement. Displaced slots stay recoverable and both archives are retained.
 
 Before rollout, official prerelease trials on fresh profiles must validate
 mount/unmount behavior, permissions, PS4 ownership parameters and sealed keys,

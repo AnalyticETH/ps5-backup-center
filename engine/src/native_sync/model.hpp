@@ -15,5 +15,7 @@ bool validate_profiles(const Json& profiles, const Json& inventories, std::strin
 Json make_plan(const std::string& console, const Json& depot, const Json& local,
                const Json& preferences, const Json& decisions, bool window);
 bool plan_matches(const Json& reviewed, const Json& current);
+const char* blocker_message(const std::string& blocker);
+std::string semantic_fingerprint(const Json& images);
 
 }  // namespace pbc::native_sync

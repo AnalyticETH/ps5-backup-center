@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const web = path.join(root, 'engine/web');
+const original = fs.readFileSync(path.join(web, 'app.js'), 'utf8');
+const askStart = original.indexOf('function ask(title,');
+const askEnd = original.indexOf('\n// Supprimer la sauvegarde', askStart);
+assert(askStart >= 0 && askEnd > askStart, 'production confirmation helper must be present');
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const status = { console_id: 'test-console-001', enabled: true, sync_ready: false, message: 'Pending saves or setup requirements', runtime: { pending_uploads: true }, recovery: {}, plan_revision: 'fixture-v1', window_open: false, window_id: '' };
+const profiles = { generation: 3, profiles: [], new_profile_id: 'profile-fixture-02', inventories: {} };
+for (const [id, name, users] of [['test-console-001', 'Living Room PS5', ['00000001', '00000002']], ['test-console-002', 'Bedroom PS5', ['00000009', '0000000a']]]) {
+  profiles.inventories[id] = { name, complete: true, accounts: users.map((user_id) => ({ user_id, name: 'Example Player' })) };
+}
+const prefs = { private_root: '/PS5Backups/console1', remote_id: 'synthetic-smb', decisions: {} };
+const plan = { console_id: status.console_id, generation: 3, revision: 'fixture-v1', rows: [
+  { key: 'fixture-row-1', profile_id: 'profile-fixture-01', user_id: '00000001', title_id: 'PPSA00001', platform: 'PS5', action: 'publish', local: { title: 'Example Adventure', fingerprint: 'a'.repeat(64) }, depot: { fingerprint: 'b'.repeat(64), archive: { path: '/PS5Backups/native-save-sync/archives/example.pbck' } } },
+  { key: 'fixture-row-2', profile_id: 'profile-fixture-02', user_id: '00000002', title_id: 'CUSA00001', platform: 'PS4', action: 'blocked', pending_action: 'pull', blocker: 'platform_validation_required', message: 'Incoming saves await ownership, database and gameplay validation.', local: { title: 'Example PS4 Game', fingerprint: 'c'.repeat(64) }, depot: { fingerprint: 'd'.repeat(64) } }
+] };
+const html = `<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"><title>Native save sync fixture</title></head><body><main style="padding:30px"><h1>Native save sync fixture</h1><button data-native-open>Native save sync</button></main><div id="toast"></div><script>
+const state={token:'fixture-token',places:[{id:'synthetic-smb',protocol:'smb',label:'Authenticated test NAS'}]};
+const T=(s)=>String(s); const esc=(s)=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const toast=(s)=>{document.getElementById('toast').textContent=s;};
+const api=async(p,o={})=>{const r=await fetch('/api/v2'+p,o),j=await r.json();if(!r.ok)throw new Error(j.error);return j;};
+const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify(b)});
+${original.slice(askStart, askEnd)}
+</script><script src="/native-sync.js"></script></body></html>`;
+const posts = [];
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  let data = ''; for await (const chunk of req) data += chunk;
+  const body = data ? JSON.parse(data) : {};
+  const respond = (value, code = 200, type = 'application/json') => { res.writeHead(code, { 'Content-Type': type }); res.end(typeof value === 'string' ? value : JSON.stringify(value)); };
+  if (url.pathname === '/') return respond(html, 200, 'text/html');
+  if (['/native-sync.js', '/app.css'].includes(url.pathname)) return respond(fs.readFileSync(path.join(web, url.pathname.slice(1)), 'utf8'), 200, url.pathname.endsWith('.js') ? 'application/javascript' : 'text/css');
+  const operation = url.pathname.split('/').at(-1);
+  if (req.method === 'GET') return respond({ status, prefs, profiles, plan }[operation] || {});
+  posts.push({ operation, body });
+  if (operation === 'window') {
+    if (body.action === 'enter') Object.assign(status, { window_open: true, window_id: 'fixture-owned-window' });
+    if (body.action === 'close') Object.assign(status, { window_open: false, window_id: '', sync_ready: false });
+    return respond({ window_id: status.window_id });
+  }
+  if (operation === 'start') {
+    if (body.revision !== plan.revision) return respond({ error: 'Save plan changed; review again' }, 409);
+    status.message = 'Save upload complete; incoming validation remains pending'; status.runtime.pending_uploads = false;
+    plan.rows[0].action = 'none'; status.plan_revision = plan.revision = 'fixture-v2';
+  }
+  return respond({ accepted: true });
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'pbc-native-browser-'));
+const executable = process.env.PBC_CHROME || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
+const browser = process.env.PBC_CHROME_DEBUG_PORT ? null : spawn(executable, ['--headless=new', '--no-first-run', '--disable-default-apps', '--disable-background-networking', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${temporary}`, 'about:blank'], { stdio: 'ignore' });
+let browserError; if (browser) browser.on('error', (error) => { browserError = error; });
+let socket, port = process.env.PBC_CHROME_DEBUG_PORT, target;
+try {
+  if (!port) {
+    const portFile = path.join(temporary, 'DevToolsActivePort');
+    for (let i = 0; !fs.existsSync(portFile) && i < 200; ++i) {
+      if (browserError) throw browserError;
+      assert(browser.exitCode === null && browser.signalCode === null, 'Chrome could not start; use PBC_CHROME or an existing isolated PBC_CHROME_DEBUG_PORT');
+      await delay(50);
+    }
+    port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
+  }
+  target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(10000) })).json();
+  socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error('DevTools connection timed out')), 10000); socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }); socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('DevTools connection failed')); }); });
+  let next = 1; const waiting = new Map();
+  socket.addEventListener('message', (event) => { const message = JSON.parse(event.data); if (message.id) { const promise = waiting.get(message.id); waiting.delete(message.id); if (promise) message.error ? promise.reject(new Error(JSON.stringify(message.error))) : promise.resolve(message.result); } });
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = next++, timer = setTimeout(() => { waiting.delete(id); reject(new Error('DevTools timed out: ' + method)); }, 15000);
+    waiting.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (expression) => { const result = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); assert(!result.exceptionDetails, JSON.stringify(result.exceptionDetails)); return result.result.value; };
+  const until = async (expression) => { for (let i = 0; i < 200; ++i) { if (await evaluate(expression)) return; await delay(50); } throw new Error('UI condition timed out: ' + expression); };
+  const screenshot = async (name) => {
+    if (!process.env.PBC_UI_SCREENSHOTS) return;
+    fs.mkdirSync(process.env.PBC_UI_SCREENSHOTS, { recursive: true });
+    const result = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    fs.writeFileSync(path.join(process.env.PBC_UI_SCREENSHOTS, name + '.png'), Buffer.from(result.data, 'base64'));
+  };
+  await call('Page.enable'); await call('Runtime.enable');
+  await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+  await until('typeof nativeSyncOpen === "function"'); await evaluate('nativeSyncOpen()'); await until('!!document.querySelector("[data-native-enter]")');
+  assert(await evaluate('document.querySelectorAll("[data-native-row]")[1].disabled'), 'unvalidated incoming profile cannot be selected');
+  assert(!await evaluate('document.querySelector(".native-sync").textContent.includes("NAS checked;")'), 'an unchecked/offline depot must not be described as checked');
+  await screenshot('native-sync-desktop-fixture');
+  await evaluate('document.querySelector("[data-native-enter]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('!!document.querySelector("[data-native-end]:not([disabled])")');
+  await evaluate('document.querySelector("[data-native-row]").checked=true;document.querySelector("[data-native-start]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  assert(await evaluate('[...document.querySelectorAll(".modal")].at(-1).textContent.includes("00000001")'), 'review identifies the exact receiving user');
+  plan.revision = status.plan_revision = 'changed-behind-preview';
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('document.getElementById("toast").textContent.includes("plan changed")');
+  assert.equal(posts.find((request) => request.operation === 'start').body.revision, 'fixture-v1', 'web confirmation cannot silently upgrade its reviewed revision');
+  await evaluate('document.querySelector("[data-native-refresh]").click()'); await delay(100);
+  await evaluate('document.querySelector("[data-native-row]").checked=true;document.querySelector("[data-native-start]").click()'); await until('document.querySelectorAll(".modal").length===2');
+  await evaluate('[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()'); await until('document.querySelector(".native-sync").textContent.includes("upload complete")');
+  assert.deepEqual(posts.filter((request) => request.operation === 'start').at(-1).body.keys, ['fixture-row-1'], 'only explicitly selected eligible rows are sent');
+  assert(!await evaluate('document.querySelector(".native-sync").textContent.includes("Sync ready")'), 'remaining validation blockers do not imply readiness');
+  await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }); await delay(100);
+  assert(await evaluate('document.querySelector(".native-sync > .dialog").getBoundingClientRect().width <= innerWidth'), 'mobile dialog fits its viewport'); await screenshot('native-sync-mobile-fixture');
+  await evaluate('document.querySelector("[data-native-map]").click()'); await until('!!document.querySelector("#native-first")');
+  await evaluate('document.querySelector("#native-first").value="0";document.querySelector("#native-second").value="1";[...document.querySelectorAll(".modal")].at(-1).querySelectorAll("[data-r]")[1].click()');
+  await until('document.getElementById("toast").textContent.includes("one explicit profile from each console")');
+  assert(!posts.some((request) => request.operation === 'profiles'), 'invalid pairing sends no mapping request');
+  await evaluate('document.querySelector("[data-native-dismiss]").click()'); await until('!document.querySelector(".native-sync")');
+  for (let i = 0; !posts.some((request) => request.operation === 'window' && request.body.action === 'close') && i < 100; ++i) await delay(10);
+  assert(posts.some((request) => request.operation === 'window' && request.body.action === 'close' && request.body.window_id === 'fixture-owned-window'), 'closing the flow revokes its recorded window');
+  console.log('native desktop/mobile UI tests passed: blockers, explicit windows, stale review, profile selection and close revocation');
+} finally {
+  if (socket) socket.close();
+  if (target) await fetch(`http://127.0.0.1:${port}/json/close/${target.id}`, { signal: AbortSignal.timeout(3000) }).catch(() => {});
+  if (browser && browser.exitCode === null && browser.signalCode === null && !browserError) {
+    browser.kill('SIGTERM'); await Promise.race([new Promise((resolve) => browser.once('exit', resolve)), delay(3000)]);
+    if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL');
+  }
+  await new Promise((resolve) => server.close(resolve));
+  fs.rmSync(temporary, { recursive: true, force: true });
+}

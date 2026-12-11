@@ -2234,6 +2234,14 @@ void HttpServer::handle(int fd, bool local) {
         json(fd, 202, j);
         return;
     }
+    if (r.path.rfind("/api/v2/sync/native/", 0) == 0) {
+        std::string err;
+        Json native_body = body;
+        if (r.method == "GET" && r.param("refresh") == "1") { native_body = Json::object(); native_body.set("refresh", true); }
+        const Json result = e.native_sync_api(r.method, r.path.substr(std::string("/api/v2/sync/native/").size()), native_body, err);
+        if (!err.empty()) { error(fd, 409, err); return; }
+        json(fd, r.method == "POST" ? 202 : 200, result); return;
+    }
     if (r.method != "GET" && r.path.rfind("/api/v2/sync/", 0) == 0) e.plans_invalidate();  // un choix ou une mise à niveau : plans à refaire
     if (r.method == "GET" && r.path == "/api/v2/sync/copies/plan") { json(fd, 200, e.plan_cached("copies", r.param("peer"), r.param("full") == "1", r.param("fresh") == "1")); return; }
     if (r.method == "GET" && r.path == "/api/v2/sync/copies/status") { json(fd, 200, e.sync_copies_status()); return; }
