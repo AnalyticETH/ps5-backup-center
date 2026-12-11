@@ -908,7 +908,10 @@ Json Engine::nas_apps_start(const Json& body, std::string& error) {
                     set("step", "install");
                     Json tk;
                     const std::string target = j["here_place"].as_string().empty() ? std::string("internal") : j["here_place"].as_string();
-                    ok = install_backup(here_place, name, target, "keep", "", tk, err, true, true);
+                    // A legacy app-depot archive may also contain a save. If
+                    // native sync claimed saves while this older job was in
+                    // flight, reject the whole install before it can restore.
+                    ok = install_backup(here_place, name, target, "keep", "", tk, err, true, true, legacy_save_sync_allowed());
                     for (const auto& t : tk.items()) if (ok) ok = wait_task(*queue_, t.as_string(), err);
                 }
             }
@@ -976,7 +979,6 @@ void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
 }
 
 void Engine::parties_auto_run(const std::string& why, const std::string& only_tid) {
-    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
     if (!legacy_save_sync_allowed()) return;
     OriginScope origin(why == "night" ? "auto:nuit" : "auto:fermeture");
     std::vector<std::string> targets;

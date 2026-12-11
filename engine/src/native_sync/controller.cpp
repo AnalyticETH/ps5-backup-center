@@ -96,9 +96,11 @@ bool Controller::reconcile(const Json& config, const Json& active, std::uint64_t
 }
 
 bool Controller::start(std::string& error) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
     if (!startup_error_.empty()) { error = startup_error_; return false; }
+    if (stopped_) { error = "native save sync is stopping"; return false; }
     const auto refused = [&] {
         startup_error_ = error.empty() ? "native sync startup failed" : error;
         error = startup_error_; stop_ = true;
@@ -129,6 +131,8 @@ bool Controller::start(std::string& error) {
 }
 
 void Controller::stop() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
+    stopped_ = true;
     stop_ = true; cv_.notify_all(); if (observer_.joinable()) observer_.join(); if (worker_.joinable()) worker_.join();
 }
 bool Controller::enabled() const { std::lock_guard<std::mutex> lock(mutex_); return startup_error_.empty() && config_["enabled"].as_bool(); }
@@ -143,6 +147,10 @@ bool Controller::owns_automation() const {
 bool Controller::protects_archive(const std::string& remote) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return !startup_error_.empty() || (!remote.empty() && config_["remote_id"].as_string() == remote);
+}
+bool Controller::configured_archive(const std::string& remote) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return startup_error_.empty() && !remote.empty() && config_["remote_id"].as_string() == remote;
 }
 bool Controller::window_valid(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -221,6 +229,7 @@ Json Controller::request(const std::string& method, const std::string& operation
         status.set("message", "Native sync state requires review. Backups continue; automatic retention is paused.");
         return status;
     }
+    if (stop_) { error = "native save sync is stopping"; return Json(); }
     if (method == "GET") {
         if (operation == "status") {
             Json status = state_; status.set("config", Json()); status.set("runtime", runtime_.save());
@@ -589,6 +598,7 @@ void Controller::loop() {
             }
             if (!stop_ && !(state_["active_transaction"].is_null() && !command_.is_null())) cv_.wait_for(lock, std::chrono::seconds(1));
         }
+        if (!command.is_null() && hooks_.ownership_changed) hooks_.ownership_changed(owns_automation());
     }
 }
 

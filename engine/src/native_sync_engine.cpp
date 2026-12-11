@@ -16,6 +16,7 @@
 #include "core/util.hpp"
 #include "core/titles.hpp"
 #include "native_sync/archive.hpp"
+#include "native_sync/legacy_handoff.hpp"
 #include "native_sync/model.hpp"
 #include "store/smb.hpp"
 #include "saves/garlic_core.h"
@@ -165,13 +166,105 @@ bool upload_file(store::Store& storage, const std::string& from, const std::stri
 }
 }  // namespace
 
+std::shared_ptr<void> Engine::legacy_transfer_reservation_locked() {
+    ++legacy_sync_inflight_;
+    return std::shared_ptr<void>(nullptr, [this](void*) {
+        std::lock_guard<std::recursive_mutex> lock(legacy_sync_mu_);
+        if (legacy_sync_inflight_) --legacy_sync_inflight_;
+    });
+}
+
 Json Engine::native_sync_api(const std::string& method, const std::string& operation, const Json& body, std::string& error) {
-    if (!native_sync_) { error = "native save sync is unavailable"; return Json(); }
-    return native_sync_->request(method, operation, body, error);
+    // Preferences can reserve native ownership asynchronously. Serialize that
+    // reservation with legacy admission before accepting the command.
+    std::unique_lock<std::recursive_mutex> handoff;
+    const bool preferences = method == "POST" && operation == "prefs";
+    if (preferences) {
+        handoff = std::unique_lock<std::recursive_mutex>(legacy_sync_mu_);
+        legacy_save_handoff_blocked_ = true;
+    }
+    std::shared_ptr<native_sync::Controller> controller;
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        if (!native_sync_ready_ || !native_sync_) { error = "native save sync is starting"; return Json(); }
+        controller = native_sync_;
+        ++native_sync_calls_;
+    }
+    const Json result = controller->request(method, operation, body, error);
+    if (preferences) legacy_save_handoff_blocked_ = controller->owns_automation();
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        --native_sync_calls_;
+        native_sync_cv_.notify_all();
+    }
+    return result;
 }
 
 bool Engine::legacy_save_sync_allowed() const {
-    return !native_sync_ || !native_sync_->owns_automation();
+    return !legacy_save_handoff_blocked_.load();
+}
+
+bool Engine::legacy_inbound_save_restore_allowed(bool local) const {
+    return native_sync::legacy_inbound_save_restore_allowed(local, legacy_save_sync_allowed());
+}
+
+bool Engine::legacy_task_admitted(const tasks::Task& task, std::string& error) const {
+    if (task.request["verified_transaction"].as_bool() || task.request["recover_transaction"].as_bool()) return true;
+    bool writes_save = false;
+    if (task.type == tasks::Type::restore_save) writes_save = !task.request["check_only"].as_bool();
+    else if (task.type == tasks::Type::restore) {
+        const Json& categories = task.request["categories"];
+        const Json& parts = task.request["parts"];
+        if (categories.is_array() && categories.size()) {
+            for (const auto& category : categories.items()) writes_save = writes_save || category.as_string() == "saves";
+        }
+        if (!parts.is_array() || parts.size() == 0) {
+            if (!categories.is_array() || categories.size() == 0) writes_save = true;
+        } else {
+            bool known = false;
+            for (const auto& value : parts.items()) {
+                Part part;
+                if (!parse_part(value.as_string(), part)) continue;
+                known = true;
+                if (part == Part::save) writes_save = true;
+            }
+            if (!known) writes_save = true;
+        }
+    }
+    if (!writes_save || task.request["legacy_manual_reviewed"].as_bool() || !legacy_save_handoff_blocked_) return true;
+    error = "native save sync owns this queued save restore; review it locally before resuming";
+    return false;
+}
+
+bool Engine::native_archive_protected(const std::string& remote) const {
+    std::shared_ptr<native_sync::Controller> controller;
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        if (!native_sync_ready_) return true;
+        controller = native_sync_;
+    }
+    return controller && controller->protects_archive(remote);
+}
+
+bool Engine::native_archive_configured(const std::string& remote) const {
+    std::shared_ptr<native_sync::Controller> controller;
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        // Startup and rejected state must pause destructive retention, but
+        // neither is authority to change a user's persisted plan settings.
+        if (!native_sync_ready_) return false;
+        controller = native_sync_;
+    }
+    return controller && controller->configured_archive(remote);
+}
+
+void Engine::native_enforce_configured_retention() {
+    if (!plans_) return;
+    for (auto plan : plans_->list()) {
+        if (plan.keep == 0 || !native_archive_configured(plan.place)) continue;
+        plan.keep = 0;
+        if (plans_->put(plan).empty()) log("native sync could not preserve unlimited retention for plan=%s", plan.id.c_str());
+    }
 }
 
 void Engine::native_sync_init() {
@@ -207,7 +300,7 @@ void Engine::native_sync_init() {
         const auto depot = config["depot_root"].as_string().empty() ? share + "/native-save-sync" : config["depot_root"].as_string();
         if (!native_sync::archive_path(root + "/probe", share) || !native_sync::archive_path(depot + "/probe", share) || root == depot ||
             root.starts_with(depot + "/") || depot.starts_with(root + "/")) { error = "private archive and shared depot roots must be separate folders on the SMB share"; return false; }
-        if (queue_->has_work() || parties_running_ || auto_running_) { error = "wait for existing transfers before handing saves to native sync"; return false; }
+        if (legacy_sync_inflight_ || queue_->has_work() || parties_running_ || auto_running_) { error = "wait for existing legacy save sync to finish before enabling native sync"; return false; }
         config.set("private_root", root); config.set("depot_root", depot); config.set("destination_identity", destination_identity(remote));
         if (config["enabled"].as_bool()) {
             for (auto plan : plans_->list()) if (plan.place == remote.id && plan.keep != 0) {
@@ -256,13 +349,39 @@ void Engine::native_sync_init() {
                fs::remove_tree(fs::host(fs::join(dir_, "restore-prepared/" + token)));
     };
     hooks.notify = [](const std::string& title, const std::string& detail) { notify::send(title, detail); };
-    native_sync_ = std::make_unique<native_sync::Controller>(dir_, link_id_, std::move(hooks));
-    // A refused controller still protects queued archive history from retention.
+    hooks.ownership_changed = [this](bool owns) {
+        legacy_save_handoff_blocked_ = owns;
+        if (owns) native_enforce_configured_retention();
+    };
+    auto controller = std::make_shared<native_sync::Controller>(dir_, link_id_, std::move(hooks));
+    // Publish an unready controller before starting it. Shutdown can safely
+    // stop this single-use controller concurrently; its lifecycle mutex makes
+    // start/stop mutually exclusive without holding this engine lock over a
+    // worker join or a storage callback.
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        if (quit_ || native_sync_stopping_) return;
+        native_sync_ = controller;
+        native_sync_ready_ = false;
+    }
     std::string error;
-    if (!native_sync_->start(error)) {
+    if (!controller->start(error)) {
         log("native sync startup blocked: %s", error.c_str());
         notify::send("Save sync needs attention", "Native sync state requires review. Backups continue; automatic retention is paused.");
     }
+    legacy_save_handoff_blocked_ = controller->owns_automation();
+    bool stop_after_start = false;
+    {
+        std::lock_guard<std::mutex> lock(native_sync_mu_);
+        stop_after_start = quit_ || native_sync_stopping_;
+        if (!stop_after_start) native_sync_ready_ = true;
+    }
+    if (stop_after_start) {
+        controller->stop();
+        return;
+    }
+    native_enforce_configured_retention();
+    // A refused controller still protects queued archive history from retention.
 }
 
 bool Engine::native_sync_inspect(const Json&, Json& result, const std::atomic<bool>& stop, std::string& error) {

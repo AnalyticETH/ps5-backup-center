@@ -25,6 +25,9 @@ struct ControllerHooks {
     std::function<bool(const Json&, const Json&, const std::function<bool()>&, const Depot::Observation&, std::string&)> reconcile;
     std::function<bool(const Json&, const Json&, std::string&)> cleanup;
     std::function<void(const std::string&, const std::string&)> notify;
+    // Published after an asynchronous settings command finishes so the engine
+    // can reopen legacy admission only when ownership was truly released.
+    std::function<void(bool)> ownership_changed;
 };
 
 class Controller {
@@ -39,6 +42,9 @@ public:
     // A configured workflow owns native-save automation even while publishing is paused.
     bool owns_automation() const;
     bool protects_archive(const std::string& remote) const;
+    // This is deliberately narrower than protects_archive(): a refused startup
+    // pauses destructive retention but must not rewrite an ordinary plan.
+    bool configured_archive(const std::string& remote) const;
 private:
     bool persist(std::string& error);
     bool accept_depot(const Json& config, const Json& snapshot, std::string& error);
@@ -59,6 +65,10 @@ private:
     std::chrono::steady_clock::time_point monotonic() const;
     std::string dir_, console_, startup_error_;
     ControllerHooks hooks_;
+    // A controller is single-use. Serialize start/stop so a shutdown cannot
+    // miss a worker that is being created concurrently.
+    std::mutex lifecycle_mu_;
+    bool stopped_ = false;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     Json state_ = Json::object(), config_ = Json::object(), depot_ = Json::object(), plan_ = Json::object();

@@ -66,15 +66,50 @@ struct RemotesAccess {
 };
 template struct Access<RemotesAccess, &pbc::store::Remotes::list_>;
 struct NativeControllerAccess {
-    using type = std::unique_ptr<pbc::native_sync::Controller> pbc::Engine::*;
+    using type = std::shared_ptr<pbc::native_sync::Controller> pbc::Engine::*;
     friend type access(NativeControllerAccess);
 };
 template struct Access<NativeControllerAccess, &pbc::Engine::native_sync_>;
+struct NativeReadyAccess {
+    using type = bool pbc::Engine::*;
+    friend type access(NativeReadyAccess);
+};
+template struct Access<NativeReadyAccess, &pbc::Engine::native_sync_ready_>;
+struct LegacyBlockedAccess {
+    using type = std::atomic<bool> pbc::Engine::*;
+    friend type access(LegacyBlockedAccess);
+};
+template struct Access<LegacyBlockedAccess, &pbc::Engine::legacy_save_handoff_blocked_>;
+struct LegacyMutexAccess {
+    using type = std::recursive_mutex pbc::Engine::*;
+    friend type access(LegacyMutexAccess);
+};
+template struct Access<LegacyMutexAccess, &pbc::Engine::legacy_sync_mu_>;
+struct LegacyInflightAccess {
+    using type = std::size_t pbc::Engine::*;
+    friend type access(LegacyInflightAccess);
+};
+template struct Access<LegacyInflightAccess, &pbc::Engine::legacy_sync_inflight_>;
+struct LegacyReservationAccess {
+    using type = std::shared_ptr<void> (pbc::Engine::*)();
+    friend type access(LegacyReservationAccess);
+};
+template struct Access<LegacyReservationAccess, &pbc::Engine::legacy_transfer_reservation_locked>;
 struct LegacySaveGateAccess {
     using type = bool (pbc::Engine::*)() const;
     friend type access(LegacySaveGateAccess);
 };
 template struct Access<LegacySaveGateAccess, &pbc::Engine::legacy_save_sync_allowed>;
+struct NativeArchiveConfiguredAccess {
+    using type = bool (pbc::Engine::*)(const std::string&) const;
+    friend type access(NativeArchiveConfiguredAccess);
+};
+template struct Access<NativeArchiveConfiguredAccess, &pbc::Engine::native_archive_configured>;
+struct LegacyTaskAdmissionAccess {
+    using type = bool (pbc::Engine::*)(const pbc::tasks::Task&, std::string&) const;
+    friend type access(LegacyTaskAdmissionAccess);
+};
+template struct Access<LegacyTaskAdmissionAccess, &pbc::Engine::legacy_task_admitted>;
 struct ControllerConfigAccess {
     using type = pbc::Json pbc::native_sync::Controller::*;
     friend type access(ControllerConfigAccess);
@@ -86,13 +121,83 @@ void legacy_handoff_gate_tests() {
     // Inspect the real Engine boundary without starting threads or storage services.
     auto* engine = engine_roots[0];
     check(engine != nullptr, "inspection fixture keeps a real Engine available for handoff checks");
-    check((engine->*access(LegacySaveGateAccess{}))(), "legacy save work remains available without a native controller");
-    auto controller = std::make_unique<pbc::native_sync::Controller>("/legacy-gate-state", "console-test-001", pbc::native_sync::ControllerHooks{});
+    check(!(engine->*access(LegacySaveGateAccess{}))(), "legacy save work fails closed before native startup publishes its state");
+    check((engine->*access(NativeArchiveConfiguredAccess{}))("smb-native") == false,
+          "startup retention guard does not rewrite plans before native configuration is known");
+    check(engine->legacy_inbound_save_restore_allowed(true) && !engine->legacy_inbound_save_restore_allowed(false),
+          "local manual restore remains available while network legacy restore fails closed during startup");
+    (engine->*access(NativeReadyAccess{})) = true;
+    (engine->*access(LegacyBlockedAccess{})).store(false);
+    check((engine->*access(LegacySaveGateAccess{}))(), "initialized native startup with no configured workflow leaves legacy save work available");
+    check(engine->legacy_inbound_save_restore_allowed(true) && engine->legacy_inbound_save_restore_allowed(false),
+          "initialized native startup without a workflow leaves local and network legacy restore available");
+    auto controller = std::make_shared<pbc::native_sync::Controller>("/legacy-gate-state", "console-test-001", pbc::native_sync::ControllerHooks{});
     (controller.get()->*access(ControllerConfigAccess{})).set("remote_id", "smb-native");
     (controller.get()->*access(ControllerConfigAccess{})).set("enabled", false);
     (engine->*access(NativeControllerAccess{})) = std::move(controller);
+    (engine->*access(LegacyBlockedAccess{})).store(true);
     check(!(engine->*access(LegacySaveGateAccess{}))(), "a paused configured native workflow still blocks legacy timestamp-based save sync");
+    check((engine->*access(NativeArchiveConfiguredAccess{}))("smb-native") &&
+              !(engine->*access(NativeArchiveConfiguredAccess{}))("smb-other"),
+          "only a known participating archive rewrites plan retention to unlimited");
+    check(engine->legacy_inbound_save_restore_allowed(true) && !engine->legacy_inbound_save_restore_allowed(false),
+          "local manual restore survives native takeover while every network legacy restore is blocked");
+    auto admitted = [&](pbc::tasks::Task task) {
+        std::string error;
+        return (engine->*access(LegacyTaskAdmissionAccess{}))(task, error);
+    };
+    pbc::tasks::Task restore_save; restore_save.type = pbc::tasks::Type::restore_save;
+    check(!admitted(restore_save), "native takeover pauses an unreviewed queued restore-save task");
+    restore_save.request.set("legacy_manual_reviewed", true);
+    check(admitted(restore_save), "a locally reviewed queued restore-save task remains an explicit manual action");
+    restore_save.request = Json::object(); restore_save.request.set("check_only", true);
+    check(admitted(restore_save), "check-only queued inspection remains available during native takeover");
+    pbc::tasks::Task generic; generic.type = pbc::tasks::Type::restore; Json parts = Json::array(); parts.push("save"); generic.request.set("parts", parts);
+    check(!admitted(generic), "generic queued restore carrying saves is paused by native takeover");
+    parts = Json::array(); parts.push("app"); generic.request.set("parts", parts);
+    check(admitted(generic), "generic queued restore without saves remains available");
+    pbc::tasks::Task full; full.type = pbc::tasks::Type::restore; Json categories = Json::array(); categories.push("saves"); full.request.set("categories", categories);
+    check(!admitted(full), "save-bearing full restore stays paused during native takeover");
+    categories = Json::array(); categories.push("games"); full.request.set("categories", categories);
+    check(admitted(full), "full restore scoped away from saves remains available");
+    parts = Json::array(); parts.push("save"); full.request.set("parts", parts);
+    check(!admitted(full), "a malformed full-restore task cannot smuggle an explicit save part past its categories");
+    full.request.set("parts", Json::array());
+    categories = Json::array(); categories.push("saves"); full.request.set("categories", categories);
+    full.request.set("verified_transaction", true);
+    check(admitted(full), "native verified transaction is not mistaken for a legacy restore");
     (engine->*access(NativeControllerAccess{})).reset();
+}
+void legacy_handoff_archive_tests() {
+    Json manifest = Json::object(), components = Json::array();
+    Json game = Json::object(); game.set("part", "app"); components.push(game);
+    manifest.set("components", components);
+    check(!pbc::native_sync::archive_has_save_component(manifest),
+          "a game-only archive does not consume the native save handoff boundary");
+    Json save = Json::object(); save.set("part", "save"); components.push(save); manifest.set("components", components);
+    check(pbc::native_sync::archive_has_save_component(manifest),
+          "a bundled save is recognized before game installation can mutate the console");
+    check(!pbc::native_sync::archive_has_save_component(Json::object()),
+          "a malformed archive cannot invent a save component");
+    check(!pbc::native_sync::legacy_inbound_save_restore_allowed(false, false) &&
+              pbc::native_sync::legacy_inbound_save_restore_allowed(true, false) &&
+              pbc::native_sync::legacy_inbound_save_restore_allowed(false, true),
+          "network legacy restore fails closed while local reviewed and legacy-compatible paths remain explicit");
+}
+void legacy_handoff_reservation_tests() {
+    auto* engine = engine_roots[0];
+    std::shared_ptr<void> reservation;
+    {
+        std::lock_guard<std::recursive_mutex> lock(engine->*access(LegacyMutexAccess{}));
+        reservation = (engine->*access(LegacyReservationAccess{}))();
+        check((engine->*access(LegacyInflightAccess{})) == 1,
+              "legacy transfer reservation is visible to native takeover before network work begins");
+    }
+    check((engine->*access(LegacyInflightAccess{})) == 1,
+          "legacy transfer reservation survives after admission releases its mutex");
+    reservation.reset();
+    check((engine->*access(LegacyInflightAccess{})) == 0,
+          "legacy transfer reservation releases only after the asynchronous transfer finishes");
 }
 void destination_tests() {
     pbc::store::Remotes remotes("/unused-fixture-remotes.json");
@@ -319,5 +424,7 @@ int main(int argc, char** argv) {
             run_case(std::string(argv[1]) + "/case-" + std::to_string(cases++), ps4, zero, scenario);
         }
     legacy_handoff_gate_tests();
+    legacy_handoff_archive_tests();
+    legacy_handoff_reservation_tests();
     std::cout << "production native inspection, destination and validation report tests passed (" << cases << " registration, " << validation_cases << " report cases)\n";
 }

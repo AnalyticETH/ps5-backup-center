@@ -523,6 +523,25 @@ void stale_preferences_do_not_replace_newer_choices() {
     check(error.find("preferences changed") != std::string::npos && test.prefs()["decisions"][key]["source"].as_string() == "local", "a stale cached map cannot erase later accepted source decisions");
     test.controller->stop();
 }
+
+void concurrent_start_stop() {
+    // Engine startup can publish the controller just as shutdown begins. The
+    // controller must end stopped whichever side wins the race.
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        Controller controller("/lifecycle-start-stop-" + std::to_string(attempt), c1, ControllerHooks{});
+        std::string start_error;
+        std::thread starter([&] { controller.start(start_error); });
+        std::thread stopper([&] { controller.stop(); });
+        starter.join();
+        stopper.join();
+        std::string error;
+        check(controller.request("GET", "status", Json(), error).is_null() && error == "native save sync is stopping",
+              "racing startup and shutdown leaves no callable native controller");
+        error.clear();
+        check(!controller.start(error) && error == "native save sync is stopping",
+              "a stopped controller cannot create workers after shutdown wins");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -533,6 +552,6 @@ int main(int argc, char** argv) {
     for (const auto& operation : {"start", "profiles", "inventory"}) acquisition_observation_preserves_generation_floor(operation);
     incomplete_chain_preserves_verified_history();
     for (const bool incoming : {false, true}) for (const bool foreign : {false, true}) selected_choices_across_commits(incoming, foreign);
-    archive_retry_backoff(); stale_preferences_do_not_replace_newer_choices();
+    archive_retry_backoff(); stale_preferences_do_not_replace_newer_choices(); concurrent_start_stop();
     std::cout << "native controller lifecycle regression tests passed\n";
 }
