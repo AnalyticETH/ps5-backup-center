@@ -78,7 +78,7 @@ Json inspect_images(const std::vector<std::string>& image_paths, std::string& er
 std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, const std::string& staging,
                                       const std::string& title_id, const std::string& user_id,
                                       const backup::ProgressFn& progress, const std::atomic<bool>& stop, std::string& error,
-                                      bool allow_ps4 = false);
+                                      bool allow_ps4 = false, const std::string& source_user_id = "");
 
 struct InspectResult {
     bool ok = false;

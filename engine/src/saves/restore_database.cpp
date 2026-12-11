@@ -1,0 +1,159 @@
+#include "saves/restore_database.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+
+#include "core/fs.hpp"
+#include "sqlite3.h"
+
+namespace pbc::saves {
+namespace {
+std::string hex(const unsigned char* data, int size) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    for (int n = 0; n < size; ++n) { out += digits[data[n] >> 4]; out += digits[data[n] & 15]; }
+    return out;
+}
+bool unhex(const std::string& text, std::string& out) {
+    if (text.size() % 2 || text.find_first_not_of("0123456789abcdef") != std::string::npos) return false;
+    auto nibble = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    for (std::size_t n = 0; n < text.size(); n += 2) out += static_cast<char>((nibble(text[n]) << 4) | nibble(text[n + 1]));
+    return true;
+}
+bool rows(sqlite3* db, const std::string& title, Json& out) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT * FROM savedata WHERE title_id=?1", -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, title.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<std::pair<std::string, Json>> sorted;
+    int result;
+    while ((result = sqlite3_step(st)) == SQLITE_ROW) {
+        Json row = Json::object();
+        for (int i = 0; i < sqlite3_column_count(st); ++i) {
+            Json cell = Json::object();
+            const int type = sqlite3_column_type(st, i);
+            cell.set("type", type);
+            if (type == SQLITE_INTEGER) cell.set("value", std::to_string(sqlite3_column_int64(st, i)));
+            else if (type == SQLITE_FLOAT) cell.set("value", std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, i))));
+            else if (type == SQLITE_TEXT || type == SQLITE_BLOB) cell.set("value", hex(static_cast<const unsigned char*>(sqlite3_column_blob(st, i)), sqlite3_column_bytes(st, i)));
+            row.set(sqlite3_column_name(st, i), cell);
+        }
+        sorted.emplace_back(row.dump(), std::move(row));
+    }
+    sqlite3_finalize(st);
+    if (result != SQLITE_DONE) return false;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    out = Json::array();
+    for (auto& row : sorted) out.push(std::move(row.second));
+    return true;
+}
+bool safe_column(const std::string& name) {
+    return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == std::string::npos;
+}
+bool bind(sqlite3_stmt* st, int index, const Json& cell) {
+    const std::string value = cell["value"].as_string();
+    const int type = static_cast<int>(cell["type"].as_int());
+    if (type == SQLITE_NULL) return sqlite3_bind_null(st, index) == SQLITE_OK;
+    if (type == SQLITE_INTEGER) {
+        errno = 0;
+        char* end = nullptr;
+        const auto number = std::strtoll(value.c_str(), &end, 10);
+        return errno != ERANGE && end != value.c_str() && !*end && sqlite3_bind_int64(st, index, number) == SQLITE_OK;
+    }
+    if (type == SQLITE_FLOAT) {
+        errno = 0;
+        char* end = nullptr;
+        const double number = std::strtod(value.c_str(), &end);
+        return errno != ERANGE && std::isfinite(number) && end != value.c_str() && !*end && sqlite3_bind_double(st, index, number) == SQLITE_OK;
+    }
+    std::string bytes;
+    if (!unhex(value, bytes)) return false;
+    if (type == SQLITE_TEXT) return sqlite3_bind_text(st, index, bytes.data(), static_cast<int>(bytes.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+    return type == SQLITE_BLOB && sqlite3_bind_blob(st, index, bytes.data(), static_cast<int>(bytes.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+}
+
+bool replacement_valid(sqlite3* db, const std::string& title, const Json& replacement) {
+    sqlite3_stmt* statement = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT * FROM savedata LIMIT 0", -1, &statement, nullptr) != SQLITE_OK) return false;
+    std::vector<std::string> columns;
+    for (int n = 0; n < sqlite3_column_count(statement); ++n) columns.emplace_back(sqlite3_column_name(statement, n));
+    sqlite3_finalize(statement);
+    for (const auto& row : replacement.items()) {
+        if (!row.is_object() || row.size() != columns.size()) return false;
+        for (const auto& column : columns) if (!row.has(column)) return false;
+        std::string decoded;
+        if (row["title_id"]["type"].as_int() != SQLITE_TEXT || !unhex(row["title_id"]["value"].as_string(), decoded) || decoded != title) return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool restore_database_snapshot(const std::string& source, const std::string& destination, std::string& error) {
+    if (fs::exists(fs::host(destination)) || !fs::mkdirs(fs::host(std::string(fs::dirname(destination))))) { error = "invalid database snapshot destination"; return false; }
+    sqlite3 *src = nullptr, *dst = nullptr;
+    bool ok = sqlite3_open_v2(fs::host(source).c_str(), &src, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+              sqlite3_open_v2(fs::host(destination).c_str(), &dst, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_backup* backup = sqlite3_backup_init(dst, "main", src, "main");
+        if (!backup) ok = false;
+        else { const int copied = sqlite3_backup_step(backup, -1), finished = sqlite3_backup_finish(backup); ok = copied == SQLITE_DONE && finished == SQLITE_OK; }
+    }
+    if (src && sqlite3_close(src) != SQLITE_OK) ok = false;
+    if (dst && sqlite3_close(dst) != SQLITE_OK) ok = false;
+    if (!ok) error = "consistent save database snapshot failed";
+    return ok;
+}
+
+bool restore_database_rows(const std::string& database, const std::string& title, Json& result, std::string& error) {
+    sqlite3* db = nullptr;
+    bool ok = sqlite3_open_v2(fs::host(database).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK;
+    if (ok) ok = rows(db, title, result);
+    if (db && sqlite3_close(db) != SQLITE_OK) ok = false;
+    if (!ok) error = "save database rows unreadable";
+    return ok;
+}
+
+bool restore_database_apply(const std::string& database, const std::string& title,
+                           const Json& expected, const Json& replacement, std::string& error) {
+    sqlite3* db = nullptr;
+    if (!expected.is_array() || !replacement.is_array() || sqlite3_open_v2(fs::host(database).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        error = "save database unavailable for commit"; return false;
+    }
+    sqlite3_busy_timeout(db, 1000);
+    bool ok = sqlite3_exec(db, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK &&
+              replacement_valid(db, title, replacement);
+    Json current;
+    if (ok) ok = rows(db, title, current) && current.dump() == expected.dump();
+    sqlite3_stmt* st = nullptr;
+    if (ok) ok = sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=?1", -1, &st, nullptr) == SQLITE_OK;
+    if (ok) { sqlite3_bind_text(st, 1, title.c_str(), -1, SQLITE_TRANSIENT); ok = sqlite3_step(st) == SQLITE_DONE; }
+    if (st) sqlite3_finalize(st);
+    for (const auto& row : replacement.items()) {
+        if (!ok || !row.is_object() || row.members().empty()) { ok = false; break; }
+        std::string columns, placeholders;
+        for (const auto& [column, cell] : row.members()) {
+            (void)cell;
+            if (!safe_column(column)) { ok = false; break; }
+            columns += (columns.empty() ? "" : ",") + column;
+            placeholders += (placeholders.empty() ? "" : ",") + std::string("?");
+        }
+        const std::string sql = "INSERT INTO savedata(" + columns + ") VALUES(" + placeholders + ")";
+        st = nullptr;
+        if (ok) ok = sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK;
+        int index = 1;
+        for (const auto& [column, cell] : row.members()) { (void)column; if (ok) ok = bind(st, index++, cell); }
+        if (ok) ok = sqlite3_step(st) == SQLITE_DONE;
+        if (st) sqlite3_finalize(st);
+    }
+    if (ok) ok = rows(db, title, current) && current.dump() == replacement.dump();
+    if (ok) ok = sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK;
+    if (!ok) sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    if (sqlite3_close(db) != SQLITE_OK) ok = false;
+    if (!ok) error = "save database changed or commit verification failed";
+    return ok;
+}
+
+}  // namespace pbc::saves

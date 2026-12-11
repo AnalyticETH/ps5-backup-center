@@ -1,0 +1,177 @@
+#include "saves/restore_transaction.hpp"
+#include "saves/source_selection.hpp"
+#include "saves/restore_database.hpp"
+#include "saves/restore_state.hpp"
+#include "tasks/restart_policy.hpp"
+#include "core/fs.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "sqlite3.h"
+
+using pbc::Json;
+using namespace pbc::saves;
+
+namespace {
+void check(bool ok, const char* why) { if (!ok) { std::cerr << why << '\n'; std::exit(1); } }
+void write(const std::string& path, const std::string& data) { check(pbc::fs::write_atomic(pbc::fs::host(path), data), "fixture write failed"); }
+std::string read(const std::string& path) { std::string s; check(pbc::fs::read(pbc::fs::host(path), s), "fixture read failed"); return s; }
+Json manifest() {
+    Json m = Json::object(), item = Json::object(), components = Json::array();
+    item.set("title_id", "PPSA00001"); m.set("item", item);
+    for (const char* user : {"00000001", "00000002"}) {
+        Json c = Json::object(), meta = Json::object();
+        c.set("part", "save"); meta.set("format", "ps5-savedata"); meta.set("user_id", user);
+        c.set("meta", meta); components.push(c);
+    }
+    m.set("components", components); return m;
+}
+void selection() {
+    SaveSource source; std::string err;
+    check(!select_save_source(manifest(), "", "PPSA00001", source, err), "multi-user archive must not choose first user");
+    check(select_save_source(manifest(), "00000002", "PPSA00001", source, err) && source.user_id == "00000002", "explicit source selects only one profile");
+    check(!select_save_source(manifest(), "00000009", "PPSA00001", source, err), "destination ID is not a source fallback");
+    check(!select_save_source(manifest(), "../../bad", "PPSA00001", source, err), "source traversal rejected");
+    check(!select_save_source(manifest(), "00000001", "PPSA00002", source, err), "wrong title rejected");
+    Json req = Json::object();
+    check(pbc::tasks::restore_requires_reconciliation(req), "interrupted live restores require reconciliation");
+    req.set("check_only", true);
+    check(!pbc::tasks::restore_requires_reconciliation(req), "check-only tasks may resume without live writes");
+    req.set("check_only", false);
+    for (const char* state : {"running", "queued", "paused", "failed", "cancelled"})
+        check(pbc::tasks::interrupted_restore(req, 1, state), "a started restore is not blindly replayable in any unfinished state");
+    check(!pbc::tasks::interrupted_restore(req, 0, "queued"), "unstarted restore may run once");
+    check(!pbc::tasks::interrupted_restore(req, 1, "done"), "completed restore remains completed");
+}
+void transactions() {
+    std::string err;
+    write("/saves/a", "old-a"); write("/saves/b", "old-b");
+    write("/stage/a", "new-a"); write("/stage/b", "new-b");
+    RestoreTransaction t("/transactions/one");
+    check(t.prepare({{"/saves/a", "/stage/a"}, {"/saves/b", "/stage/b"}}, err), "prepare snapshots complete set");
+    check(read("/saves/a") == "old-a", "preparation never writes receiving save");
+    RestoreGuards guards;
+    guards.idle = [] { return true; }; guards.window = [] { return false; }; guards.verify = [] { return true; };
+    check(!t.commit(guards, err) && read("/saves/a") == "old-a", "closed window rejects commit");
+    guards.window = [] { return true; };
+    int installs = 0;
+    guards.checkpoint = [&](const std::string& phase) { return phase != "installed" || ++installs != 1; };
+    check(!t.commit(guards, err), "simulated interruption stops transaction");
+    check(read("/saves/a") == "new-a" && read("/saves/b") == "old-b", "fixture reached partial install");
+    RestoreTransaction reopened("/transactions/one");
+    check(reopened.load(err), "transaction survives process restart");
+    guards.checkpoint = {};
+    check(reopened.recover(guards, err), "one guarded recovery restores pre-transfer files");
+    check(read("/saves/a") == "old-a" && read("/saves/b") == "old-b", "all old content recovered");
+    check(!reopened.recover(guards, err), "automatic recovery cannot loop");
+    check(read("/transactions/one/prepared/0") == "new-a" && read("/transactions/one/before/0") == "old-a", "both versions remain preserved");
+
+    RestoreTransaction changed("/transactions/changed");
+    check(changed.prepare({{"/saves/a", "/stage/a"}}, err), "prepare change race");
+    write("/saves/a", "played-later");
+    check(!changed.commit(guards, err) && read("/saves/a") == "played-later", "later gameplay is never overwritten");
+
+    RestoreTransaction conflict("/transactions/conflict");
+    check(conflict.prepare({{"/saves/a", "/stage/a"}}, err), "prepare recovery conflict");
+    guards.verify = [] { return false; };
+    check(!conflict.commit(guards, err), "verification failure reported");
+    write("/saves/a", "unknown-new-data");
+    check(!conflict.recover(guards, err) && read("/saves/a") == "unknown-new-data", "uncertain post-write changes block recovery");
+
+    RestoreTransaction first("/transactions/first");
+    check(first.prepare({{"/saves/new", "/stage/a"}}, err), "prepare absent destination");
+    guards.verify = [] { return false; };
+    check(!first.commit(guards, err), "new save verification failure");
+    guards.verify = [] { return true; };
+    check(first.recover(guards, err) && !pbc::fs::exists(pbc::fs::host("/saves/new")), "new save removed from live set during recovery");
+    check(read("/transactions/first/displaced/new") == "new-a", "new save is retained instead of deleted");
+
+    RestoreTransaction failed("/transactions/failed-recovery");
+    check(failed.prepare({{"/saves/b", "/stage/b"}}, err), "prepare failed recovery");
+    guards.verify = [] { return false; };
+    check(!failed.commit(guards, err) && !failed.recover(guards, err), "recovery verification failure reported");
+    check(!failed.recover(guards, err), "failed recovery is never retried automatically");
+    RestoreTransaction pending("/restart-state/restore-transactions/interrupted");
+    check(pending.prepare({{"/saves/b", "/stage/b"}}, err), "prepare restart registry fixture");
+    check(!restore_recovery_status("/restart-state")["reconciliation_required"].as_bool(), "prepared-only transaction has made no live writes");
+    guards.verify = [] { return false; };
+    check(!pending.commit(guards, err), "leave interrupted commit");
+    check(restore_recovery_status("/restart-state")["reconciliation_required"].as_bool(), "restart discovers unfinished transaction without task retry");
+    check(restore_pause_incoming("/engine-state", "failed-recovery", "verification failed", err), "persist console-wide pause");
+    check(restore_recovery_status("/engine-state")["incoming_paused"].as_bool(), "pause survives state reload");
+    check(!restore_incoming_allowed("/engine-state", err), "another profile cannot bypass console-wide pause");
+
+    for (const char* failure : {"intent", "installed", "database_intent", "database_installed"}) {
+        const std::string root = std::string("/faults/") + failure;
+        write(root + "/live/a", "before"); write(root + "/stage/a", "after");
+        RestoreTransaction fault(root + "/transaction");
+        check(fault.prepare({{root + "/live/a", root + "/stage/a"}}, err), "prepare commit-step failure");
+        bool db_installed = false;
+        guards.commit_database = [&] { db_installed = true; return true; };
+        guards.recover_database = [&] { db_installed = false; return true; };
+        guards.verify = [] { return true; };
+        guards.checkpoint = [&](const std::string& point) { return point != failure; };
+        check(!fault.commit(guards, err), "fault injection stops at each durable step");
+        RestoreTransaction restarted(root + "/transaction");
+        check(restarted.load(err), "durable step readable after restart");
+        guards.checkpoint = {};
+        check(restarted.recover(guards, err) && !db_installed && read(root + "/live/a") == "before", "reconcile both sides of database commit uncertainty");
+    }
+}
+void copies() {
+    std::string err; Json files = Json::array();
+    check(restore_snapshot_tree("/missing", "/snapshot/missing", files, err), "missing directory is empty");
+    write("/not-a-directory", "file");
+    check(!restore_snapshot_tree("/not-a-directory", "/snapshot/bad", files, err), "unreadable directory is not empty success");
+    check(restore_snapshot_tree("/saves", "/snapshot/saves", files, err) && files.size() > 0, "snapshot hashes every copied save");
+    check(!restore_copy_verified("/stage/a", "/snapshot/saves/b", err), "verified copies never overwrite existing recovery content");
+    check(::symlink(pbc::fs::host("/saves").c_str(), pbc::fs::host("/linked-parent").c_str()) == 0, "linked parent fixture");
+    check(!restore_copy_verified("/stage/a", "/linked-parent/escaped", err), "copy refuses symlink parent");
+    check(!restore_snapshot_tree("/linked-parent", "/snapshot/link", files, err), "snapshot refuses symlink directory");
+    RestoreTransaction linked("/transactions/linked");
+    check(!linked.prepare({{"/linked-parent/a", "/stage/a"}}, err), "transaction refuses linked parent");
+    RestoreTransaction malformed("/transactions/malformed");
+    check(malformed.prepare({{"/saves/b", "/stage/b"}}, err), "journal corruption fixture");
+    Json journal = malformed.journal(); journal.set("state", "other");
+    write("/transactions/malformed/transaction.json", journal.dump());
+    check(!malformed.load(err), "unknown recovery states fail closed");
+}
+void database_tests() {
+    const std::string path = pbc::fs::host("/database/savedata.db");
+    check(pbc::fs::mkdirs(std::string(pbc::fs::dirname(path))), "database parent");
+    sqlite3* db = nullptr;
+    check(sqlite3_open(path.c_str(), &db) == SQLITE_OK, "open fixture database");
+    check(sqlite3_exec(db, "CREATE TABLE savedata(id INTEGER PRIMARY KEY,title_id TEXT,dir_name TEXT,account_id INTEGER,metadata BLOB,detail TEXT);"
+                          "INSERT INTO savedata VALUES(1,'PPSA00001','slot',9223372036854775806,X'00ff','old');"
+                          "INSERT INTO savedata VALUES(2,'PPSA00002','slot',0,X'80','unrelated');", nullptr, nullptr, nullptr) == SQLITE_OK, "database fixture data");
+    sqlite3_close(db);
+    std::string error; Json before, unrelated, after;
+    check(restore_database_snapshot("/database/savedata.db", "/database/staged.db", error), "consistent SQLite snapshot");
+    check(restore_database_rows("/database/savedata.db", "PPSA00001", before, error), "read exact original rows");
+    check(before[0]["account_id"]["value"].as_string() == "9223372036854775806", "64-bit ownership does not lose JSON precision");
+    check(restore_database_rows("/database/savedata.db", "PPSA00002", unrelated, error), "read unrelated rows");
+    check(sqlite3_open(pbc::fs::host("/database/staged.db").c_str(), &db) == SQLITE_OK, "open stage");
+    check(sqlite3_exec(db, "UPDATE savedata SET detail='new' WHERE title_id='PPSA00001'", nullptr, nullptr, nullptr) == SQLITE_OK, "prepare stage rows");
+    sqlite3_close(db);
+    check(restore_database_rows("/database/staged.db", "PPSA00001", after, error), "read prepared rows");
+    check(restore_database_apply("/database/savedata.db", "PPSA00001", before, after, error), "compare-and-replace affected rows");
+    Json current;
+    check(restore_database_rows("/database/savedata.db", "PPSA00002", current, error) && current.dump() == unrelated.dump(), "unrelated profile/title rows preserved");
+    check(!restore_database_apply("/database/savedata.db", "PPSA00001", before, before, error), "stale database snapshot rejected");
+    check(restore_database_apply("/database/savedata.db", "PPSA00001", after, before, error), "restore only affected rows from snapshot");
+    check(restore_database_rows("/database/savedata.db", "PPSA00001", current, error) && current.dump() == before.dump(), "metadata blob and owner restored exactly");
+    Json malformed = Json::array(); malformed.push(unrelated[0]);
+    check(!restore_database_apply("/database/savedata.db", "PPSA00001", before, malformed, error), "cross-title database replacement rejected");
+    Json incomplete = Json::object(); incomplete.set("title_id", before[0]["title_id"]);
+    malformed = Json::array(); malformed.push(incomplete);
+    check(!restore_database_apply("/database/savedata.db", "PPSA00001", before, malformed, error), "missing database fields rejected");
+    check(restore_database_rows("/database/savedata.db", "PPSA00001", current, error) && current.dump() == before.dump(), "invalid replacements leave database intact");
+}
+}  // namespace
+int main(int argc, char** argv) {
+    check(argc == 2, "host root missing"); pbc::fs::set_host_root(argv[1]);
+    selection(); transactions(); copies(); database_tests();
+    std::cout << "restore transaction regression tests passed\n";
+}

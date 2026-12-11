@@ -49,6 +49,8 @@ typedef struct {
     int force;                  /* param.sfo illisible : continuer avec title_id / dir_name ci-dessous */
     const char *title_id;
     const char *dir_name;
+    const char *stage_root;      /* optional prepared files/database, no live install */
+    int strict_owner;            /* refuse ownership fallbacks before installing */
 } gc_finish_options;
 
 typedef struct {
@@ -97,6 +99,8 @@ void gc_startup_cleanup(void);
 
 /* Titre du jeu en cours (sceSystemServiceGetAppIdOfRunningBigApp) : 1 si un jeu tourne, 0 sinon. */
 int gc_running_title(char out[16]);
+/* -1 unknown, 0 confirmed idle, 1 application present. */
+int gc_probe_running_title(char out[16]);
 
 #ifdef __cplusplus
 }
