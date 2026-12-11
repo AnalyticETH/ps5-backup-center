@@ -195,16 +195,6 @@ bool restore_save_state(const std::string& user, const std::string& title, bool 
     const auto text = state.dump(); Sha256 hash; hash.add(text.data(), text.size()); state.set("fingerprint", hash.hex()); return true;
 }
 
-bool restore_database_owner(const Json& value, std::uint64_t account, std::uint32_t user) {
-    if (!value.is_array() || !value.size()) return false;
-    for (const auto& row : value.items()) {
-        if (row["account_id"]["type"].as_int() != SQLITE_INTEGER || row["user_id"]["type"].as_int() != SQLITE_INTEGER ||
-            row["account_id"]["value"].as_string() != std::to_string(std::bit_cast<std::int64_t>(account)) ||
-            row["user_id"]["value"].as_string() != std::to_string(user)) return false;
-    }
-    return true;
-}
-
 bool restore_database_apply(const std::string& database, const std::string& title,
                            const Json& expected, const Json& replacement, std::string& error) {
     for (const auto* rows : {&expected, &replacement}) for (const auto& row : rows->items()) for (const auto& [column, cell] : row.members()) {
