@@ -58,7 +58,7 @@ fi
     "$root/engine/src/accounts/identity.cpp" "$root/engine/src/accounts/accounts.cpp" \
     "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
-    "$build_dir/sha256.o" -lsqlite3 -o "$build_dir/verified_restore_preflight_test"
+    "$build_dir/sha256.o" "$build_dir/sqlite3.o" -lm -pthread -o "$build_dir/verified_restore_preflight_test"
 "$build_dir/verified_restore_preflight_test" "$build_dir/preflight-console"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers -pthread \
     -I"$root/engine/src" -I"$root/engine/third_party" -I"$root/engine/third_party/sqlite" \
