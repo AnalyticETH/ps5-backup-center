@@ -50,3 +50,12 @@ if [ "$(uname -s)" = Darwin ]; then link_gc="-Wl,-dead_strip"; fi
     "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
     "$build_dir/sha256.o" -o "$build_dir/restore_recovery_guard_test"
 "$build_dir/restore_recovery_guard_test" "$build_dir/recovery-guard-console"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g $sanitizers \
+    -ffunction-sections -fdata-sections $link_gc \
+    -I"$root/engine/src" -I"$root/engine/third_party" \
+    "$root/engine/tests/legacy_save_source_test.cpp" "$root/engine/src/saves/inspect.cpp" \
+    "$root/engine/src/saves/source_selection.cpp" "$root/engine/src/saves/restore_transaction.cpp" \
+    "$root/engine/src/sync_profiles.cpp" "$root/engine/src/store/local.cpp" \
+    "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
+    "$build_dir/sha256.o" -o "$build_dir/legacy_save_source_test"
+"$build_dir/legacy_save_source_test" "$build_dir/legacy-source-console"

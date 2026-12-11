@@ -574,6 +574,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
                                       const std::string& title_id, const std::string& user_id,
                                       const backup::ProgressFn& progress, const std::atomic<bool>& stop, std::string& error,
                                       bool allow_ps4, const std::string& source_user_id) {
+    (void)user_id;  // The receiving user is never authority for choosing a source profile.
     std::string manifest_text;
     Json source_manifest;
     const bool has_manifest = st.read_small(fs::join(dir, "manifest.json"), manifest_text);
@@ -626,7 +627,7 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
     };
     walk(dir, 0);
     if (!error.empty()) return {};
-    // Dans un .pbck : data/save/ps5/<compte>/<jeu>/images/ (ps4/ seulement à défaut, si permis), le compte demandé d'abord.
+    // Prefer PS5, or PS4 when permitted, but require one unambiguous source directory.
     std::vector<std::pair<std::string, std::uint64_t>> files;
     auto keep = [&](const std::string& p, const char* family) {
         const auto at = p.find("/save/");
@@ -637,11 +638,11 @@ std::vector<std::string> fetch_images(store::Store& st, const std::string& dir, 
     for (const auto& f : found) if (keep(f.first, "ps5")) files.push_back(f);
     if (files.empty() && allow_ps4)
         for (const auto& f : found) if (keep(f.first, "ps4")) files.push_back(f);
-    std::stable_sort(files.begin(), files.end(), [&](const auto& a, const auto& b) {
-        const bool ua = !user_id.empty() && a.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        const bool ub = !user_id.empty() && b.first.find("/ps5/" + user_id + "/") != std::string::npos;
-        return ua && !ub;
-    });
+    // A manifestless tree has no trustworthy profile inventory. Never combine
+    // different image directories, even if their slot basenames are distinct.
+    std::set<std::string> sources;
+    for (const auto& file : files) sources.insert(std::string(fs::dirname(file.first)));
+    if (sources.size() > 1) { error = "choose one source profile and save image directory"; return {}; }
     std::set<std::string> names;
     std::vector<std::pair<std::string, std::uint64_t>> unique;
     for (const auto& f : files) {
