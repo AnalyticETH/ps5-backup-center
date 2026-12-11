@@ -132,6 +132,14 @@ void Controller::stop() {
     stop_ = true; cv_.notify_all(); if (observer_.joinable()) observer_.join(); if (worker_.joinable()) worker_.join();
 }
 bool Controller::enabled() const { std::lock_guard<std::mutex> lock(mutex_); return startup_error_.empty() && config_["enabled"].as_bool(); }
+bool Controller::owns_automation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!startup_error_.empty() || !config_["remote_id"].as_string().empty()) return true;
+    // Reserve the legacy boundary as soon as setup is accepted, before its
+    // asynchronous configuration callback can race the old scheduler.
+    const auto pending = state_["pending_command"], body = pending["body"];
+    return pending["operation"].as_string() == "prefs" && !body["remote_id"].as_string().empty();
+}
 bool Controller::protects_archive(const std::string& remote) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return !startup_error_.empty() || (!remote.empty() && config_["remote_id"].as_string() == remote);

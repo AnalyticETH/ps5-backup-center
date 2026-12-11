@@ -2,6 +2,7 @@
 #include "files/files.hpp"
 #include "images/images.hpp"
 #include "native_sync/controller.hpp"
+#include "native_sync/runtime.hpp"
 #include "plans/plans.hpp"
 #include "saves/inspect.hpp"
 #include "saves/restore.hpp"
@@ -12,8 +13,10 @@
 #include "tasks/tasks.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -33,6 +36,36 @@ Json state() {
     config.set("enabled", false); config.set("remote_id", "remote:archive");
     value.set("version", 1); value.set("config", config); value.set("active_transaction", "private rejected state"); return value;
 }
+pbc::native_sync::ControllerHooks hooks(std::atomic<unsigned>& calls);
+void automation_ownership() {
+    std::atomic<unsigned> calls{0}; std::string error;
+    std::mutex mutex; std::condition_variable cv; bool entered = false, release = false;
+    auto delayed = hooks(calls);
+    delayed.configure = [&](Json&, std::string&) {
+        std::unique_lock<std::mutex> lock(mutex); entered = true; cv.notify_all();
+        cv.wait(lock, [&] { return release; }); return true;
+    };
+    check(pbc::fs::mkdirs(pbc::fs::host("/automation-ownership/native-sync")), "create empty native-state fixture directory");
+    pbc::native_sync::Controller controller("/automation-ownership", "console-startup-001", std::move(delayed));
+    check(controller.start(error) && !controller.owns_automation(), "empty native state leaves legacy automation available");
+    Json setup = Json::object(); setup.set("remote_id", "remote:archive");
+    check(controller.request("POST", "prefs", setup, error)["accepted"].as_bool() && controller.owns_automation(),
+          "accepted native destination setup reserves legacy automation before configuration commits");
+    { std::unique_lock<std::mutex> lock(mutex); check(cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; }), "native setup reaches delayed configuration"); release = true; }
+    cv.notify_all();
+    controller.stop();
+
+    Json saved = Json::object(), config = Json::object(); config.set("enabled", false); config.set("remote_id", "remote:archive");
+    saved.set("version", 1); saved.set("config", config); write("/automation-paused/native-sync/state.json", saved.dump());
+    pbc::native_sync::Controller resumed("/automation-paused", "console-startup-001", hooks(calls));
+    error.clear(); check(resumed.start(error) && !resumed.enabled() && resumed.owns_automation(),
+                          "paused configured workflow retains ownership of legacy automation");
+    resumed.stop();
+
+    pbc::native_sync::Controller refused("/automation-refused", "console-startup-001", hooks(calls));
+    write("/automation-refused/native-sync/state.json", "{"); error.clear();
+    check(!refused.start(error) && refused.owns_automation(), "refused native state keeps legacy automation blocked until review");
+}
 pbc::native_sync::ControllerHooks hooks(std::atomic<unsigned>& calls) {
     pbc::native_sync::ControllerHooks result;
     result.now = [&] { ++calls; return 0; };
@@ -40,7 +73,7 @@ pbc::native_sync::ControllerHooks hooks(std::atomic<unsigned>& calls) {
     result.game = result.inventory = result.validations = result.recovery_status = [&] { ++calls; return Json::object(); };
     result.scanned = [&] { ++calls; return false; };
     result.destination_identity = [&](const Json&) { ++calls; return std::string(); };
-    result.configure = [&](Json&, std::string&) { ++calls; return false; };
+    result.configure = [&](Json&, std::string&) { ++calls; return true; };
     result.storage = [&](const Json&, std::string&) -> std::unique_ptr<pbc::store::Store> { ++calls; return nullptr; };
     result.inspect = [&](const Json&, Json&, const std::atomic<bool>&, std::string&) { ++calls; return false; };
     result.operations = [&](const Json&, const std::function<bool()>&, const std::atomic<bool>&) { ++calls; return pbc::native_sync::TransferOps{}; };
@@ -171,6 +204,7 @@ std::vector<std::string> fetch_images(store::Store&, const std::string&, const s
 }
 int main(int argc, char** argv) {
     check(argc == 2, "startup retention fixture host root required"); pbc::fs::set_host_root(argv[1]);
+    automation_ownership();
     for (const std::string mode : {"fractional", "future", "config", "truncated", "linked", "parent", "persist"}) for (const bool running : {false, true}) refusal(mode, running);
-    std::cout << "production controller startup refusal and queued retention tests passed (14 restart cases)\n";
+    std::cout << "production controller startup refusal, automation ownership and queued retention tests passed (14 restart cases)\n";
 }

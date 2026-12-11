@@ -65,8 +65,35 @@ struct RemotesAccess {
     friend type access(RemotesAccess);
 };
 template struct Access<RemotesAccess, &pbc::store::Remotes::list_>;
+struct NativeControllerAccess {
+    using type = std::unique_ptr<pbc::native_sync::Controller> pbc::Engine::*;
+    friend type access(NativeControllerAccess);
+};
+template struct Access<NativeControllerAccess, &pbc::Engine::native_sync_>;
+struct LegacySaveGateAccess {
+    using type = bool (pbc::Engine::*)() const;
+    friend type access(LegacySaveGateAccess);
+};
+template struct Access<LegacySaveGateAccess, &pbc::Engine::legacy_save_sync_allowed>;
+struct ControllerConfigAccess {
+    using type = pbc::Json pbc::native_sync::Controller::*;
+    friend type access(ControllerConfigAccess);
+};
+template struct Access<ControllerConfigAccess, &pbc::native_sync::Controller::config_>;
 
 using pbc::Json;
+void legacy_handoff_gate_tests() {
+    // Inspect the real Engine boundary without starting threads or storage services.
+    auto* engine = engine_roots[0];
+    check(engine != nullptr, "inspection fixture keeps a real Engine available for handoff checks");
+    check((engine->*access(LegacySaveGateAccess{}))(), "legacy save work remains available without a native controller");
+    auto controller = std::make_unique<pbc::native_sync::Controller>("/legacy-gate-state", "console-test-001", pbc::native_sync::ControllerHooks{});
+    (controller.get()->*access(ControllerConfigAccess{})).set("remote_id", "smb-native");
+    (controller.get()->*access(ControllerConfigAccess{})).set("enabled", false);
+    (engine->*access(NativeControllerAccess{})) = std::move(controller);
+    check(!(engine->*access(LegacySaveGateAccess{}))(), "a paused configured native workflow still blocks legacy timestamp-based save sync");
+    (engine->*access(NativeControllerAccess{})).reset();
+}
 void destination_tests() {
     pbc::store::Remotes remotes("/unused-fixture-remotes.json");
     auto& registered = remotes.*access(RemotesAccess{});
@@ -291,5 +318,6 @@ int main(int argc, char** argv) {
         for (const std::string scenario : {"complete", "missing", "wrong", "duplicate", "extra", "empty", "integer", "real", "blob", "nul"}) {
             run_case(std::string(argv[1]) + "/case-" + std::to_string(cases++), ps4, zero, scenario);
         }
+    legacy_handoff_gate_tests();
     std::cout << "production native inspection, destination and validation report tests passed (" << cases << " registration, " << validation_cases << " report cases)\n";
 }

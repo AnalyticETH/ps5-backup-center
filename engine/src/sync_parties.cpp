@@ -145,7 +145,7 @@ Json Engine::parties_plan(const std::string& peer) {
 Json Engine::set_parties_prefs(const Json& body, std::string& error) {
     const std::string peer = body["peer"].as_string();
     if (peer.empty()) { error = "PS5 inconnue"; return Json(); }
-    if (native_sync_ && native_sync_->enabled() && body.has("auto") && body["auto"].as_string() != "off") {
+    if (!legacy_save_sync_allowed() && body.has("auto") && body["auto"].as_string() != "off") {
         error = "native save sync manages automatic saves; use Sync before playing"; return Json();
     }
     Json p = sync_prefs(peer);
@@ -196,6 +196,10 @@ Json Engine::set_parties_prefs(const Json& body, std::string& error) {
 Json Engine::parties_status() { std::lock_guard<std::mutex> l(sync_mu_); return parties_status_; }
 
 Json Engine::parties_start(const Json& body, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) {
+        error = "native save sync owns automatic saves; use Sync before playing"; return Json();
+    }
     if (body["peer"].as_string().rfind("remote:", 0) == 0) return nas_parties_start(body, error);
     if (!link_) { error = "liaison indisponible"; return Json(); }
     const std::string peer = body["peer"].as_string();
@@ -662,6 +666,10 @@ Json Engine::nas_parties_plan(const std::string& nas) {
 }
 
 Json Engine::nas_parties_start(const Json& body, std::string& error) {
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) {
+        error = "native save sync owns automatic saves; use Sync before playing"; return Json();
+    }
     const std::string nas = body["peer"].as_string();
     const Json plan = nas_parties_plan(nas);
     if (plan.has("error")) { error = plan["error"].as_string(); return Json(); }
@@ -943,6 +951,10 @@ Json Engine::parties_auto_last(const std::string& peer) {
 // et la cible réglée ainsi) ; la nuit (4 h – 6 h, heure de la console), une fois par jour, tous les jeux suivis.
 // Rien tant qu'un jeu est ouvert ni pendant une autre mise à niveau.
 void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
+    if (!legacy_save_sync_allowed()) {
+        auto_last_game_.clear(); auto_closed_.clear();
+        return;
+    }
     const bool game = !run.empty() && !pbc::is_ours(run);
     if (!auto_last_game_.empty() && auto_last_game_ != run) auto_closed_[auto_last_game_] = now;  // fermé (ou un autre lancé)
     auto_last_game_ = game ? run : std::string();
@@ -964,7 +976,8 @@ void Engine::parties_auto_tick(const std::string& run, std::int64_t now) {
 }
 
 void Engine::parties_auto_run(const std::string& why, const std::string& only_tid) {
-    if (native_sync_ && native_sync_->enabled()) return;
+    std::lock_guard<std::recursive_mutex> legacy(legacy_sync_mu_);
+    if (!legacy_save_sync_allowed()) return;
     OriginScope origin(why == "night" ? "auto:nuit" : "auto:fermeture");
     std::vector<std::string> targets;
     if (link_) {

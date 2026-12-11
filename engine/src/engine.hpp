@@ -758,6 +758,8 @@ public:
     bool first_seen_add(const std::string& id);  // un écran passé (« Plus tard » compris), pour les deux applis
 private:
     void native_sync_init();
+    // Legacy timestamp-based save sync must not run beside a configured native workflow.
+    bool legacy_save_sync_allowed() const;
     bool native_sync_inspect(const Json& config, Json& result, const std::atomic<bool>& stop, std::string& error);
     native_sync::TransferOps native_sync_operations(const Json& config, const std::function<bool()>& window, const std::atomic<bool>& stop);
     bool native_sync_reconcile(const Json& config, const Json& active, const std::function<bool()>& window,
@@ -1107,6 +1109,8 @@ private:
     std::atomic<bool> sync_running_{false}, sync_stop_{false};
     Json parties_status_ = Json::object();  // mise à niveau des parties actives en cours / dernière
     std::atomic<bool> parties_running_{false};
+    // Serializes legacy save-sync admission with native-workflow takeover.
+    std::recursive_mutex legacy_sync_mu_;
     std::string auto_last_game_;                       // jeu ouvert au dernier relevé (synchro automatique)
     std::map<std::string, std::int64_t> auto_closed_;  // jeux fermés → heure (la partie part 1 min après)
     std::int64_t auto_night_day_ = 0;                  // jour (heure de la console) de la dernière synchro de nuit

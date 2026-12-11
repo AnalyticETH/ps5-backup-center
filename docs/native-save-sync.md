@@ -52,6 +52,11 @@ legacy automatic active-save sync. The controller loads before the task worker,
 so old queued retention requests cannot prune protected history on restart.
 All completed archives, receiving safety copies and old depot generations are
 retained indefinitely.
+Once a native destination has been selected, the legacy timestamp-based active
+save scheduler and its legacy save-transfer endpoints remain blocked, even while
+native publishing is paused. Setup reserves that boundary before its asynchronous
+configuration completes. Existing legacy work must finish before setup succeeds;
+use the reviewed native **Sync before playing** flow for later save handoff.
 If native state cannot be loaded or saved at startup, native operations stay
 blocked and automatic retention pauses for every destination, since the
 controller cannot establish which history it owns. Ordinary backups can still

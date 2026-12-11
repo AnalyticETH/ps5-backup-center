@@ -36,6 +36,8 @@ public:
     Json request(const std::string& method, const std::string& operation, const Json& body, std::string& error);
     bool window_valid(const std::string& id = "") const;
     bool enabled() const;
+    // A configured workflow owns native-save automation even while publishing is paused.
+    bool owns_automation() const;
     bool protects_archive(const std::string& remote) const;
 private:
     bool persist(std::string& error);

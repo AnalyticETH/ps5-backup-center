@@ -170,6 +170,10 @@ Json Engine::native_sync_api(const std::string& method, const std::string& opera
     return native_sync_->request(method, operation, body, error);
 }
 
+bool Engine::legacy_save_sync_allowed() const {
+    return !native_sync_ || !native_sync_->owns_automation();
+}
+
 void Engine::native_sync_init() {
     native_sync::ControllerHooks hooks;
     hooks.game = game_probe;
@@ -189,6 +193,11 @@ void Engine::native_sync_init() {
         return remotes_->find(config["remote_id"].as_string(), remote) && remote.type == "smb" ? destination_identity(remote) : std::string();
     };
     hooks.configure = [this](Json& config, std::string& error) {
+        // Block new legacy work for the entire handoff, including paired consoles
+        // that are not represented by an SMB remote. An older operation is allowed
+        // to finish; the user can retry setup once it has released this boundary.
+        std::unique_lock<std::recursive_mutex> legacy(legacy_sync_mu_, std::try_to_lock);
+        if (!legacy.owns_lock()) { error = "wait for the existing legacy save sync to finish before enabling native sync"; return false; }
         store::Remote remote;
         if (!remotes_->find(config["remote_id"].as_string(), remote) || !authenticated_smb(remote)) {
             error = "native save sync requires an existing authenticated SMB backup destination"; return false;
@@ -207,6 +216,11 @@ void Engine::native_sync_init() {
             }
             for (const auto& target : remotes_->list()) {
                 Json body = Json::object(); body.set("peer", target.id); body.set("auto", "off");
+                set_parties_prefs(body, error); if (!error.empty()) return false;
+            }
+            const Json peers = link_ ? link_->peers() : Json::array();
+            for (const auto& peer : peers.items()) if (peer["paired"].as_bool()) {
+                Json body = Json::object(); body.set("peer", peer["instance"].as_string()); body.set("auto", "off");
                 set_parties_prefs(body, error); if (!error.empty()) return false;
             }
         }
