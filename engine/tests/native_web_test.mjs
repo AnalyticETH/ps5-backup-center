@@ -57,17 +57,21 @@ const server = http.createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'pbc-native-browser-'));
 const executable = process.env.PBC_CHROME || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = process.env.PBC_CHROME_DEBUG_PORT ? null : spawn(executable, ['--headless=new', '--no-first-run', '--disable-default-apps', '--disable-background-networking', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${temporary}`, 'about:blank'], { stdio: 'ignore' });
+const ciFlags = process.platform === 'linux' && process.env.CI === 'true' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [];
+const browser = process.env.PBC_CHROME_DEBUG_PORT ? null : spawn(executable, ['--headless=new', ...ciFlags, '--no-first-run', '--disable-default-apps', '--disable-background-networking', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${temporary}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+let browserLog = '';
+if (browser) browser.stderr.on('data', (chunk) => { browserLog = (browserLog + chunk).slice(-8192); });
 let browserError; if (browser) browser.on('error', (error) => { browserError = error; });
 let socket, port = process.env.PBC_CHROME_DEBUG_PORT, target;
 try {
   if (!port) {
     const portFile = path.join(temporary, 'DevToolsActivePort');
-    for (let i = 0; !fs.existsSync(portFile) && i < 200; ++i) {
+    for (let i = 0; !fs.existsSync(portFile) && i < 600; ++i) {
       if (browserError) throw browserError;
-      assert(browser.exitCode === null && browser.signalCode === null, 'Chrome could not start; use PBC_CHROME or an existing isolated PBC_CHROME_DEBUG_PORT');
+      assert(browser.exitCode === null && browser.signalCode === null, 'Chrome could not start: ' + browserLog);
       await delay(50);
     }
+    assert(fs.existsSync(portFile), 'Chrome debugging endpoint did not start: ' + browserLog);
     port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
   }
   target = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(10000) })).json();
