@@ -1035,7 +1035,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
     out->owner_result = owner_result;
     out->account_id = local_aid;
     snprintf(out->warning, sizeof(out->warning), "%s", owner_warning);
-    if (opt && opt->strict_owner && (owner_result != 0 || (!local_aid && !opt->allow_confirmed_zero))) {
+    if ((!opt || opt->strict_owner) && (owner_result != 0 || (!local_aid && !(opt && opt->allow_confirmed_zero)))) {
         set_err(err, errsz, "ownership reconstruction is incomplete");
         goto out;
     }
@@ -1076,7 +1076,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
 
     if (!g_enc_ps4 && imp_sfo_len) {
         int wr = ps5param_write_sfo(tmp_path, imp_sfo, imp_sfo_len);
-        if (wr < 0 && opt && opt->strict_owner) { set_err(err, errsz, "PS5PARAM update failed"); goto out; }
+        if (wr < 0 && (!opt || opt->strict_owner)) { set_err(err, errsz, "PS5PARAM update failed"); goto out; }
         if (wr < 0) logprintf("AVERTISSEMENT : écriture du bloc refusée (%d) ; le vrai param.sfo reste dans le PFS", wr);
         else { out->blob_written = 1; logprintf("PS5PARAM : param.sfo importé écrit dans l'en-tête (%u o)", imp_sfo_len); }
     }
@@ -1119,7 +1119,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         else snprintf(icon_dir, sizeof(icon_dir), "/user/home/%s/%s/user/%s", uid_hex, g_enc_ps4 ? "savedata_meta" : "savedata_prospero_meta", sfo.title_id);
         snprintf(icon_dst, sizeof(icon_dst), "%s/%s_icon0.png", icon_dir, sfo.dir_name);
         recursive_mkdir(icon_dir);
-        if (copy_file(icon_tmp, icon_dst) < 0 && opt && opt->strict_owner) { set_err(err, errsz, "icon preparation failed"); goto out; }
+        if (copy_file(icon_tmp, icon_dst) < 0 && (!opt || opt->strict_owner)) { set_err(err, errsz, "icon preparation failed"); goto out; }
         unlink(icon_tmp);
         logprintf("import : icône -> %s", icon_dst);
     }
@@ -1139,7 +1139,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : savedata.db inaccessible : %s", db ? sqlite3_errmsg(db) : "?");
         if (db) sqlite3_close(db);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
-        if (opt && opt->strict_owner) { rc = -1; set_err(err, errsz, "save database unavailable"); }
+        rc = -1; set_err(err, errsz, "save database unavailable");
         goto out;
     }
     char *err_msg = NULL;
@@ -1211,7 +1211,7 @@ int gc_import_finish(const char *uid_hex, const gc_finish_options *opt, gc_finis
         logprintf("import : erreur de base : %s", err_msg ? err_msg : "?");
         sqlite3_free(err_msg);
         snprintf(out->warning, sizeof(out->warning), "Save imported but DB update failed. %s", owner_warning);
-        if (opt && opt->strict_owner) { rc = -1; set_err(err, errsz, "save database update failed"); }
+        rc = -1; set_err(err, errsz, "save database update failed");
     } else {
         out->db_ok = 1;
         logprintf("import : base %s", exists ? "mise à jour" : "complétée");
