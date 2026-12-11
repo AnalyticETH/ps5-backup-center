@@ -109,8 +109,8 @@ int sceFsTransactionSaveDataReadParam(const char *path, void *buf, uint32_t size
 int sceFsTransactionSaveDataWriteParam(const char *path, const void *buf, uint32_t size);
 int sceSystemServiceGetAppIdOfRunningBigApp(void);
 void sceLncUtilGetAppTitleId(unsigned int app_id, char *title_id);
-int sceRegMgrGetBin(int, void *, size_t);
-int sceRegMgrGetStr(int, char *, size_t);
+int sceUserServiceInitialize(const void *);
+int sceUserServiceGetNpAccountId(int, uint64_t *);
 
 #define BUF_SIZE        (512 * 1024)
 #define MAX_PATH_LEN    1024
@@ -182,34 +182,22 @@ static void elevate(void) {
     setuid(0);
 }
 
-/* ── Compte du registre (main.c l. 215) ──────────────────────────── */
+static void initialize_user_service(void) { (void)sceUserServiceInitialize(NULL); }
+
+/* PBC: display names and registry slots cannot identify the selected local user. */
 static int get_account_id_for_user(const char *uid_hex, uint64_t *account_id) {
-    char upath[MAX_PATH_LEN];
-    snprintf(upath, sizeof(upath), "/user/home/%s/username.dat", uid_hex);
-    char username[17] = {0};
-    int fd = open(upath, O_RDONLY);
-    if (fd >= 0) {
-        if (read(fd, username, 16) < 0) username[0] = 0;
-        username[16] = 0;
-        close(fd);
-    }
-    if (!username[0]) return -1;
-    for (int i = 1; i <= 16; i++) {
-        int key_name = (i - 1) * 65536 + 125829632;
-        char reg_name[32] = {0};
-        if (sceRegMgrGetStr(key_name, reg_name, sizeof(reg_name)) < 0) continue;
-        if (!reg_name[0]) continue;
-        if (strcmp(username, reg_name) == 0) {
-            int key_aid = (i - 1) * 65536 + 125830400;
-            uint64_t aid = 0;
-            if (sceRegMgrGetBin(key_aid, &aid, sizeof(aid)) < 0) return -1;
-            logprintf("registre : utilisateur '%s' = compte %d, aid=%llx", username, i, (unsigned long long)aid);
-            *account_id = aid;
-            return 0;
-        }
-    }
-    logprintf("registre : aucun compte pour l'utilisateur '%s'", username);
-    return -1;
+    if (!account_id) return -1;
+    *account_id = 0;
+    if (!uid_hex || strlen(uid_hex) != 8 || strspn(uid_hex, "0123456789abcdefABCDEF") != 8) return -1;
+    static pthread_once_t initialized = PTHREAD_ONCE_INIT;
+    if (pthread_once(&initialized, initialize_user_service) != 0) return -1;
+    _Alignas(8) unsigned char buffer[512] = {0};
+    const int result = sceUserServiceGetNpAccountId((int)strtoul(uid_hex, NULL, 16), (uint64_t *)buffer);
+    uint64_t id = 0;
+    if (result == 0) memcpy(&id, buffer, sizeof(id));
+    if (result != 0 || !id) return -1;
+    *account_id = id;
+    return 0;
 }
 
 /* ── Fichiers (main.c l. 1470, 2771) ─────────────────────────────── */

@@ -102,3 +102,9 @@ if [ -f "$root/engine/src/saves/source_selection.cpp" ]; then legacy_source_sele
     "$root/engine/src/sync_profiles.cpp" "$root/engine/src/core/fs.cpp" "$root/engine/src/core/util.cpp" "$root/engine/src/core/json.cpp" \
     "$build_dir/sha256.o" $legacy_sqlite_link -lm -o "$build_dir/legacy_owner_result_test"
 "$build_dir/legacy_owner_result_test" "$build_dir/legacy-owner-console"
+
+"${CC:-clang}" -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -g $sanitizers \
+    -ffunction-sections -fdata-sections $link_gc -pthread \
+    -I"$root/engine/tests/ps5_stubs" -I"$root/engine/src" -I"$root/engine/third_party/sqlite" \
+    "$root/engine/tests/garlic_owner_lookup_test.c" -o "$build_dir/garlic_owner_lookup_test"
+"$build_dir/garlic_owner_lookup_test" "$build_dir/duplicate-username.dat"
