@@ -15,6 +15,12 @@ Preparation snapshots receiving images, keys, metadata and the SQLite database.
 Each file replacement has a durable intent and completion record, verified
 before/after copies, and an adjacent temporary file. Affected database rows use
 a compare-and-replace transaction; unrelated title rows are not replaced.
+Conflicting inserts abort even when a table declares a replace/ignore default.
+Finite SQLite REAL values are journaled as exact IEEE-754 bits, including
+subnormals; decimal formatting is not verification. Existing integer/text/blob
+records are unchanged. Older decimal REAL journals remain readable but require
+reviewed recovery because their original bits cannot be proven from rounded
+values alone. Nonfinite or malformed values fail closed.
 Inspection, backups, imports and recovery share an operation lock across their
 complete sequences, in addition to the core's individual mount-call lock.
 
@@ -28,7 +34,10 @@ including schemas that spell the table name with different letter case.
 Interrupted live restores are not requeued by the generic worker. Journals are
 reconciled separately. Recovery requires an idle sync window and recorded
 before/after content with no unexpected receiving changes. It is attempted at
-most once. A failed or interrupted recovery durably pauses incoming restores
+most once. File modes and owners participate in receiving-change checks; new
+targets record their installed owner before rename. Older journals still load,
+but uncertain legacy metadata never authorizes an automatic replacement. A
+failed or interrupted recovery durably pauses incoming restores
 on the entire console. Safety material, both versions and recovery journals
 are retained. Backup work can continue.
 

@@ -109,6 +109,12 @@ bool unchanged(const std::string& path, const FileState& expected) {
     return file_state(path, current) && current.exists == expected.exists &&
            (!current.exists || (same_file(current.metadata, expected.metadata) && current.hash == expected.hash));
 }
+bool recorded_attributes(const FileState& state, const Json& entry) {
+    const auto uid = !entry["existed"].as_bool() && entry.has("after_uid") ? entry["after_uid"] : entry["uid"];
+    const auto gid = !entry["existed"].as_bool() && entry.has("after_gid") ? entry["after_gid"] : entry["gid"];
+    return !state.exists || ((state.metadata.st_mode & 0777) == static_cast<mode_t>(entry["mode"].as_int()) &&
+           state.metadata.st_uid == static_cast<uid_t>(uid.as_int()) && state.metadata.st_gid == static_cast<gid_t>(gid.as_int()));
+}
 bool durable_parent(const std::string& path) {
     Parent parent(path);
     return parent.fd >= 0 && ::fsync(parent.fd) == 0;
@@ -341,6 +347,11 @@ bool RestoreTransaction::load(std::string& error) {
     std::set<std::string> targets;
     for (std::size_t i = 0; i < journal_["files"].size(); ++i) {
         const Json& e = journal_["files"][i];
+        for (const char* key : {"after_uid", "after_gid"}) if (e.has(key) && (!e[key].is_number() || e[key].as_number(-1) < 0 ||
+            e[key].as_number() > 4294967295.0 || e[key].as_number() != static_cast<double>(e[key].as_int()))) {
+            error = "invalid installed ownership in restore journal"; return false;
+        }
+        if (e.has("after_uid") != e.has("after_gid")) { error = "incomplete installed ownership in restore journal"; return false; }
         if (!absolute_path(e["target"].as_string()) || !targets.insert(e["target"].as_string()).second ||
             e["prepared"].as_string() != fs::join(dir_, "prepared/" + std::to_string(i)) ||
             e["before"].as_string() != fs::join(dir_, "before/" + std::to_string(i)) ||
@@ -393,9 +404,9 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
     Json entries = journal_["files"];
     // Check the entire receiving set before the first live write.
     for (const auto& e : entries.items()) {
-        bool exists = false;
-        if (!regular_or_missing(e["target"].as_string(), exists) || exists != e["existed"].as_bool() ||
-            (exists && restore_file_hash(e["target"].as_string()) != e["before_hash"].as_string()) ||
+        FileState receiving;
+        if (!file_state(e["target"].as_string(), receiving) || !recorded_attributes(receiving, e) || receiving.exists != e["existed"].as_bool() ||
+            (receiving.exists && receiving.hash != e["before_hash"].as_string()) ||
             restore_file_hash(e["prepared"].as_string()) != e["after_hash"].as_string()) {
             error = "save changed after restore preparation"; return false;
         }
@@ -408,9 +419,14 @@ bool RestoreTransaction::commit(const RestoreGuards& guards, std::string& error)
         Parent install_parent(target, true, true);
         if (install_parent.fd < 0) { error = "cannot prepare receiving directory"; return false; }
         FileState receiving;
-        if (!file_state(target, receiving) || receiving.exists != e["existed"].as_bool() ||
+        if (!file_state(target, receiving) || !recorded_attributes(receiving, e) || receiving.exists != e["existed"].as_bool() ||
             (receiving.exists && receiving.hash != e["before_hash"].as_string())) { error = "receiving save changed before commit"; return false; }
         if (!restore_copy_verified(e["prepared"].as_string(), temporary, error, e["after_hash"].as_string()) || !permissions(temporary, e)) return false;
+        if (!e["existed"].as_bool()) {
+            struct stat installed{};
+            if (::lstat(fs::host(temporary).c_str(), &installed) != 0 || !S_ISREG(installed.st_mode)) { error = "new receiving metadata unreadable"; return false; }
+            e.set("after_uid", static_cast<std::int64_t>(installed.st_uid)); e.set("after_gid", static_cast<std::int64_t>(installed.st_gid));
+        }
         e.set("phase", "intent");
         Json updated = Json::array();
         for (std::size_t n = 0; n < entries.size(); ++n) updated.push(n == i ? e : entries[n]);
@@ -451,7 +467,7 @@ bool RestoreTransaction::recover(const RestoreGuards& guards, std::string& error
     // A state other than the recorded before/after image indicates intervening work.
     for (const auto& e : journal_["files"].items()) {
         FileState receiving;
-        if (!file_state(e["target"].as_string(), receiving) ||
+        if (!file_state(e["target"].as_string(), receiving) || !recorded_attributes(receiving, e) ||
             (receiving.exists && receiving.hash != e["after_hash"].as_string() && receiving.hash != e["before_hash"].as_string()) ||
             (!receiving.exists && e["existed"].as_bool()) ||
             (e["existed"].as_bool() && restore_file_hash(e["before"].as_string()) != e["before_hash"].as_string())) {
@@ -466,7 +482,7 @@ bool RestoreTransaction::recover(const RestoreGuards& guards, std::string& error
         if (!eligible()) return false;
         const std::string target = e["target"].as_string();
         FileState receiving;
-        if (!file_state(target, receiving)) { error = "receiving file changed during recovery"; return false; }
+        if (!file_state(target, receiving) || !recorded_attributes(receiving, e)) { error = "receiving file changed during recovery"; return false; }
         if (receiving.exists == e["existed"].as_bool() && receiving.hash == e["before_hash"].as_string()) continue;
         if (receiving.hash != e["after_hash"].as_string()) { error = "receiving file changed during recovery"; return false; }
         std::string from, to;

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
@@ -41,7 +42,13 @@ bool rows(sqlite3* db, const std::string& title, Json& out) {
             const int type = sqlite3_column_type(st, i);
             cell.set("type", type);
             if (type == SQLITE_INTEGER) cell.set("value", std::to_string(sqlite3_column_int64(st, i)));
-            else if (type == SQLITE_FLOAT) cell.set("value", std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, i))));
+            else if (type == SQLITE_FLOAT) {
+                const double value = sqlite3_column_double(st, i);
+                if (!std::isfinite(value)) { sqlite3_finalize(st); return false; }
+                char bits[17];
+                std::snprintf(bits, sizeof bits, "%016llx", static_cast<unsigned long long>(std::bit_cast<std::uint64_t>(value)));
+                cell.set("value", std::string("ieee754:") + bits);
+            }
             else if (type == SQLITE_TEXT || type == SQLITE_BLOB) cell.set("value", hex(static_cast<const unsigned char*>(sqlite3_column_blob(st, i)), sqlite3_column_bytes(st, i)));
             row.set(sqlite3_column_name(st, i), cell);
         }
@@ -68,10 +75,12 @@ bool bind(sqlite3_stmt* st, int index, const Json& cell) {
         return errno != ERANGE && end != value.c_str() && !*end && sqlite3_bind_int64(st, index, number) == SQLITE_OK;
     }
     if (type == SQLITE_FLOAT) {
+        if (!value.starts_with("ieee754:") || value.size() != 24 || value.find_first_not_of("0123456789abcdef", 8) != std::string::npos) return false;
         errno = 0;
         char* end = nullptr;
-        const double number = std::strtod(value.c_str(), &end);
-        return errno != ERANGE && std::isfinite(number) && end != value.c_str() && !*end && sqlite3_bind_double(st, index, number) == SQLITE_OK;
+        const auto bits = static_cast<std::uint64_t>(std::strtoull(value.c_str() + 8, &end, 16));
+        const double number = std::bit_cast<double>(bits);
+        return errno != ERANGE && std::isfinite(number) && end && !*end && sqlite3_bind_double(st, index, number) == SQLITE_OK;
     }
     std::string bytes;
     if (!unhex(value, bytes)) return false;
@@ -188,6 +197,12 @@ bool restore_save_state(const std::string& user, const std::string& title, bool 
 
 bool restore_database_apply(const std::string& database, const std::string& title,
                            const Json& expected, const Json& replacement, std::string& error) {
+    for (const auto* rows : {&expected, &replacement}) for (const auto& row : rows->items()) for (const auto& [column, cell] : row.members()) {
+        (void)column;
+        if (cell["type"].as_int() == SQLITE_FLOAT && !cell["value"].as_string().starts_with("ieee754:")) {
+            error = "legacy decimal REAL snapshots require reviewed recovery"; return false;
+        }
+    }
     sqlite3* db = nullptr;
     if (!expected.is_array() || !replacement.is_array() || sqlite3_open_v2(fs::host(database).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -211,7 +226,7 @@ bool restore_database_apply(const std::string& database, const std::string& titl
             columns += (columns.empty() ? "" : ",") + column;
             placeholders += (placeholders.empty() ? "" : ",") + std::string("?");
         }
-        const std::string sql = "INSERT INTO savedata(" + columns + ") VALUES(" + placeholders + ")";
+        const std::string sql = "INSERT OR ABORT INTO savedata(" + columns + ") VALUES(" + placeholders + ")";
         st = nullptr;
         if (ok) ok = sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK;
         int index = 1;
